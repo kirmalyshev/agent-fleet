@@ -1029,7 +1029,7 @@ impl State {
     }
 
     /// Whether `actor` may keep `agent` at rest: a person, or somebody above it.
-    fn may_rest(&self, actor: &crate::event::Actor, agent: &str) -> bool {
+    pub(crate) fn may_rest(&self, actor: &crate::event::Actor, agent: &str) -> bool {
         actor.kind == ActorKind::Human
             || (actor.id != agent && self.may_write_task(&actor.id, agent))
     }
@@ -3604,6 +3604,9 @@ mod tests {
             serde_json::json!({"state": "completed"}),
         );
         done.task = Some("task:p/1".into());
+        // One written before the task that comes after the task's end stands until its time.
+        let s = with(vec![given.clone(), done.clone(), keep(10, lead)]);
+        assert!(kept(&s).is_some());
         let s = with(vec![keep(10, lead), given.clone(), done]);
         assert!(s.tasks["task:p/1"].state().is_terminal());
         assert_eq!(kept(&s), None, "it does not come back with the task's end");
@@ -3635,11 +3638,15 @@ mod tests {
         assert_eq!(word(&s, 100), None, "its time is over");
         let mut ended = event(30, lead, "blocker.resolved", serde_json::json!({}));
         ended.re = Some("e020".into());
-        let s = with(vec![until(10, 500), until(20, 100), ended]);
+        let s = with(vec![until(10, 500), until(20, 100), ended.clone()]);
         assert_eq!(word(&s, 40), None);
         let s = with(vec![until(20, 100), until(10, 500)]);
         assert_eq!(word(&s, 99).as_deref(), Some("e020"), "the older came late");
         assert_eq!(word(&s, 100), None);
+        // One that comes after the newer one's end finds nothing newer, and stands until its time:
+        // `wait --of` spools no word for that reason.
+        let s = with(vec![until(20, 100), ended.clone(), until(10, 500)]);
+        assert_eq!(word(&s, 40).as_deref(), Some("e010"));
         // A state that holds both, of a binary from before that rule: the latest decides alone.
         let mut both = with(vec![until(10, 500)]);
         let old = both.blockers.clone();

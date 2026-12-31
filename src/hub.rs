@@ -2471,7 +2471,7 @@ async fn look_at_own_host_forever(hub: Shared) {
     }
 }
 
-/// How often the hub looks for due tasks and for questions nobody answered.
+/// How often the hub looks for due tasks, ended rests and questions nobody answered.
 const DUE_POLL: Duration = Duration::from_secs(60);
 
 async fn ring_due_forever(hub: Shared) {
@@ -2479,6 +2479,7 @@ async fn ring_due_forever(hub: Shared) {
         tokio::time::sleep(DUE_POLL).await;
         let (mut hub, now) = (hub.lock().unwrap(), chrono::Utc::now());
         hub.ring_due(now);
+        hub.end_rests(now);
         hub.remind_owed(now);
     }
 }
@@ -2507,6 +2508,18 @@ impl Hub {
             if let Err(why) = self.append(e.into_event()) {
                 self.complain(format_args!("cannot ring a due task: {why:?}"));
             }
+        }
+    }
+}
+
+impl Hub {
+    /// Ends each word that an agent rests on purpose at its time, and tells its lead (#2576).
+    fn end_rests(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        let events = crate::rest::ended(&self.state, now);
+        if !events.is_empty()
+            && let Err(why) = self.append_all(events)
+        {
+            self.complain(format_args!("cannot end a rest: {why:?}"));
         }
     }
 }
@@ -12922,5 +12935,74 @@ console.log("ok");
         assert_eq!(h.events, events + 1);
         h.ring_due(now + chrono::Duration::days(1));
         assert_eq!(h.events, events + 2);
+    }
+
+    /// #2576: the end of a rest and its ring are in the log together, once, over a restart too.
+    #[test]
+    fn a_rest_that_ended_is_told_once_also_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let mut h = Hub::new(Store::open(&db).unwrap()).unwrap();
+        let (lead, worker) = ("agent:h/s/lead", "agent:h/s/w");
+        let now = chrono::Utc::now();
+        let until = now + chrono::Duration::hours(1);
+        for (by, kind, data) in [
+            (
+                "host:h",
+                "agent.up",
+                json!({"agent": lead, "host": "h", "state": "idle"}),
+            ),
+            (
+                "host:h",
+                "agent.up",
+                json!({"agent": worker, "host": "h", "state": "idle"}),
+            ),
+            (
+                lead,
+                "agent.role",
+                json!({"agent": lead, "level": "root-coordinator"}),
+            ),
+            (
+                lead,
+                "agent.role",
+                json!({"agent": worker, "level": "implementer", "lead": lead}),
+            ),
+            (
+                lead,
+                "blocker.raised",
+                json!({"agent": worker, "what": "a trial", "wake_at": until}),
+            ),
+        ] {
+            let actor = Actor {
+                kind: match by.starts_with("host:") {
+                    true => ActorKind::Host,
+                    false => ActorKind::Agent,
+                },
+                id: by.into(),
+            };
+            let body = serde_json::from_value(json!({"type": kind, "data": data})).unwrap();
+            let e = Envelope::new(actor, "p", body);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+        }
+        let before = h.events;
+        h.end_rests(now);
+        assert_eq!(h.events, before);
+        h.end_rests(until);
+        h.end_rests(until);
+        assert_eq!(h.events, before + 2, "its end and one ring");
+        assert!(h.state.blockers.is_empty());
+        let told = |h: &Hub| {
+            let all = h
+                .state
+                .msgs()
+                .into_values()
+                .filter(|m| m.kind == "IDLE" && m.to == lead);
+            all.count()
+        };
+        assert_eq!(told(&h), 1);
+        drop(h);
+        let mut h = Hub::new(Store::open(&db).unwrap()).unwrap();
+        h.end_rests(until + chrono::Duration::minutes(1));
+        assert_eq!((h.events, told(&h)), (before + 2, 1));
     }
 }

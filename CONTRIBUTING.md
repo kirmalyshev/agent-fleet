@@ -196,6 +196,7 @@ installers goes there.
 | `src/hub/goals/order.rs` | The view "In order" of that board (#2576): the goals as the queues take them, what nobody has begun in each, and which arrows a goal has. |
 | `src/hub/goals/proposals.rs` | The work agents propose in a project, `GET /board/goals/proposals` (#2823). |
 | `src/cli/ended.rs` | `task done`: the end of a task and what its open issue still needs, `--all`, `--rest`, `--given-up` (#3172). |
+| `src/cli/rest.rs` | `wait --of <agent>`: a lead keeps an agent of its own at rest until a time (#2576). |
 | `src/cli/due.rs` | A task's due time: `task due`, `task add --due` (#2656). |
 | `src/cli/goals.rs` | `agent-fleet goal` and `--goal`: each event is folded first and written only if the fold takes it. |
 | `src/hub/owed.rs` | Writes the reminders of questions nobody answered (#2967). |
@@ -288,6 +289,7 @@ installers goes there.
 | `src/writers.rs` | `WRITERS_ON`, the one switch over what would write something new of #2823 (links, rules, a merge mode): off until every hub and host reads it. The board learns it from the hub. |
 | `src/adopt.rs` | `adopt`: re-register a live herdr pane as a named agent (pure plan check; the host's tick that registers it). |
 | `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle`, `still_waiting` and `tell_unblocked` passes. |
+| `src/rest.rs` | The end of the word that an agent rests on purpose (#2576): what the hub writes at its time, and how long the hosts leave the ring to it. |
 | `src/work_ended.rs` | What ends the work of an agent for the cleanup and its lead's `retire`: a task, its own merged PR, or a task that is another's now |
 | `src/release_wait.rs` | #3185: whether an agent may go while its own pull request stays open, as far as the state shows it, and which open tasks link a pull request. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |

@@ -1018,7 +1018,7 @@
           "additionalProperties": false,
           "properties": {
             "agent": {
-              "description": "The agent a lead keeps at rest on purpose (#2576), on an event with no task. Readers only\nfor now: no writer sets it until the hub and every host read it.",
+              "description": "The agent a lead keeps at rest on purpose (#2576), on an event with no task.",
               "type": [
                 "string",
                 "null"

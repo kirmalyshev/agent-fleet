@@ -2572,8 +2572,7 @@ pub struct Dep {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BlockerRaised {
-    /// The agent a lead keeps at rest on purpose (#2576), on an event with no task. Readers only
-    /// for now: no writer sets it until the hub and every host read it.
+    /// The agent a lead keeps at rest on purpose (#2576), on an event with no task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     pub what: String,

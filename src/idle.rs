@@ -906,7 +906,8 @@ pub fn due(
         }
         let name = short(id);
         // Its lead keeps it at rest on purpose (#2576) and needs no ring about its own word.
-        if s.kept(id, now).is_some() {
+        // At its end the hub says so, with the words of it.
+        if s.kept(id, now).is_some() || crate::rest::hub_rings(s, id, now) {
             continue;
         }
         // With the moment the hold was set, never an age: the text must not change by itself,
@@ -3663,7 +3664,8 @@ mod tests {
         };
         s.blockers.insert("k1".into(), kept.clone());
         assert!(acts(&s, 25, Config::default()).is_empty());
-        let late = acts(&s, 61, Config::default());
+        assert!(acts(&s, 64, Config::default()).is_empty(), "the hub's");
+        let late = acts(&s, 65, Config::default());
         assert!(
             matches!(&late[..], [(_, Act::Ring { kind: "IDLE", text, .. })]
                 if !text.contains("kept for a trial")),
@@ -3673,7 +3675,7 @@ mod tests {
         s.blockers.insert("k1".into(), kept);
         let week = 7 * 24 * 60;
         assert!(acts(&s, week - 1, Config::default()).is_empty());
-        let late = acts(&s, week, Config::default());
+        let late = acts(&s, week + 5, Config::default());
         assert!(
             matches!(&late[..], [(_, Act::Ring { kind: "IDLE", .. })]),
             "a forgotten word hides nobody for ever: {late:?}"
