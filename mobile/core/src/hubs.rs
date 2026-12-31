@@ -12,7 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::link::{PairLink, hex};
 use crate::noise::{self, Failure, Peer};
 use crate::vault::{self, VaultError};
-use crate::{Forwarder, link};
+use crate::{Forwarder, Watch, link};
 
 /// A device's name as the hub keeps it, in characters.
 const MAX_NAME: usize = 64;
@@ -199,12 +199,16 @@ impl Hubs {
     }
 
     /// A loopback forwarder to the hub `id`, with a secret of its own. Hold one at a time: a web
-    /// view sends a cookie of 127.0.0.1 to every port of it.
-    pub async fn forward(&self, id: &str) -> Result<Option<Forwarder>, ForwardError> {
+    /// view sends a cookie of 127.0.0.1 to every port of it. `watch` hears of the hub's refusals.
+    pub async fn forward(
+        &self,
+        id: &str,
+        watch: Option<Watch>,
+    ) -> Result<Option<Forwarder>, ForwardError> {
         let Some(paired) = self.find(id).map_err(ForwardError::Vault)? else {
             return Ok(None);
         };
-        let forwarder = Forwarder::start(paired).await;
+        let forwarder = Forwarder::start(paired, watch).await;
         forwarder.map(Some).map_err(|_| ForwardError::Listen)
     }
 
@@ -343,7 +347,7 @@ pub(crate) mod tests {
         let hubs = Hubs::new(memory());
         for id in ["", "nonsense", &"ab".repeat(32)] {
             assert_eq!(hubs.probe(id).await, Ok(None));
-            assert!(hubs.forward(id).await.unwrap().is_none());
+            assert!(hubs.forward(id, None).await.unwrap().is_none());
             assert_eq!(hubs.forget(id), Ok(false));
         }
     }

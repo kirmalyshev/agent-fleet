@@ -28,6 +28,11 @@ const HEAD_TIME: Duration = Duration::from_secs(5);
 /// holds connections open keeps the web view out of none.
 const MAX_UNPROVEN: usize = 32;
 
+/// Called as a request sets out for the hub; what it returns is called if the hub refuses that
+/// request, once the refusal is believed and before the 401. So who listens knows what was on the
+/// screen when the request began.
+pub type Watch = Box<dyn Fn() -> Box<dyn FnOnce() + Send> + Send + Sync>;
+
 /// Stops listening, and ends every connection, when dropped.
 pub struct Forwarder {
     port: u16,
@@ -51,7 +56,7 @@ impl fmt::Debug for Forwarder {
 }
 
 impl Forwarder {
-    pub(crate) async fn start(hub: Paired) -> std::io::Result<Self> {
+    pub(crate) async fn start(hub: Paired, watch: Option<Watch>) -> std::io::Result<Self> {
         let mut random = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *random).map_err(|_| std::io::Error::other("no random bytes"))?;
         let secret = Arc::new(Zeroizing::new(hex(&*random)));
@@ -61,6 +66,7 @@ impl Forwarder {
             port,
             secret: secret.clone(),
             hub,
+            watch,
         });
         let (accepted, _) = broadcast::channel(64);
         let task = tokio::spawn(accept(listener, door, accepted.clone()));
@@ -143,6 +149,7 @@ struct Door {
     port: u16,
     secret: Arc<Zeroizing<String>>,
     hub: Paired,
+    watch: Option<Watch>,
 }
 
 /// What a request's head earns.
@@ -251,6 +258,7 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
             answer(client, "200 OK", &set, "text/html", on).await;
         }
         Verdict::Carry => {
+            let refused = door.watch.as_ref().map(|watch| watch());
             match noise::dial_paired(&door.hub.peer(), noise::PATIENCE, || !gone(&client)).await {
                 // Asked again here: the page may have given it up while the hub admitted.
                 _ if gone(&client) => {}
@@ -258,6 +266,9 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
                     let _ = tunnel.carry(client, &head).await;
                 }
                 Err(why) => {
+                    if let (Failure::Refused, Some(refused)) = (why, refused) {
+                        refused();
+                    }
                     let status = match why {
                         Failure::Unreachable => "503 Service Unavailable",
                         Failure::NotThisHub => "502 Bad Gateway",
