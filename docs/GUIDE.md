@@ -2574,16 +2574,17 @@ merge approval, money, access, any other or no rule, and a host's escalation hav
 answer is marked as a question that should not have come (`avoidable` in `agent-fleet ask log`);
 no other answer says anything about that, so nothing adds to the "needed" count since #2881.
 Before it a tick that was on until taken off marked every answer, "avoidable" also when nobody
-touched it. When the answer came
-in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. With
-`--from-now-on` (also on `goal decide`) it is marked as holding from now on, and only such notes,
-and those written before the mark, stand open under **What you told your leads** on the Goals
-page; the rest are under **All notes**. A note that corrects or changes a marked one is marked too. When
-someone else than the asker writes it, the hub tells the asker those words in the same step. That
-does not close another agent's card that has a command, comes from a host, or is about a new
-goal, a merge, a deploy, money, deleting, sending outside, access or a login, personal or
-customer data, the fleet's settings or guards, or names no rule the fleet knows: such a card waits
-for your press on the board.
+touched it. A card that asks for a merge marks the option that is your yes (`ask --merge-yes
+"<option>" --head <owner/repo>#<n>@<full sha>`): pressing it approves exactly those merges at those
+heads, any other answer none. When the answer came in chat, `agent-fleet ask withdraw <id> --reason
+<why> --answer <what was said>` keeps it. With `--from-now-on` (also on `goal decide`) it is marked
+as holding from now on, and only such notes, and those written before the mark, stand open under
+**What you told your leads** on the Goals page; the rest are under **All notes**. A note that
+corrects or changes a marked one is marked too. When someone else than the asker writes it, the hub
+tells the asker those words in the same step. That does not close another agent's card that has a
+command, comes from a host, or is about a new goal, a merge, a deploy, money, deleting, sending
+outside, access or a login, personal or customer data, the fleet's settings or guards, or names no
+rule the fleet knows: such a card waits for your press on the board.
 What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
 agent before it raises a question: a repeated question, or a second card within an hour on an
 issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
@@ -2629,8 +2630,8 @@ recommended**. When nothing is open the lead writes what the goal means, when it
 form of the solution, what is not wanted and the open risks, and you press **Yes, that is it** or
 **Not yet**. Until your yes the program starts nothing new on the goal: no new task, and no task or
 agent for anyone but its lead. For a small goal, press **Start without questions**. **Change**
-pauses a goal or asks you first again; a paused goal starts nothing new, and what runs goes on.
-Goals already open go on as before. The lead reads the rounds with `agent-fleet goal interview
+asks you first, and pauses a goal that has these stages; a paused goal starts nothing new, and what
+runs goes on. Goals already open go on as before. The lead reads the rounds with `agent-fleet goal interview
 <goal>`. The method is that of `grilling` in [mattpocock/skills](https://github.com/mattpocock/skills)
 (MIT), in our own words.
 

@@ -1793,7 +1793,10 @@ impl Hub {
             )
         };
         let mut text = if approve {
-            format!("{answer} (approves: {})", open.question)
+            format!(
+                "{answer} (approves: {})",
+                self.state.what_a_yes_approves(open)
+            )
         } else {
             answer.to_string()
         };
@@ -2010,7 +2013,10 @@ impl Hub {
                 )
             };
             if approve {
-                text = format!("{text} (approves: {})", open.question);
+                text = format!(
+                    "{text} (approves: {})",
+                    self.state.what_a_yes_approves(open)
+                );
             }
             if let Some(old) = prior {
                 text = format!("{text} (replaces: {old})");
@@ -10017,6 +10023,8 @@ console.log("ok");
                 assert!(again.duplicate, "{at}");
                 let msg = &h.state.asks[&ask].answered().unwrap().msg;
                 let tell = &h.state.mail[msg].msg;
+                let named = format!("(approves: o/r#7 at {head})");
+                assert_eq!(tell.text.contains(&named), *approves, "{at}: {}", tell.text);
                 let noted = answer.starts_with(&format!("{yes} \u{2014} "));
                 assert_eq!(
                     tell.text.contains("a yes with a note approves no merge"),

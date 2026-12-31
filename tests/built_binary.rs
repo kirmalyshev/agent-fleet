@@ -1556,6 +1556,161 @@ fn a_queued_spawn_goes_to_the_second_host_its_rule_lists() {
     }
 }
 
+/// #3022: a queued spawn's task hangs on the goal it was queued with, or that its requester's own
+/// task hangs on, and a goal that ended while it waited starts nobody.
+#[test]
+fn a_queued_spawn_hangs_its_task_on_the_goal() {
+    let lead = "agent:h/s/lead";
+    let full = r#"{"host":"h","disk_free":2000000000,"disk_total":1000000000000,"agents":0}"#;
+    let free = r#"{"host":"h","disk_free":900000000000,"disk_total":1000000000000,"agents":0}"#;
+    let goal = r#"{"goal":"goal:a","project":"s","text":"A"}"#;
+    for (named, ended) in [(true, false), (false, false), (true, true)] {
+        let fleet = ReviewHub::start_by(&[
+            (lead, "goal.created", goal),
+            ("host:h", "host.health", full),
+        ]);
+        // `post` writes under the project `p`: the session the host then says it runs.
+        let toml = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
+        let src = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, src.replace("session = \"s\"", "session = \"p\"")).unwrap();
+        let run = |args: &[&str]| {
+            fleet
+                .cli()
+                .args(["--as", lead])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let ok = |args: &[&str]| {
+            let out = run(args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {err}");
+        };
+        if !named {
+            ok(&["task", "add", "task:s/mine", "--goal", "a"]);
+        }
+        let mut args = vec!["--title", "fix it", "--name", "w"];
+        if named {
+            args.extend(["--goal", "a"]);
+        }
+        // Without the queue the pair is refused as before.
+        if named {
+            let out = fleet.spawn(lead, &args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains("--no-wait"), "{err}");
+        }
+        args.insert(0, "o/r");
+        args.insert(0, "spawn");
+        args.extend(["--expect", "1h"]);
+        let out = run(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        // Queued: the waiting command ends well and writes no request.
+        assert!(out.status.success(), "{err}");
+        let state = fleet.state();
+        let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+        let kept: Vec<&str> = (entry["request"]["args"].as_array().unwrap().iter())
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        if ended {
+            // The person's button on the board.
+            let token = std::fs::read_to_string(fleet.token()).unwrap();
+            let drop = r#"{"press":"p1","do":"close","goal":"goal:a","outcome":"dropped"}"#;
+            let said = post(&fleet.addr, "board/goals", token.trim(), drop);
+            assert!(said.0.contains("200"), "{said:?}");
+        }
+        fleet.post(
+            9,
+            "host:h",
+            "host.health",
+            serde_json::from_str(free).unwrap(),
+            None,
+        );
+        // What the host's queue runs (`queued::retry_args`).
+        let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+        let out = run(&[&kept[..], &end].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        let state = fleet.state();
+        if ended {
+            assert!(!out.status.success(), "{err}");
+            assert!(
+                state["spawns"].as_object().is_none_or(|o| o.is_empty()),
+                "{state}"
+            );
+            continue;
+        }
+        assert!(out.status.success(), "{named}: {err}");
+        assert_eq!(
+            state["tasks"]["task:r/w"]["goal"]["goal"], "goal:a",
+            "{named}: {state}"
+        );
+    }
+}
+
+/// #3035, #3022: a queued spawn that names its goal waits while the goal is paused, and starts
+/// with its task on the goal after the resume.
+#[test]
+fn a_queued_spawn_waits_out_a_pause_of_its_goal() {
+    let lead = "agent:h/s/lead";
+    let full = r#"{"host":"h","disk_free":2000000000,"disk_total":1000000000000,"agents":0}"#;
+    let free = r#"{"host":"h","disk_free":900000000000,"disk_total":1000000000000,"agents":0}"#;
+    let goal = r#"{"goal":"goal:a","project":"s","text":"A"}"#;
+    let fleet = ReviewHub::start_by(&[
+        (lead, "goal.created", goal),
+        ("host:h", "host.health", full),
+    ]);
+    // `post` writes under the project `p`: the session the host then says it runs.
+    let toml = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
+    let src = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, src.replace("session = \"s\"", "session = \"p\"")).unwrap();
+    let token = std::fs::read_to_string(fleet.token()).unwrap();
+    let press = |body: &str| {
+        let said = post(&fleet.addr, "board/goals", token.trim(), body);
+        assert!(said.0.contains("200"), "{said:?}");
+    };
+    let out = (fleet
+        .cli()
+        .args(["--as", lead, "spawn", "o/r", "--title", "fix it"]))
+    .args(["--name", "w", "--goal", "a", "--expect", "1h"])
+    .output()
+    .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+    let kept: Vec<&str> = (entry["request"]["args"].as_array().unwrap().iter())
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+    let retry = || {
+        let args = [&["--as", lead][..], &kept, &end].concat();
+        fleet.cli().args(args).output().unwrap()
+    };
+    // Only a goal with stages can be paused: ask first, then start without questions.
+    press(r#"{"press":"p3","do":"stages","goal":"goal:a","act":"interview"}"#);
+    press(r#"{"press":"p4","do":"stages","goal":"goal:a","act":"skip"}"#);
+    press(r#"{"press":"p1","do":"stages","goal":"goal:a","act":"pause","why":"w","ends":"e"}"#);
+    let value = serde_json::from_str(free).unwrap();
+    fleet.post(9, "host:h", "host.health", value, None);
+    let out = retry();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(69), "it waits: {err}");
+    assert!(err.contains("is paused"), "{err}");
+    assert!(
+        fleet.state()["spawns"]
+            .as_object()
+            .is_none_or(|o| o.is_empty())
+    );
+    press(r#"{"press":"p2","do":"stages","goal":"goal:a","act":"resume"}"#);
+    let out = retry();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    assert_eq!(
+        state["tasks"]["task:r/w"]["goal"]["goal"], "goal:a",
+        "{state}"
+    );
+}
+
 /// #2830: the retry of a queued `--reviews` spawn starts nobody where somebody reads the READY or
 /// has answered it, with room or without; one that a lead types still goes on.
 #[test]

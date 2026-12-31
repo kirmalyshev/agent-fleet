@@ -738,6 +738,15 @@ pub(crate) enum Cmd {
         /// [default: the task's issue].
         #[arg(long = "ref", value_name = "OWNER/REPO#N", value_parser = parse_reference)]
         reference: Option<String>,
+        /// On a merge card: the option that is the yes, as its --option has it. Pressed on the
+        /// board, it approves each --head; no other answer approves any. Such a card is sent at
+        /// once or fails, never spooled.
+        #[arg(long, value_name = "OPTION", requires = "heads")]
+        merge_yes: Option<String>,
+        /// A merge the --merge-yes option approves: the pull request at its full head sha;
+        /// repeatable. The first one is the default of --ref.
+        #[arg(long = "head", value_name = "OWNER/REPO#N@SHA", value_parser = parse_head, requires = "merge_yes")]
+        heads: Vec<(String, MergeAsked)>,
     },
     /// Drop the notice of a red workflow by hand: for the run it named and every older one. For
     /// the coordinator and the repository's leads. A newer failure is told again.
@@ -862,8 +871,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         dry_run: bool,
         /// The goal the work is for [default: the one goal of your own open tasks]. Set once
-        /// the agent is up, so a queued spawn does not carry it.
-        #[arg(long, conflicts_with = "no_wait")]
+        /// the agent is up, so not with --no-wait; a queued spawn sets it when its turn comes.
+        #[arg(long)]
         goal: Option<String>,
         /// The work belongs to no goal: none is inherited, and a task that hangs on one is
         /// taken off it.
@@ -2304,6 +2313,17 @@ fn parse_reference(s: &str) -> Result<String, String> {
     }
 }
 
+/// `owner/repo#n@<sha>`: the pull request as written, and the merge. Whether the sha is a full
+/// head is the hub's to say.
+fn parse_head(s: &str) -> Result<(String, MergeAsked), String> {
+    let form = || format!("not <owner/repo>#<number>@<full sha>: {s}");
+    let (name, head) = s.rsplit_once('@').ok_or_else(form)?;
+    let name = parse_reference(name).map_err(|_| form())?;
+    let (repo, pr) = crate::state::pr_of(&name, "").ok_or_else(form)?;
+    let head = head.to_string();
+    Ok((name, MergeAsked { repo, pr, head }))
+}
+
 fn parse_lock(s: &str) -> Result<(String, PathBuf), String> {
     match s.split_once('=') {
         Some((name, dir)) if !name.is_empty() && !dir.is_empty() => {
@@ -2860,6 +2880,20 @@ mod tests {
         for bad in ["7", "r#7", "o/r#x", "o/r"] {
             assert!(with_ref(bad).is_err(), "{bad}");
         }
+        let marked = |extra: &[&str]| {
+            let args = ["agent-fleet", "ask", "task:p/1", "q"].iter().chain(extra);
+            Cli::try_parse_from(args)
+        };
+        assert!(marked(&["--merge-yes", "Yes", "--head", "o/r#7@abc"]).is_ok());
+        assert!(marked(&["--merge-yes", "Yes", "--head", "o/r#pr7@abc"]).is_ok());
+        for bad in ["o/r#7", "7@abc", "r#7@abc", "o/r@abc", "abc"] {
+            assert!(
+                marked(&["--merge-yes", "Yes", "--head", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(marked(&["--merge-yes", "Yes"]).is_err());
+        assert!(marked(&["--head", "o/r#7@abc"]).is_err());
     }
 
     #[test]
