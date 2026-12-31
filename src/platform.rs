@@ -214,6 +214,9 @@ pub(crate) use os::{started, started_exact};
 /// `None` also when the system's clocks could not be read close enough together.
 pub(crate) use os::started_beside_files;
 
+/// When the computer came up, to the second.
+pub(crate) use os::booted_at;
+
 /// `pid`'s start as a stepped clock leaves it alone.
 pub(crate) use os::boot_start;
 

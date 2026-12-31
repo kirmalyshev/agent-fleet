@@ -504,7 +504,7 @@ impl Joined {
 
     /// The program as a line in the chat names it: a chat started by a person has no
     /// `AGENT_FLEET_INSTANCE`, so a named fleet's is said.
-    pub(super) fn command(&self) -> String {
+    pub(crate) fn command(&self) -> String {
         match self.seat.instance.as_str() {
             crate::client::DEFAULT_INSTANCE => "agent-fleet".into(),
             name => format!("agent-fleet --instance {}", crate::cmdline::sh_quote(name)),

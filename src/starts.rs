@@ -164,6 +164,14 @@ pub(crate) fn save(data: &Path, r: &Record) {
     }
 }
 
+/// The record as `before` had it: the start noted since did not happen.
+pub(crate) fn put_back(data: &Path, agent: &str, before: Read) {
+    match before {
+        Read::Found(r) => save(data, &r),
+        _ => remove(data, agent),
+    }
+}
+
 pub(crate) fn remove(data: &Path, agent: &str) {
     // What the status line last named goes with the record; a later run writes it anew.
     let _ = std::fs::remove_file(crate::context_snapshot::session_file(data, agent));
