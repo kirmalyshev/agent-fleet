@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -97,6 +98,15 @@ impl View {
             shown: Vec::new(),
             failed: 0,
         })
+    }
+
+    /// What the terminal shows now, as plain text.
+    pub(crate) async fn screen(&self) -> anyhow::Result<String> {
+        let got = Orca::new(self.bin.clone().into())
+            .screen(&self.handle)
+            .await?;
+        let text = got["read"]["text"].as_str();
+        Ok(text.context("Orca gave no screen")?.into())
     }
 
     async fn send(&self, text: &str) -> Result<(), Fault> {

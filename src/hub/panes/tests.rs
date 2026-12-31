@@ -34,8 +34,15 @@ struct Mux {
     scrolled: (u64, bool),
     /// How many calls of a method are acted on and get no answer.
     lost: BTreeMap<&'static str, u32>,
+    /// This call is acted on, and herdr hangs from there.
+    hangs: Option<&'static str>,
     /// The pane is gone.
     closed: bool,
+    /// herdr's id of the pane's terminal.
+    terminal: &'static str,
+    /// What the pane shows, and what herdr says of its agent.
+    screen: String,
+    status: &'static str,
 }
 
 struct Rig {
@@ -102,7 +109,11 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                 match method.as_str() {
                     // Asked with every check, so it is not among the writes a test counts.
                     "pane.get" => {
-                        json!({ "result": { "pane": { "scroll": { "offset_from_bottom": mux.scrolled.0 } } } })
+                        json!({ "result": { "pane": { "terminal_id": mux.terminal, "scroll": { "offset_from_bottom": mux.scrolled.0 } } } })
+                    }
+                    // The look before a held key; a history is read with another source.
+                    "pane.read" if req["params"]["source"] == "visible" => {
+                        json!({ "result": { "read": { "text": mux.screen } } })
                     }
                     "pane.scroll" if mux.scrolled.1 => {
                         json!({ "error": { "code": "unknown_method" } })
@@ -115,7 +126,7 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                     }
                     "agent.get" => match &mux.agent {
                         Some(name) => {
-                            json!({ "result": { "agent": { "agent": "claude", "name": name } } })
+                            json!({ "result": { "agent": { "agent": "claude", "name": name, "terminal_id": mux.terminal, "agent_status": mux.status } } })
                         }
                         None => json!({ "error": { "code": "agent_not_found" } }),
                     },
@@ -133,6 +144,9 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                     }
                 }
             };
+            if mux.lock().unwrap().hangs == Some(method.as_str()) {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
             let is_lost = match mux.lock().unwrap().lost.get_mut(method.as_str()) {
                 Some(left @ 1..) => {
                     *left -= 1;
@@ -242,7 +256,11 @@ esac
         calls: Vec::new(),
         scrolled: (0, false),
         lost: BTreeMap::new(),
+        hangs: None,
         closed: false,
+        terminal: "t1",
+        screen: String::new(),
+        status: "working",
     }));
     serve_mux(&sock, mux.clone());
     let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
@@ -1609,4 +1627,203 @@ async fn a_view_outlives_a_failed_check_and_ends_when_none_is_good_or_the_pane_i
     rig.mux.lock().unwrap().closed = true;
     let end = word(&mut socket).await;
     assert_eq!(end, json!({"type": "gone", "reason": "the pane is closed"}));
+}
+
+/// #2879: a herdr that restarted gives the pane's name to another terminal, with an agent of the
+/// same name in it.
+#[tokio::test]
+async fn nothing_is_typed_into_another_terminal_under_the_panes_name() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    // Before the first key: the terminal is known since the view began.
+    rig.mux.lock().unwrap().terminal = "t2";
+    say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
+    assert_eq!(
+        said(&mut socket).await,
+        json!({"type": "refused", "reason": "the pane was replaced", "from": 1, "n": 1, "fate": "not_sent"})
+    );
+    assert!(rig.calls().is_empty());
+    rig.mux.lock().unwrap().terminal = "t1";
+    say(&mut socket, json!({"type": "text", "text": "b", "n": 2})).await;
+    typed_up_to(&mut socket, 2).await;
+    assert_eq!(rig.typed(), "b");
+}
+
+/// #2879: herdr took a key and never answers. It may have arrived; what waited behind it is not
+/// typed, as its writer had not seen the gap.
+#[tokio::test]
+async fn a_write_that_hangs_is_given_up_in_time_with_all_that_waits_behind_it() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    rig.mux.lock().unwrap().hangs = Some("pane.send_text");
+    let started = Instant::now();
+    say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
+    until("the key is there", || rig.typed() == "a").await;
+    say(&mut socket, json!({"type": "text", "text": "\r", "n": 2})).await;
+    for (n, fate) in [(1, "may_have_arrived"), (2, "not_sent")] {
+        let no = said(&mut socket).await;
+        assert_eq!((&no["n"], &no["fate"]), (&json!(n), &json!(fate)), "{no}");
+    }
+    let took = started.elapsed();
+    assert!(
+        took >= TRIES_OF_A_WRITE && took < 2 * TRIES_OF_A_WRITE,
+        "{took:?}"
+    );
+    assert_eq!(rig.typed(), "a");
+}
+
+/// Letters, an Enter, a digit, an arrow and a message typed while herdr is away for longer than
+/// the gap in which a question is not known yet; `back` is what is there when it is back.
+async fn held_until(rig: &Rig, socket: &mut Socket, back: impl FnOnce(&mut Mux)) {
+    rig.away(true);
+    for input in [
+        json!({"type": "text", "text": "yes", "n": 1}),
+        json!({"type": "text", "text": "\r", "n": 2}),
+        json!({"type": "text", "text": "1", "n": 3}),
+        json!({"type": "key", "key": "down", "n": 4}),
+        json!({"type": "send", "text": "go", "anyway": true, "n": 5}),
+    ] {
+        say(socket, input).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    back(&mut rig.mux.lock().unwrap());
+    rig.away(false);
+}
+
+/// Every held key up to 5 is named as not sent, with `reason`.
+async fn none_is_typed(rig: &Rig, socket: &mut Socket, reason: &str, of: &str) {
+    let mut named = Vec::new();
+    while named.last() != Some(&5) {
+        let no = said(socket).await;
+        assert_eq!(
+            (&no["type"], &no["fate"]),
+            (&json!("refused"), &json!("not_sent")),
+            "{of}: {no}"
+        );
+        // The page shows the last one.
+        assert_eq!(no["reason"], reason, "{of}");
+        named.extend(no["from"].as_u64().unwrap()..=no["n"].as_u64().unwrap());
+    }
+    assert_eq!(named, [1, 2, 3, 4, 5], "{of}");
+    assert_eq!(rig.typed(), "", "{of}");
+}
+
+const ASKED: &str = "the pane did not answer for a moment and the agent asks something now: \
+                     look, then type it again";
+
+/// #2879: one of each shape that `dialog_open` knows; its own tests hold the variants.
+#[tokio::test]
+async fn what_was_held_is_not_typed_into_a_question_on_the_screen() {
+    // At the top of a tall pane, its cursor on no number (#3035).
+    let tall = format!(
+        "Which base?\n  1. main\n  2. dev\n❯ Submit\n\n\
+         Enter to select · ↑/↓ to navigate · Esc to cancel{}",
+        "\n".repeat(40)
+    );
+    for screen in [
+        &tall,
+        "Do you want to proceed?\n❯ 1. Yes\n  2. No",
+        "Do you want to proceed?\n› 2) No",
+        "Would you like to run the following command?\n\n  $ touch a\n\n› 1. Yes, proceed (y)\n  \
+         2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel",
+        "│ Which?\n│ Enter to select · ↑/↓ to navigate · Esc to cancel",
+        "Allow it?\nEsc to cancel",
+        "Which?\n  A\n\n↑/↓ to navigate · enter to select · esc to cancel",
+        "Which?\n  A\n\nenter to select · esc to cancel",
+        "Which?\n  A\n\nenter to submit · esc to cancel",
+        "Which?\n  A\n\nenter to confirm · esc to cancel",
+        "Which?\n  A\n\nspace to toggle · enter to submit ·\n esc to cancel\n\n\n",
+    ] {
+        let rig = rig().await;
+        let mut socket = rig.pane(LEAD).await;
+        held_until(&rig, &mut socket, |mux| mux.screen = screen.into()).await;
+        none_is_typed(&rig, &mut socket, ASKED, screen).await;
+    }
+}
+
+/// #2879: a question of a shape that the screen's rules do not know is told by herdr or by the
+/// hub's state, both later than it is on the screen.
+#[tokio::test]
+async fn what_was_held_waits_for_the_late_word_of_a_question_of_unknown_shape() {
+    const UNKNOWN: &str = "Shall I? [y/N]";
+    let late = Duration::from_millis(100);
+    {
+        let rig = rig().await;
+        let mut socket = rig.pane(LEAD).await;
+        held_until(&rig, &mut socket, |mux| mux.screen = UNKNOWN.into()).await;
+        tokio::time::sleep(late).await;
+        rig.mux.lock().unwrap().status = "blocked";
+        none_is_typed(&rig, &mut socket, ASKED, "herdr's word").await;
+    }
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    held_until(&rig, &mut socket, |mux| mux.screen = UNKNOWN.into()).await;
+    tokio::time::sleep(late).await;
+    blocked(&rig.hub);
+    none_is_typed(&rig, &mut socket, ASKED, "the hub's state").await;
+}
+
+/// #2879: with no question, all of it arrives, in order, and only after the wait; what is typed
+/// live next is not held.
+#[tokio::test]
+async fn what_was_held_is_typed_into_a_pane_that_stays_without_a_question() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    held_until(&rig, &mut socket, |mux| mux.screen = "❯ ".into()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.typed(),
+        "",
+        "not before the pane was free for long enough"
+    );
+    typed_up_to(&mut socket, 5).await;
+    assert_eq!(rig.typed(), "yes\r1<down>go\r");
+    // The person sees the question now and answers it.
+    rig.mux.lock().unwrap().screen = "Sure?\n❯ 1. Yes".into();
+    say(&mut socket, json!({"type": "text", "text": "1", "n": 6})).await;
+    typed_up_to(&mut socket, 6).await;
+}
+
+/// #2879: one lost call is no outage: the answer to a question that was known goes in, with what
+/// was typed right behind it.
+#[tokio::test]
+async fn an_answer_that_waited_only_for_a_moment_is_typed_into_the_question_it_answers() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    blocked(&rig.hub);
+    {
+        let mut mux = rig.mux.lock().unwrap();
+        mux.screen = "Sure?\n❯ 1. Yes".into();
+        mux.status = "blocked";
+        mux.lost.insert("agent.get", 1);
+    }
+    say(&mut socket, json!({"type": "text", "text": "1", "n": 1})).await;
+    say(&mut socket, json!({"type": "text", "text": "\r", "n": 2})).await;
+    typed_up_to(&mut socket, 2).await;
+    assert_eq!(rig.typed(), "1\r");
+}
+
+/// #2879: a question that came up while a key waited for a moment, and that nobody told the hub
+/// of yet, is not answered by it, nor by what was typed behind it.
+#[tokio::test]
+async fn a_key_that_waited_for_a_moment_is_not_typed_into_a_question_that_came_up_meanwhile() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    rig.away(true);
+    say(&mut socket, json!({"type": "text", "text": "\r", "n": 1})).await;
+    say(&mut socket, json!({"type": "text", "text": "1", "n": 2})).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.mux.lock().unwrap().screen = "Sure?\n❯ 1. Yes".into();
+    rig.away(false);
+    for (n, reason) in [(1, ASKED), (2, ASKED)] {
+        assert_eq!(
+            said(&mut socket).await,
+            json!({"type": "refused", "reason": reason, "from": n, "n": n, "fate": "not_sent"})
+        );
+    }
+    assert_eq!(rig.typed(), "");
+    // Typed live, with the question seen.
+    say(&mut socket, json!({"type": "text", "text": "1", "n": 3})).await;
+    typed_up_to(&mut socket, 3).await;
+    assert_eq!(rig.typed(), "1");
 }
