@@ -231,6 +231,13 @@ pub(super) async fn push_runs(bin: &str, repo: &str, commit: &str) -> Result<Vec
     Ok(runs.context("no list of runs")?.clone())
 }
 
+pub(super) async fn runs_that_are(bin: &str, repo: &str, status: &str) -> Result<Vec<Value>> {
+    let path = format!("repos/{repo}/actions/runs?status={status}&per_page=100");
+    let said: Value = serde_json::from_str(&text(bin, &["api", &path]).await?)?;
+    let runs = said["workflow_runs"].as_array();
+    Ok(runs.context("no list of runs")?.clone())
+}
+
 pub(super) async fn run_jobs(bin: &str, repo: &str, run: u64) -> Result<Value> {
     let path = format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100");
     serde_json::from_str(&text(bin, &["api", &path]).await?).context("gh api: bad JSON")
