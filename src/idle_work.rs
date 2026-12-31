@@ -33,7 +33,7 @@ const THEN_ROOT: Duration = Duration::minutes(30);
 const AGAIN: Duration = Duration::hours(4);
 /// The line over all leads: this many agents, each at rest for this long.
 const MANY: usize = 3;
-const LONG: Duration = Duration::minutes(60);
+pub(crate) const LONG: Duration = Duration::minutes(60);
 /// A ring names this many pieces of work.
 const NAMED: usize = 3;
 /// Why an issue is named before others: not which of its words fit, they are a stranger's.
