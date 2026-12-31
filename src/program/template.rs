@@ -26,6 +26,9 @@ pub(super) const PROGRAM: Program = Program {
     compaction: Compaction::Before,
     // Where it writes down what its answers cost, if the fleet can read it.
     token_log: TokenLog::No,
+    // The folders under `start.home` its conversations are in: `kill` then takes a trial with a
+    // home of its own for one that holds none of the fleet's.
+    conversations: &[],
     // Its folder in the user's cache dir: the sweep then takes it for no agent's.
     cache_dir: None,
     // The limit after which its turn is over: the work moves at once, without the stall grace.
@@ -138,12 +141,13 @@ fn the_template_answers_as_an_unknown_program_does() {
         sign_in,
         skills,
         token_log,
+        conversations,
     } = PROGRAM;
     assert!(Program::of(kind).is_none(), "the template is no program");
     assert!(offered == Offer::No && !queues_input && !takes_in);
     assert!(compaction == Compaction::of(none));
     assert!(turn_prompt.is_none() && !stop_check && typed.is_none() && newline.is_none());
-    assert!(matches!(token_log, TokenLog::No));
+    assert!(matches!(token_log, TokenLog::No) && conversations.is_empty());
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
     assert!(detaching.is_none());
     assert!(asking.levels.is_empty() && !asking.signalled && asking.questions.is_empty());

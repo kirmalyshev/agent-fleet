@@ -23,6 +23,7 @@ pub(super) const CLAUDE: Program = Program {
     queues_input: true,
     takes_in: true,
     token_log: TokenLog::Transcripts,
+    conversations: &[],
     compaction: Compaction::Before,
     cache_dir: Some("claude"),
     ends_turn_with: None,

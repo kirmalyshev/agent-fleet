@@ -201,6 +201,9 @@ pub(crate) struct Program {
     pub sign_in: Option<SignIn>,
     /// Where a host counts the tokens it spent (#1721).
     pub token_log: TokenLog,
+    /// The folders its conversations are in, under the folder `start.home` names; empty: not
+    /// known, and that folder says nothing of whose they are.
+    pub conversations: &'static [&'static str],
 }
 
 type FolderOf = fn(&dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf>;
