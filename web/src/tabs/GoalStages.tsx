@@ -7,6 +7,7 @@ import {Card} from '@astryxdesign/core/Card';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
+import {Token} from '@astryxdesign/core/Token';
 import type {GoalPage, Question, Round, RoundAnswer, Summary} from '../goals.ts';
 import {short} from '../goalsView.ts';
 import {load, save} from '../storage.ts';
@@ -76,13 +77,19 @@ function Asked({round, q, press, onSend, onTouched}: {round: Round; q: Question;
               return (
                 <Button
                   key={option}
+                  aria-label={q.recommended.includes(option) ? `${option} (recommended)` : option}
                   size={size}
                   variant={isPicked ? 'primary' : 'secondary'}
                   aria-pressed={isPicked}
                   label={q.recommended.includes(option) ? `${option} (recommended)` : option}
+                  // A long option takes the lines it needs: a cut one cannot be chosen knowingly.
+                  style={{height: 'auto', minHeight: isMobile ? 44 : 36, paddingBlock: 'var(--spacing-2)', whiteSpace: 'normal', justifyContent: 'flex-start', textAlign: 'start'}}
+                  endContent={q.recommended.includes(option) && <Token size="sm" color="green" label="Recommended" />}
                   isDisabled={press.isOff}
                   onClick={() => touch(isPicked ? picked.filter(p => p !== option) : q.several ? [...picked, option] : [option], words)}
-                />
+                >
+                  <span style={{display: 'block', width: '100%', whiteSpace: 'normal', textAlign: 'start'}}>{option}</span>
+                </Button>
               );
             })}
             {q.several && <Dim>Pick as many as you like.</Dim>}
@@ -172,6 +179,10 @@ function SummedUp({goal, summary, token}: {goal: GoalPage; summary: Summary; tok
     </VStack>
   );
 }
+
+/** Whether the block asks the person something: the top card would only point at it. */
+export const stagesAsk = ({course}: GoalPage) =>
+  course?.state === 'active' && ((course.at.stage === 'interview' && !!course.at.round) || course.at.stage === 'summary');
 
 export function GoalStages({goal, token}: {goal: GoalPage; token: string}) {
   const {isMobile} = useAppShellMobile();
