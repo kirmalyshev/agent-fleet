@@ -207,6 +207,7 @@ installers goes there.
 | `src/host/ran.rs` | The multiplexer server each agent was last seen running under (`ran-under.json`): a pane back at its shell under another server is a lost agent (#2215). |
 | `src/host/comeback.rs` | #2215: who was up under the multiplexer's server and what each held (`mux-up.json`); the list of those to come back when another one answers (`return.json`) and what is logged of it. |
 | `src/host/comeback/start.rs` | #2215: the host starts those of the list itself, one after the other, behind `[comeback] start` (off by default): the search for a session that already runs, the start, what an agent gets back, and who hears of one not brought back. |
+| `src/host/vacancy.rs` | #3163: while no coordinator runs, the look each minute whether one may start, and the start in a workspace of its own. |
 | `src/host/starts.rs` | The host's side of the start record: kept right on each scan, its session proved as soon as it is seen (#2215), and made for an agent already up that is proved the fleet's. |
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
@@ -368,6 +369,7 @@ installers goes there.
 | `src/context_snapshot.rs` | The context size of a claude session as its status line last said it: one file per agent, for the host and the hooks. |
 | `src/roles.rs` | The text a role starts with (#2823): `agents/<role>.md`, the machine's `rules.md`, the repository's `.agent-fleet/rules.md` of its default branch. |
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
+| `src/rotate/vacancy.rs` | What is kept while no coordinator runs after a rotation (`Vacant`, #3163), and how it stands in the rotation file for an older program. |
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge (and the lock that says so), and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |

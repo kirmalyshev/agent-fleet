@@ -318,9 +318,14 @@ impl Host {
         };
         let coordinator = record.source == Source::Coordinator;
         let second = || {
-            coordinator
-                .then(|| self.comeback_other_root(agent, since))
-                .flatten()
+            if !coordinator {
+                return None;
+            }
+            let dir = self.cfg.config_dir.as_deref();
+            if dir.is_some_and(crate::rotate::vacant) {
+                return Some("a rotation left no coordinator, and its look starts one".into());
+            }
+            self.comeback_other_root(agent, since)
         };
         if let Some(why) = self.comeback_elsewhere(&record).or_else(second) {
             hold(why);
@@ -411,11 +416,34 @@ impl Host {
         agent: &str,
         record: &Record,
     ) -> Result<(String, String), String> {
-        let folder = &record.folder;
+        let name = crate::agent_id::short(agent);
+        let (pane, workspace) = self.fresh_workspace(name, &record.folder).await?;
+        if let Err(e) = crate::pane_setup::pane_ready(&self.cfg.mux, &pane, name).await {
+            self.comeback_close(Some(workspace)).await;
+            return Err(format!("the shell of a new pane did not answer: {e:#}"));
+        }
+        Ok((pane, workspace))
+    }
+
+    /// Whether the return is starting `agent` now.
+    pub(in crate::host) fn comeback_starting(&self, agent: &str) -> bool {
+        let list = load::<List>(&self.cfg.data_dir, LIST);
+        list.is_some_and(|l| {
+            let e = l.agents.get(agent);
+            e.is_some_and(|e| e.state == Return::Starting)
+        })
+    }
+
+    /// A workspace of its own in `folder`, labelled `name`, which nobody typed into: its pane
+    /// and its id. Its shell may still be starting.
+    pub(in crate::host) async fn fresh_workspace(
+        &self,
+        name: &str,
+        folder: &str,
+    ) -> Result<(String, String), String> {
         if !Path::new(folder).is_dir() {
             return Err(format!("its folder {folder} is gone"));
         }
-        let name = crate::agent_id::short(agent);
         let open = herdr_call(&self.cfg.mux, "workspace.list", json!({})).await;
         let open = open.ok().and_then(|l| l["workspaces"].as_array().cloned());
         let Some(open) = open else {
@@ -436,14 +464,10 @@ impl Host {
         if open.iter().any(|w| w["workspace_id"] == workspace) {
             return Err(format!("a workspace is already open on {folder}"));
         }
-        if let Err(e) = crate::pane_setup::pane_ready(&self.cfg.mux, pane, name).await {
-            self.comeback_close(Some(workspace.to_string())).await;
-            return Err(format!("the shell of a new pane did not answer: {e:#}"));
-        }
         Ok((pane.to_string(), workspace.to_string()))
     }
 
-    async fn comeback_close(&self, workspace: Option<String>) {
+    pub(in crate::host) async fn comeback_close(&self, workspace: Option<String>) {
         if let Some(workspace) = workspace {
             let asked = json!({ "workspace_id": workspace });
             if let Err(e) = herdr_call(&self.cfg.mux, "workspace.close", asked).await {

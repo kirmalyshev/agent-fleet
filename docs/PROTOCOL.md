@@ -3717,8 +3717,8 @@ projection. When the local file has failed an attempt that the projection still 
 `Rotating`, the host publishes that `rotate.failed` again and repeats its `BLOCKED` tell.
 A coordinator that did not rotate, or whose rotation failed and left it in place,
 is asked again after its next compaction or 6 h, whichever comes first. A rotation that failed
-with the pane at its shell leaves no coordinator to ask: its standing leads are told now, and
-the `BLOCKED` tell to `coordinator` carries the start command and waits for the role's next
+with the pane at its shell leaves no coordinator to ask: its standing leads are told now that the
+host starts one by itself (below), and the `BLOCKED` tell to `coordinator` waits for the role's next
 holder. The fresh session a rotation starts counts anew. The projection is evidence for
 `doctor` and the other machines; it is not the host's gate.
 
@@ -3750,7 +3750,7 @@ threshold is never met.
 
 The machine's own authority is `coordinator-rotation.json` in its config dir, written whole and
 renamed: `Idle`, `Nudged`, `Rotating` (with the rotating agent id, its finish process pid
-pinned by start time, the handover text and the swap step), `Done` or `Failed`. Every local
+pinned by start time, the handover text and the swap step), `Vacant` (below), `Done` or `Failed`. Every local
 writer — the host's nudge and
 incarnation checks, `coordinator rotate`, and the detached finish process — applies one verb
 through the same transition table under the file lock and a refusal writes nothing. The host moves
@@ -3758,7 +3758,7 @@ the file to `Nudged` before it publishes the nudge, so a crash can delay a nudge
 its replacement session with it. While the recorded finish process lives, a second rotation is
 refused; when its start time could not be pinned or the live pid's start cannot be read,
 that ownership proof expires after the rotation's bounded waits instead of wedging forever. Once any reader proves that pid gone
-without a proof the swap succeeded, it moves the attempt to `Failed` and puts the handover back;
+without a proof the swap succeeded, it moves the attempt to `Failed`, or to `Vacant`, and puts the handover back;
 the attempt's agent id, not whoever
 holds the role when recovery runs, names the failure. The reader that makes this recovery owns
 its report: no later reader can see the dead `Rotating` state it already consumed. If the fresh
@@ -3783,6 +3783,25 @@ first `Start` write has no attempt to carry on `rotate.failed`; the finish child
 The host's re-nudge gate is this file: no nudge while it is `Rotating`; a `Nudged` entry for the
 current session holds for 6 h unless a later compaction arrives; a `Failed` entry for that
 session holds the retry for the same 6 h unless a later compaction arrives.
+
+`Vacant` (#3163): the old session has left its pane and no new one runs. An attempt that fails with
+the pane at its shell, or at `OldGone` or `Starting` whatever the pane says, ends there. In the file
+it is a `failed` with `at_shell: true`, as a program from before it reads it, with the whole state
+beside it in `vacant`. Such a `failed` without `vacant` is taken over when its `agent.up` names the
+agent and the pane; else only the card below comes. Once a minute, before every other gate of the
+rotation, the host looks whether a new coordinator may start: it follows the hub, no
+coordinator is up or being started on any computer (the lost session itself does not count: its end may never
+have been written), the old pane holds no program, the records say that the old session ended
+(`ended::ask`), no earlier one is noted as not proved ended, the seat is in a pane, and nothing runs
+in what an earlier try made. What cannot be told is a no. A yes begins a try: `Rotating` as the next attempt, owned by
+the host's own process, 8 minutes at most. It types nothing into the old pane, where a person's
+words may stand: it makes a workspace of its own in `[coordinator] cwd`, else where the old pane's shell stands,
+asks everything once more, and starts the session there with the rotation's prompt and the
+handover, whose age is said. A try that fails, panics or outlives its host goes back to `Vacant`
+and closes the workspace it made once nothing runs in it; the next one comes after 1, 2, 5 and then
+every 10 minutes. Out of `Vacant` leads only a coordinator that is up, anywhere, or the old session brought
+back in its pane before its end was written. While the hub does not answer nothing is started and
+no card can go out; both follow at the first pass after it answers.
 
 `agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
 `ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to

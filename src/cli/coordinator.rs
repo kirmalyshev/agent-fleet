@@ -148,6 +148,12 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             let attempt = std::env::var(crate::seat::ATTEMPT_ENV).ok();
             let data = crate::client::Paths::resolve(instance)?.dir;
             crate::seat::refuse_start_by_command(&data, attempt.as_deref())?;
+            if rotate::start_under_way(&dir) {
+                bail!(
+                    "the host is starting a new coordinator right now, in a workspace of its \
+                     own: nothing was started. Look again in some minutes"
+                );
+            }
             if let Some(why) = root_elsewhere(cli).await {
                 bail!("{why}");
             }
@@ -342,9 +348,6 @@ pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
     }
     Ok(())
 }
-
-/// The `[coordinator] cwd` folder of a rotation and the prompt file its new session reads.
-type Moved = (PathBuf, PathBuf);
 
 /// The socket the `herdr` CLI talks to from here.
 pub(crate) fn herdr_socket() -> Result<std::path::PathBuf> {
@@ -656,6 +659,7 @@ async fn rotation_start(
     let mut current = rotate::read_rotation(dir).await?;
     let stale_incarnation = match &current {
         rotate::Rotation::Nudged { session: old, .. }
+        | rotate::Rotation::Vacant { session: old, .. }
         | rotate::Rotation::Failed { session: old, .. } => old != &session,
         _ => false,
     };
@@ -1231,7 +1235,11 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             }
             let text = match over {
                 true => format!(
-                    "coordinator rotate failed: {reason}. The handover is back at {}; log: {}",
+                    "coordinator rotate failed: {reason}. {}The handover is back at {}; log: {}",
+                    match at_shell {
+                        true => format!("{}. ", rotate::LOOKS_AGAIN),
+                        false => String::new(),
+                    },
                     rotate::handover_path(&dir).display(),
                     log_path.display()
                 ),
@@ -1273,28 +1281,8 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
             return Err(anyhow::Error::msg(reason));
         }
-        let prep = || -> Result<(String, Vec<String>, Option<Moved>)> {
-            let folder = rotate::coordinator_folder(&dir)?;
-            let dir = std::path::absolute(&dir)?;
-            let name = rotate::name_of(&me.id, pane)?.to_string();
-            let prompt = rotate::rotated_prompt(
-                &setup::with_rules(&dir, setup::coordinator_prompt(&dir)?)?,
-                &handover,
-            );
-            // Its own file: a `coordinator claude` meanwhile must not drop the handover
-            // from the command a failure reports.
-            let file = setup::write_prompt(&dir, rotate::PROMPT_FILE, &prompt)?;
-            let argv = setup::claude_argv(
-                &file,
-                Some((pane, &name)),
-                rotate::ROTATED_OPENING,
-                crate::fleet_config::coordinator_model(&dir)?.as_deref(),
-                &setup::lean_args(&dir)?,
-            );
-            Ok((name, argv, folder.map(|f| (f, file))))
-        };
-        let (name, argv, folder) = match prep() {
-            Ok(prepared) => prepared,
+        let (name, argv, folder) = match rotate::prepare(&dir, &me.id, pane, &handover) {
+            Ok(p) => (p.name, p.argv, p.folder.map(|f| (f, p.prompt))),
             Err(e) => {
                 let reason = format!("{e:#}");
                 if let Err(w) =
@@ -1345,6 +1333,20 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 }
             }
         });
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (old_dir, old_session) = (dir.clone(), session.clone());
+        let old_writer = tokio::spawn(async move {
+            while let Some(held) = old_rx.recv().await {
+                let old = rotate::RotationEvent::Old {
+                    attempt,
+                    session: old_session.clone(),
+                    held,
+                };
+                if let Err(e) = rotate::update_rotation(&old_dir, &old).await {
+                    eprintln!("agent-fleet: rotate: write down the old session: {e:#}");
+                }
+            }
+        });
         // What a doorbell left unsent in the old session's box may name; unread: none is ours.
         let tells: std::collections::BTreeSet<String> = ctx
             .state()
@@ -1371,6 +1373,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     steps: Some(&step_tx),
                     tells: Some(&tells),
                     data: Some(&data),
+                    old: Some(&old_tx),
                     folder: folder
                         .as_ref()
                         .map(|(path, prompt)| rotate::Folder { path, prompt }),
@@ -1379,6 +1382,10 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             .await;
             drop(step_tx);
             drop(late_tx);
+            drop(old_tx);
+            if let Err(e) = old_writer.await {
+                eprintln!("agent-fleet: rotate: writer of the old session: {e:#}");
+            }
             if let Err(e) = step_writer.await {
                 eprintln!("agent-fleet: rotate: rotation step writer: {e:#}");
             }
