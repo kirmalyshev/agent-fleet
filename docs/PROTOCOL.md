@@ -691,6 +691,19 @@ while its goal is paused its 2 hours do not run, and they count anew from the re
 A host's and the hub's own events pass. A lead of a goal with stages sends its `spawn.requested`
 at once or not at all, never through the spool.
 
+The lead reads what was asked and answered with `agent-fleet goal interview <goal>`: every round,
+each question with its last answer ("as recommended" in words), the summary and a "Not yet" with
+its words. It reads them off the log, so a lead that took the goal over sees the same. The tell of
+an answered round names the command.
+
+A release whose switch over the stages is off (`writers::STAGES_ON`) holds nobody, also on a goal
+whose log has stages, so that it is one to go back to. The lock and a pause refuse nothing, a
+queued spawn's wait runs through a pause, the rows and `goal_stands` read the goal as one with no
+stages, and the two waits the hub writes for a stage ("Questions on the board: round N", "The
+summary on the board waits for your yes") are not shown. The hub still takes `goal.resumed` and
+`goal.understood`, which only end a hold, and refuses every other event of a stage. What the log
+says of the stages is kept: with the switch on again they stand as they were.
+
 ## Decisions
 
 A decision is an answered question, or what the person said in a chat. `agent-fleet goal decide` writes a note, `agent-fleet ask mark` an answer's mark, the board's presses

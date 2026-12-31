@@ -91,7 +91,11 @@ struct Folded {
 impl Folded {
     fn new(file: File) -> Self {
         Self {
-            state: State::default(),
+            state: {
+                let mut state = State::default();
+                state.stages_off = !crate::writers::STAGES_ON;
+                state
+            },
             book: matches!(file, File::Book).then(Book::default),
             kept: matches!(file, File::Host).then(Kept::default),
             last: None,
@@ -226,6 +230,8 @@ fn restore(
         }
         None => empty,
     };
+    // A saved state has the switch of the build that saved it: it is this one's that counts.
+    f.state.stages_off = !crate::writers::STAGES_ON;
     let keep = |f: &Folded, folded: usize| {
         let Some(file) = &file else { return };
         if matches!(kind, File::Host) && host::short_of_disk(file) {
@@ -450,7 +456,9 @@ mod tests {
     }
 
     fn whole(store: &Store) -> State {
-        State::fold(&store.all().unwrap())
+        let mut state = State::fold(&store.all().unwrap());
+        state.stages_off = !crate::writers::STAGES_ON;
+        state
     }
 
     fn saved_file(dir: &Path) -> std::path::PathBuf {
@@ -535,7 +543,9 @@ mod tests {
         let f = load(&saved_file(dir.path()), &store, build("b")).unwrap();
         let (saved, id) = (f.state, f.last.unwrap());
         assert_eq!(id, events[SAVE_EVERY - 1].id);
-        assert_eq!(saved, State::fold(&events[..SAVE_EVERY]));
+        let mut folded = State::fold(&events[..SAVE_EVERY]);
+        folded.stages_off = !crate::writers::STAGES_ON;
+        assert_eq!(saved, folded);
     }
 
     #[test]

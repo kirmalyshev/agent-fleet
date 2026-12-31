@@ -5,6 +5,7 @@ cli/assess 2
 cli/found 6
 cli/found/take 1
 cli/found/windows 1
+cli/goals/interview 1
 cli/leads 1
 cli/onboard/steps 1
 cli/priority 2

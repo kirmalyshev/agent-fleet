@@ -828,3 +828,88 @@ fn the_wait_of_a_round_stands_only_while_the_goal_is_open() {
     follow(&mut l, PERSON, returned(), Some(&closing));
     assert_eq!(waits(&l), ["Questions on the board: round 1"]);
 }
+
+/// One log, written with the switch on: a paused goal whose lead waits for the yes.
+fn written_with_the_switch_on(off: bool) -> Log {
+    let mut l = Log::with_goal();
+    l.s.stages_off = off;
+    l.by(PERSON, workflow(WorkflowMode::Interview, None));
+    l.by(LEAD, summed_up());
+    let wait = Known::GoalWaitAdded(crate::event::GoalWaitAdded {
+        goal: G.into(),
+        what: "The summary on the board waits for your yes".into(),
+        on: "operator".into(),
+        pr: None,
+        since: None,
+    });
+    l.by(LEAD, wait);
+    l.by(PERSON, paused());
+    l
+}
+
+/// The build one goes back to reads such a log and holds nobody; going forward again, the stages
+/// stand as they were.
+#[test]
+fn with_the_switch_off_a_goals_stages_hold_nobody() {
+    let task = "task:p/1";
+    for off in [true, false] {
+        let mut l = written_with_the_switch_on(off);
+        let since = l.at;
+        l.task(task, ROOT);
+        let e = l.event(ROOT, set(Some(G)), Some(task), None);
+        assert_eq!(l.s.refuses_locked(&e).is_none(), off);
+        assert_eq!(l.s.goal_locked(G).is_none(), off);
+        assert_eq!(l.s.refuses_start_by(LEAD).is_none(), off);
+        assert_eq!(l.s.leads_staged_goal(LEAD), !off);
+        let named: Vec<String> = vec!["o/r".into(), "--goal".into(), "fast-checks".into()];
+        assert_eq!(l.s.queue_clock(LEAD, &named, since).is_some(), off);
+        assert_eq!(l.goal().waits.is_empty(), off);
+        // A pause ends the stage's wait; the rows read what is left.
+        let ids: Vec<String> = l.goal().waits.keys().cloned().collect();
+        for id in ids {
+            let ended = Known::GoalWaitEnded(crate::event::GoalWaitEnded {});
+            l.re(LEAD, ended, &id);
+        }
+        let stands = crate::goal_stands::goal_stands(&l.s, G, since).map(|s| format!("{s:?}"));
+        assert_eq!(stands.is_some_and(|s| s.contains("Paused")), !off);
+        // What the goal holds is kept either way.
+        assert!(matches!(l.course(), Course::Paused { .. }));
+    }
+}
+
+/// With the switch off a resume and the person's yes are taken as ever; nothing else of a stage.
+#[test]
+fn with_the_switch_off_only_what_ends_a_hold_is_written() {
+    let mut l = written_with_the_switch_on(true);
+    let summary = match l.course() {
+        Course::Paused {
+            at: Step::Summary { id, .. },
+            ..
+        } => id.clone(),
+        other => panic!("{other:?}"),
+    };
+    let e = l.event(PERSON, resumed(), None, None);
+    assert_eq!(l.s.refuses_stages(&e), None);
+    l.apply(&e);
+    let e = l.event(PERSON, understood(), None, Some(&summary));
+    assert_eq!(l.s.refuses_stages(&e), None);
+    l.apply(&e);
+    // With the switch on again the same log has no wait left for that summary.
+    let mut on = written_with_the_switch_on(false);
+    let id = match on.course() {
+        Course::Paused {
+            at: Step::Summary { id, .. },
+            ..
+        } => id.clone(),
+        other => panic!("{other:?}"),
+    };
+    on.by(PERSON, resumed());
+    assert_eq!(on.goal().waits.len(), 1);
+    on.re(PERSON, understood(), &id);
+    assert!(on.goal().waits.is_empty());
+    for body in [paused(), workflow(WorkflowMode::Interview, None), asked()] {
+        let e = l.event(PERSON, body, None, None);
+        let why = l.s.refuses_stages(&e).unwrap();
+        assert!(why.contains("does not write"), "{why}");
+    }
+}

@@ -1845,6 +1845,10 @@ pub(crate) enum GoalCmd {
     },
     /// The wait is over (`agent-fleet goals` shows each one's id).
     Waited { wait: String },
+    /// The goal's interview from the log: each round with its answers, and each summary with what
+    /// the person said of it.
+    #[command(hide = !crate::writers::STAGES_ON)]
+    Interview { goal: String },
     /// Ask the person a round of questions on a goal: its lead.
     #[command(hide = !crate::writers::STAGES_ON)]
     Ask {

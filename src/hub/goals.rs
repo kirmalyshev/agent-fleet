@@ -1324,7 +1324,7 @@ pub(super) fn page(
     let worked = matches!(g.phase(), GoalPhase::Open | GoalPhase::Closing(_));
     let unsaid = worked && g.answers().lead().is_some() && works != Some(g.words.version);
     // Before the person's yes the interview is the confirming: no line asks for it yet.
-    let unsaid = unsaid && !g.course().before_yes();
+    let unsaid = unsaid && !state.course_of(g).before_yes();
     let behind = (unsaid || not_looked > 0).then(|| PageBehind {
         works,
         told_at: told_at(state, id, g),
@@ -1365,7 +1365,7 @@ pub(super) fn page(
         project_lead,
         between,
         decided: decided_by_leads,
-        course: g.course().clone(),
+        course: state.course_of(g).clone(),
         stages: false,
         writes: crate::writers::WRITERS_ON,
         rules: false,
@@ -1475,7 +1475,7 @@ impl Hub {
     pub(super) fn goal_page(&self, id: &str, now: DateTime<Utc>) -> Option<GoalPage> {
         let mut page = page(&self.state, id, self.book.get(), now)?;
         page.decisions_failed = self.book.failure();
-        page.stages = self.stages_on;
+        page.stages = !self.state.stages_off;
         // A reader knows the coordinator by that name, not by its agent's.
         if let crate::state::Course::Paused { by, .. } = &mut page.course
             && self.state.is_root(by)

@@ -293,6 +293,19 @@ impl Step {
     }
 }
 
+/// Whether `what` is a wait the hub wrote for a stage that waits for the person.
+pub(crate) fn is_stage_wait(what: &str) -> bool {
+    what.starts_with(ROUND_WAIT) || what == SUMMARY_WAIT
+}
+
+/// The person's yes and a resume.
+fn ends_a_hold(e: &Event) -> bool {
+    matches!(
+        &e.body,
+        crate::event::Body::Known(Known::GoalResumed(_) | Known::GoalUnderstood(_))
+    )
+}
+
 const NOT_HERE: &str = "the goal is at another stage";
 const NOT_YOU: &str = "that is not yours to say";
 const OLD: &str = "that was asked before; look again";
@@ -592,6 +605,11 @@ impl State {
             }
             g.course = next;
             g.moved = e.ts;
+            // The yes ends the summary's wait by itself too: a hub with the switch off writes no
+            // end of it, and the switch on again would find the wait standing.
+            if matches!(k, Known::GoalUnderstood(_)) {
+                g.waits.retain(|_, w| !is_stage_wait(&w.what));
+            }
         }
     }
 
@@ -609,12 +627,20 @@ impl State {
     }
 
     /// Why nothing new may start on `goal`, if nothing may (#3035).
+    /// The stages of `g` as every reader but the table takes them: none with the switch off
+    /// ([`State::stages_off`]), and as they were again with it on.
+    pub(crate) fn course_of<'a>(&self, g: &'a Goal) -> &'a Course {
+        const NONE: &Course = &Course::None;
+        if self.stages_off { NONE } else { &g.course }
+    }
+
     pub(crate) fn goal_locked(&self, goal: &str) -> Option<String> {
         let g = self.goals.get(goal)?;
-        if g.phase.ended() || !g.course.locks() {
+        let course = self.course_of(g);
+        if g.phase.ended() || !course.locks() {
             return None;
         }
-        Some(match &g.course {
+        Some(match course {
             Course::Paused { by, why, .. } => {
                 format!("{goal} is paused by {by}: {why}. Nothing new starts until it is resumed.")
             }
@@ -674,7 +700,7 @@ impl State {
             if !holds || g.phase.ended() {
                 continue;
             }
-            let paused = matches!(g.course, Course::Paused { .. });
+            let paused = matches!(self.course_of(g), Course::Paused { .. });
             if paused && (its.contains(&id.as_str()) || shut) {
                 return None;
             }
@@ -716,11 +742,15 @@ impl State {
         (self.roles.get(agent)).is_some_and(|r| is_lead_level(r.level))
     }
 
-    /// A goal's stages (#3035) at the hub's door: their events, with the release's switch (`on`)
-    /// and the table, and what a stage that is not passed yet refuses.
-    pub(crate) fn refuses_stages(&self, on: bool, e: &Event) -> Option<String> {
+    /// A goal's stages (#3035) at the hub's door: their events, by the release's switch
+    /// ([`State::stages_off`]) and the table, and what a stage that is not passed yet refuses.
+    pub(crate) fn refuses_stages(&self, e: &Event) -> Option<String> {
         match self.refuses_course(e) {
-            Some(_) if !on => Some("this release does not write a goal's stages yet".into()),
+            // With the switch off only what ends a hold is written, by the table as ever: an
+            // older program reads both.
+            Some(_) if self.stages_off && !ends_a_hold(e) => {
+                Some("this release does not write a goal's stages yet".into())
+            }
             Some(why) => why.err(),
             None => self.refuses_locked(e),
         }
@@ -776,7 +806,7 @@ impl State {
             } => Some(SUMMARY_WAIT.to_string()),
             _ => None,
         };
-        let ours = |what: &str| what.starts_with(ROUND_WAIT) || what == SUMMARY_WAIT;
+        let ours = is_stage_wait;
         let mut stands = false;
         for (wait, w) in &g.waits {
             if !ours(&w.what) {
@@ -860,6 +890,7 @@ impl State {
     /// is then sent or refused at once, never spooled: a refused line of the spool makes a host
     /// fold its whole log again.
     pub(crate) fn leads_staged_goal(&self, agent: &str) -> bool {
-        (self.goals.values()).any(|g| !g.course.is_none() && g.answers.lead() == Some(agent))
+        (self.goals.values())
+            .any(|g| !self.course_of(g).is_none() && g.answers.lead() == Some(agent))
     }
 }

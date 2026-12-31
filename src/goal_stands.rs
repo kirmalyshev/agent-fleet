@@ -209,11 +209,11 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
     }
     // The stages before the tasks and agents: what they say of a goal that may start nothing
     // would read as a fault.
-    if let Course::Paused { by, why, since, .. } = g.course() {
+    if let Course::Paused { by, why, since, .. } = s.course_of(g) {
         let (by, why) = (by.clone(), why.clone());
         return say(Why::Paused { by, why }, *since);
     }
-    if g.course().before_yes() {
+    if s.course_of(g).before_yes() {
         let (lead, since) = preparing(s, g, now);
         return say(Why::Preparing { lead }, since);
     }
