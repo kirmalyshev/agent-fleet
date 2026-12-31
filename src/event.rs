@@ -2333,6 +2333,10 @@ pub struct Dep {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BlockerRaised {
+    /// The agent a lead keeps at rest on purpose (#2576), on an event with no task. Readers only
+    /// for now: no writer sets it until the hub and every host read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub what: String,
     /// Who or what has to act: an agent, a resource, an ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2410,6 +2414,22 @@ pub struct AskRaised {
     /// says which mark the hub takes. Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_yes: Option<MergeYes>,
+    /// The one option that is a yes to work, and to which issues (#3172).
+    /// `State::refuses_builds` says which the hub takes. Read now, written once every host
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds: Option<Builds>,
+}
+
+/// Work the operator is asked for: `option`, alone or with a note behind it, agrees to each of
+/// `issues`. It approves nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Builds {
+    /// The text of one of the card's options.
+    pub option: String,
+    /// Each `owner/repo#n`.
+    pub issues: Vec<String>,
 }
 
 /// What a merge card's yes is: `option`, pressed as it is written, approves each of `merges` at

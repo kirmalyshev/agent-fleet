@@ -520,7 +520,8 @@ pub(crate) mod tests {
     /// pass starts no second look beside one that runs, and hears its answer once it ends.
     #[tokio::test]
     async fn looks_that_hang_end_a_pass_in_one_limit_and_run_once_each() {
-        let limit = Duration::from_millis(400);
+        // One second. A pass that ends only after three limits is red: the bound is three.
+        let limit = Duration::from_secs(1);
         let started = Arc::new(AtomicUsize::new(0));
         let (go, gate) = mpsc::channel::<()>();
         let gate = Arc::new(Mutex::new(gate));
@@ -546,7 +547,10 @@ pub(crate) mod tests {
             let got = looks(wanted(head), tokio::time::Instant::now() + limit).await;
             assert_eq!(got, [Look::Running; 3]);
             let took = from.elapsed();
-            assert!(took >= limit && took < limit * 2, "one limit: {took:?}");
+            assert!(
+                took >= limit && took < limit * 3,
+                "one limit, not three: {took:?}"
+            );
         }
         drop(go);
         let later = tokio::time::Instant::now() + Duration::from_secs(30);

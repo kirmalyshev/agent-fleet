@@ -23,13 +23,8 @@ for (const width of [390, 1440]) {
         await tab.locator('[data-square]').first().waitFor();
         assert.deepEqual(await overflow(tab), []);
       }
-      for (const title of ['Sent back', 'Time', 'Tokens']) {
-        // One tile is open at a time, so the first link to show is the next closed one.
-        const at = ['Sent back', 'Time', 'Tokens'].indexOf(title);
-        await tab.getByRole('link', {name: /the examples$/}).nth(at).click();
-        await tab.getByRole('list', {name: `${title}: examples`}).waitFor();
-        assert.deepEqual(await overflow(tab), []);
-      }
+      for (const title of ['Sent back', 'Time', 'Tokens']) await tab.getByText(title, {exact: true}).last().waitFor();
+      assert.equal(await tab.getByRole('link', {name: /the examples$/}).count(), 0);
     }));
 }
 

@@ -596,6 +596,9 @@ pub(super) enum TaskMove<'a> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Blocker {
+    /// The agent somebody above it keeps at rest on purpose (#2576): `State::kept`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub task: Option<String>,
     pub what: String,
     pub owner: Option<String>,
@@ -610,6 +613,17 @@ pub struct Blocker {
     pub started: Option<DateTime<Utc>>,
     pub by: String,
     pub since: DateTime<Utc>,
+}
+
+/// How long the word that an agent rests on purpose keeps its lead's rings away when it names no
+/// time (#2576): a forgotten one must not hide an idle agent for ever.
+const KEPT_FOR: chrono::Duration = chrono::Duration::days(7);
+
+impl Blocker {
+    /// Until when nobody is rung about the agent it keeps at rest.
+    pub(crate) fn quiet_until(&self) -> DateTime<Utc> {
+        self.wake_at.unwrap_or(self.since + KEPT_FOR)
+    }
 }
 
 /// How long after a declared wait the agent may still be seen working before the wait counts as
@@ -907,9 +921,32 @@ impl State {
         let worked = self.agents.get(id).and_then(|a| a.worked);
         self.blockers
             .values()
-            .filter(|b| b.task.is_none() && b.owner.is_none() && b.by == id)
+            .filter(|b| b.task.is_none() && b.owner.is_none() && b.agent.is_none() && b.by == id)
             .filter(|b| worked.is_none_or(|w| w <= b.since + WAIT_GRACE))
             .max_by_key(|b| b.since)
+    }
+
+    /// The word of a lead above `id`, or of a person, that it rests on purpose (#2576), with the
+    /// blocker's id. Unlike the agent's own wait it outlasts a turn: it ends when it is resolved,
+    /// when the agent is given a task after it, or with the agent.
+    pub(crate) fn kept(&self, id: &str) -> Option<(&str, &Blocker)> {
+        self.agents.get(id)?;
+        let given = (self.tasks.values())
+            .filter(|t| t.owner() == Some(id) && !t.state().is_terminal())
+            .filter_map(|t| t.assigned_at())
+            .max();
+        self.blockers
+            .iter()
+            .filter(|(_, b)| b.agent.as_deref() == Some(id))
+            .filter(|(_, b)| given.is_none_or(|g| g <= b.since))
+            .max_by_key(|(_, b)| b.since)
+            .map(|(k, b)| (k.as_str(), b))
+    }
+
+    /// Whether `actor` may keep `agent` at rest: a person, or somebody above it.
+    fn may_rest(&self, actor: &crate::event::Actor, agent: &str) -> bool {
+        actor.kind == ActorKind::Human
+            || (actor.id != agent && self.may_write_task(&actor.id, agent))
     }
 
     /// The open tasks the coordinator can act on now (#1779), oldest first: what its `WAKE`
@@ -958,7 +995,8 @@ impl State {
                     .blocked_by
                     .iter()
                     .any(|d| self.tasks.get(d).is_none_or(|d| !d.state().is_terminal()));
-                let waits = owner.is_some_and(|o| self.wait_of(o).is_some());
+                let waits =
+                    owner.is_some_and(|o| self.wait_of(o).is_some() || self.kept(o).is_some());
                 !(asked || led || blocked || dep || waits)
             })
             .collect();
@@ -1468,7 +1506,7 @@ impl State {
     }
 
     /// The repositories every host reports, keyed for `record_of`.
-    fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
+    pub(super) fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
         self.hosts
             .values()
             .flat_map(|h| {
@@ -1603,6 +1641,10 @@ impl State {
                     t.since = at;
                 }
             }
+        }
+        if gone {
+            self.blockers
+                .retain(|_, b| b.agent.as_deref() != Some(agent));
         }
         if !released.is_empty() {
             self.blockers.retain(|_, b| {
@@ -1816,10 +1858,15 @@ impl State {
                     t.blocked_by.remove(&d.on);
                 }
             }
+            // A word on another agent counts only from above it, and on no task.
+            Known::BlockerRaised(d)
+                if (d.agent.as_deref())
+                    .is_some_and(|a| e.task.is_some() || !self.may_rest(&e.actor, a)) => {}
             Known::BlockerRaised(d) => {
                 self.blockers.insert(
                     e.id.clone(),
                     Blocker {
+                        agent: d.agent.clone(),
                         task: e.task.clone(),
                         what: d.what.clone(),
                         owner: d.owner.clone(),
@@ -3321,6 +3368,7 @@ mod tests {
         let owner = "agent:h/s/a";
         let blocker = |task: &str| {
             agent_ev(Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
@@ -3359,11 +3407,106 @@ mod tests {
         }
     }
 
+    /// #2576: a lead keeps an agent of its own at rest on purpose.
+    #[test]
+    fn a_word_that_an_agent_rests_on_purpose_counts_from_above_it_and_ends() {
+        let (lead, worker, other) = ("agent:h/s/lead", "agent:h/s/w", "agent:h/s/x");
+        let at = |m: i64| DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::minutes(m);
+        let event = |m: i64, by: &str, kind: &str, data: serde_json::Value| -> Event {
+            let who = by.split(':').next().unwrap();
+            serde_json::from_value(serde_json::json!({"id": format!("e{m:03}"), "v": 1,
+                "ts": at(m), "actor": {"kind": who, "id": by}, "project": "p", "type": kind,
+                "data": data}))
+            .unwrap()
+        };
+        let mut log = Vec::new();
+        for (m, a) in [(1, lead), (2, worker), (3, other)] {
+            let up = serde_json::json!({"agent": a, "host": "h", "state": "idle"});
+            log.push(event(m, "host:h", "agent.up", up));
+        }
+        for (m, a, level) in [(4, lead, "domain-lead"), (5, other, "domain-lead")] {
+            let role = serde_json::json!({"agent": a, "level": level});
+            log.push(event(m, "human:p", "agent.role", role));
+        }
+        let role = serde_json::json!({"agent": worker, "level": "implementer", "lead": lead});
+        log.push(event(6, "human:p", "agent.role", role));
+        let keep = |m: i64, by: &str| {
+            let data = serde_json::json!({"agent": worker, "what": "kept for a trial"});
+            event(m, by, "blocker.raised", data)
+        };
+        let with = |more: Vec<Event>| State::fold(&[log.clone(), more].concat());
+        let kept = |s: &State| s.kept(worker).map(|(id, _)| id.to_string());
+
+        assert_eq!(kept(&with(vec![keep(10, lead)])).as_deref(), Some("e010"));
+        assert_eq!(
+            kept(&with(vec![keep(10, "human:p")])).as_deref(),
+            Some("e010")
+        );
+        for by in [other, worker] {
+            let s = with(vec![keep(10, by)]);
+            assert!(s.blockers.is_empty(), "{by} is not above it");
+        }
+        let s = with(vec![keep(10, lead)]);
+        assert!(s.wait_of(lead).is_none(), "it is no wait of the lead's own");
+        assert!(s.wait_of(worker).is_none());
+        let text = crate::doctor::held(&s, worker).unwrap();
+        assert_eq!(text, "held: kept for a trial");
+
+        // It outlasts a turn, and ends with a task given after it, an unblock or a retire.
+        let state = |m: i64, to: &str| {
+            let data = serde_json::json!({"agent": worker, "state": to});
+            event(m, "host:h", "agent.state", data)
+        };
+        let s = with(vec![
+            keep(10, lead),
+            state(20, "working"),
+            state(30, "idle"),
+        ]);
+        assert!(kept(&s).is_some());
+        let mut given = event(
+            20,
+            lead,
+            "task.assigned",
+            serde_json::json!({"agent": worker}),
+        );
+        given.task = Some("task:p/1".into());
+        assert_eq!(kept(&with(vec![keep(10, lead), given])), None);
+        let mut ended = event(20, lead, "blocker.resolved", serde_json::json!({}));
+        ended.re = Some("e010".into());
+        assert_eq!(kept(&with(vec![keep(10, lead), ended])), None);
+        let down = event(
+            20,
+            "host:h",
+            "agent.down",
+            serde_json::json!({"agent": worker}),
+        );
+        let s = with(vec![keep(10, lead), down]);
+        assert!(
+            crate::doctor::held(&s, worker).is_none(),
+            "it keeps no tree of an agent that is gone"
+        );
+    }
+
+    #[test]
+    fn a_blocker_of_the_old_shape_reads_and_is_what_is_written() {
+        let old = serde_json::json!({"what": "w"});
+        let d: BlockerRaised = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(d.agent, None);
+        assert_eq!(serde_json::to_value(&d).unwrap(), old);
+        let kept: Blocker = serde_json::from_value(serde_json::json!({"task": null, "what": "w",
+            "owner": null, "unblocks_when": null, "by": "agent:h/s/a",
+            "since": "2026-12-31T00:00:00Z"}))
+        .unwrap();
+        assert_eq!(kept.agent, None);
+        assert!(serde_json::to_value(&kept).unwrap().get("agent").is_none());
+    }
+
     #[test]
     fn a_gone_owner_releases_open_tasks_and_resolves_their_blockers() {
         let owner = "agent:h/s/a";
         let blocker = |task: &str| {
             agent_ev(Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
@@ -3527,6 +3670,7 @@ mod tests {
             }))
             .into_event();
             let blocker = agent_ev(Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
@@ -4826,6 +4970,7 @@ mod tests {
         let mut s = fleet();
         due_since(&mut s, chrono::Duration::days(3));
         let blocker = BlockerRaised {
+            agent: None,
             what: "the key".into(),
             owner: None,
             unblocks_when: None,

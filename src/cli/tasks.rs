@@ -849,6 +849,7 @@ pub(crate) async fn block(ctx: &Ctx) -> Result<()> {
         None => None,
     };
     let body = BlockerRaised {
+        agent: None,
         what: what.clone(),
         owner: owner.clone(),
         unblocks_when: until.clone(),
@@ -878,7 +879,7 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
     let me = ctx.me().await?;
     let s = ctx.client()?.state().await?;
     for (id, b) in &s.blockers {
-        if b.task.is_none() && b.owner.is_none() && b.by == me.id {
+        if b.task.is_none() && b.owner.is_none() && b.agent.is_none() && b.by == me.id {
             let e = Envelope::new(
                 me.clone(),
                 &ctx.cli.project,
@@ -889,6 +890,7 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
     }
     if let Some(what) = reason {
         let body = BlockerRaised {
+            agent: None,
             what: what.clone(),
             owner: None,
             unblocks_when: until.clone(),
@@ -929,6 +931,12 @@ fn still_held(h: &crate::doctor::AgentHold<'_>) -> Option<String> {
         )),
         AgentHold::Dep { task, dep } => Some(format!(
             "still held: {task} waits for {dep}; ends when that task does"
+        )),
+        AgentHold::Kept { id, b } => Some(format!(
+            "still held: {} (set by {}, since {}); ends with: agent-fleet unblock {id}",
+            b.what,
+            b.by,
+            b.since.format("%-d %b %H:%MZ")
         )),
         AgentHold::Wait(_) => None,
     }
@@ -1024,6 +1032,7 @@ where
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 lead: None,
@@ -1285,6 +1294,7 @@ where
                 addressee: addressee.clone(),
                 passes: passes.clone(),
                 merge_yes: None,
+                builds: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule,
@@ -2092,6 +2102,7 @@ mod tests {
     fn wait_clear_says_what_still_holds() {
         let at = "2026-12-27T07:46:00Z".parse().unwrap();
         let blocker = crate::state::Blocker {
+            agent: None,
             task: Some("task:r/1".into()),
             what: "tree not closed".into(),
             owner: None,
@@ -3293,6 +3304,7 @@ mod tests {
                 actor("agent:h/s/dead", ActorKind::Agent),
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: "wait".into(),
                     owner: None,
                     unblocks_when: None,

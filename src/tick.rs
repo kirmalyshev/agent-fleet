@@ -792,6 +792,24 @@ pub fn pr_writes(dry_run: bool, from_replica: bool, observed: Observed) -> Obser
 /// #848: the kind of the tell that wakes a PR's agent when the checks at its head end.
 pub const CHECKS_KIND: &str = crate::event::TellKind::Checks.wire();
 
+/// The one up agent whose worktree is on `branch` and whose spawn names `repo`.
+pub(crate) fn on_branch<'a>(
+    s: &'a crate::state::State,
+    repo: &str,
+    branch: &str,
+) -> Option<(&'a String, &'a crate::state::Agent)> {
+    // An agent without a spawn record names no repository: a same-named branch of another one
+    // must not take the ring.
+    let mut owners = s.agents.iter().filter(|(id, a)| {
+        crate::state::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref()) == Some(branch)
+            && crate::state::find_spawn(s, id)
+                .is_some_and(|sp| sp.request.repo.eq_ignore_ascii_case(repo))
+    });
+    // Two agents on one branch: which one owns the PR is unknown, so neither is told.
+    let one = owners.next()?;
+    owners.next().is_none().then_some(one)
+}
+
 /// #848: the CHECKS tells one tick owes: one per open PR whose checks at its head ended (all
 /// green, or the first red while others may still run) while its agent, the one up agent whose
 /// worktree is on the PR's branch and whose spawn names the PR's repository, is idle or done, no
@@ -819,16 +837,7 @@ pub fn checks_rings(
                 }
                 _ => continue,
             };
-            // An agent without a spawn record names no repository: a same-named branch of
-            // another one must not take the ring.
-            let mut owners = s.agents.iter().filter(|(id, a)| {
-                crate::state::worktree_of(s, a).and_then(|(_, w)| w.state.branch.as_deref())
-                    == Some(pr.branch.as_str())
-                    && crate::state::find_spawn(s, id)
-                        .is_some_and(|sp| sp.request.repo.eq_ignore_ascii_case(slug))
-            });
-            // Two agents on one branch: which one owns the PR is unknown, so neither is told.
-            let (Some((id, agent)), None) = (owners.next(), owners.next()) else {
+            let Some((id, agent)) = on_branch(s, slug, &pr.branch) else {
                 continue;
             };
             let reference = format!("{slug}#{}", pr.number);

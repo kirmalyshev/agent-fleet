@@ -697,12 +697,22 @@ pub fn daemon_hint(t: &Table, pid: u32) -> Option<&'static str> {
     )
 }
 
+/// A process of a session multiplexer (`scan::mux_of`), whose sessions may be anybody's.
+fn of_mux(t: &Table, pid: u32) -> bool {
+    crate::scan::mux_of(name(t, pid)).is_some()
+}
+
 /// Why no caller may ever signal `pid`: an agent, a pane, a multiplexer or daemon, or anything
 /// above one. What the watch reports hung must pass this, or its own `kill` line is refused.
 /// Every `agent-fleet` process counts a daemon here: a test daemon is only the named caller's
 /// own (`judge_in` proves whose), and the watch and the sweep never signal one either.
 pub fn never_killable(t: &Table, pid: u32) -> Option<String> {
-    protected(t, 0, pid, &|_| false)
+    protected(t, 0, pid, &|_| false).or_else(|| {
+        of_mux(t, pid).then(|| {
+            let role = crate::scan::mux_role(name(t, pid));
+            format!("a multiplexer {role}: what runs in it may be a person's")
+        })
+    })
 }
 /// Why `pid` must never be signalled by `me`, if it must not. `test_daemon` exempts a provable
 /// test daemon from the daemon refusal; the judge's ownership rules still decide whose it is.
@@ -839,6 +849,9 @@ pub struct Homes {
     /// `run --detach` groups' members, and everything under either — its detached jobs
     /// wherever they reparented, and the leftovers of a tree it killed (#143).
     pub marked: std::collections::HashSet<u32>,
+    /// Those of `marked` in a tree proven a test's own (`standin`): the one way a multiplexer
+    /// server is the caller's.
+    pub proven: std::collections::HashSet<u32>,
     /// The caller's declared role: a domain-lead or the root-coordinator may kill a proven
     /// orphan whose cwd is in no worktree recorded for another agent, as `keep` already allows.
     pub level: Option<crate::event::Level>,
@@ -1001,13 +1014,44 @@ pub fn named_trees(
 }
 
 /// Whether `pid` is, or runs under, a person's session: a login shell (`-bash`, `-zsh`: what
-/// sshd or a terminal starts for someone who logs in) or a `tmux`/`screen` server. An agent's
+/// sshd or a terminal starts for someone who logs in). An agent's
 /// remote job is `ssh host cmd`, a non-login shell; a held tree never makes a person's shell,
 /// or what they run in it, the agent's.
 fn interactive(t: &Table, pid: u32, sessions: &[u32]) -> bool {
     std::iter::once(pid)
         .chain(ancestors(t, pid))
-        .any(|p| sessions.contains(&p) || matches!(name(t, p), "tmux" | "screen"))
+        .any(|p| sessions.contains(&p))
+}
+
+/// Why `pid`, a multiplexer server, is not the caller's: anybody may have started it there, or
+/// work in it, so neither its folder nor a mark it carries says whose its sessions are. Only
+/// one proven a test's own (`Homes::proven`) is the caller's. The same for a client, which a person
+/// may be at. `None`: it is, or `pid` is no multiplexer's.
+fn spared_server(t: &Table, pid: u32, homes: &Homes) -> Option<String> {
+    (of_mux(t, pid) && !homes.proven.contains(&pid)).then(|| {
+        format!(
+            "pid {pid} ({}) is a multiplexer {}: what runs in it may be a person's. A test's \
+             own is ended here when its socket is in your scratch folder and nobody is attached; \
+             any other by the stop command of what started it",
+            name(t, pid),
+            crate::scan::mux_role(name(t, pid))
+        )
+    })
+}
+
+/// Why `pid`, in a multiplexer server, is not the caller's: its folder says nothing of whose it
+/// is there, so it takes the caller's mark.
+fn in_multiplexer(t: &Table, pid: u32, homes: &Homes) -> Option<String> {
+    let server = ancestors(t, pid).into_iter().find(|&p| of_mux(t, p))?;
+    (!homes.marked.contains(&pid)).then(|| {
+        format!(
+            "pid {pid} ({}) is not provably yours: it runs in the multiplexer {} {server} \
+             ({}) and carries no mark of yours",
+            name(t, pid),
+            crate::scan::mux_role(name(t, server)),
+            name(t, server)
+        )
+    })
 }
 
 /// The held tree (`Homes::held`) a cwd lies in, the deepest; None when it lies in none, or
@@ -1052,6 +1096,7 @@ pub fn homes(
     Homes {
         held: Vec::new(),
         sessions: Vec::new(),
+        proven: Default::default(),
         marked: std::collections::HashSet::new(),
         level: None,
         trees: worktrees.to_vec(),
@@ -1329,6 +1374,7 @@ pub fn judge_in(
             name(t, a)
         )),
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
+        None if let Some(why) = spared_server(t, pid, homes) => Err(why),
         // A doctor proof takes any caller's orphan in an unowned tree — a test daemon
         // still needs a worktree the caller owns (orphan_in_worktree decides).
         None if proved(false) && !test_daemon(pid) => Ok(()),
@@ -1340,6 +1386,7 @@ pub fn judge_in(
                 name(t, pid)
             ))
         }
+        None if let Some(why) = in_multiplexer(t, pid, homes) => Err(why),
         None if !interactive(t, pid, &homes.sessions)
             && (held_in(homes, cwd(pid).as_deref()).is_some() || homes.marked.contains(&pid)) =>
         {
@@ -2329,6 +2376,7 @@ mod tests {
                 held: vec![],
                 sessions: vec![],
                 marked: Default::default(),
+                proven: Default::default(),
                 level: None,
                 trees: wts.clone(),
                 mains: vec![],
@@ -2824,6 +2872,77 @@ mod tests {
         );
         for other in [700, 703, 999] {
             assert_eq!(daemon_hint(&t, other), None, "{other}");
+        }
+    }
+
+    /// A multiplexer server standing in a tree is nobody's leftover, by each of its names and
+    /// each way a folder makes an orphan the caller's: a tree it holds, its own worktree, and
+    /// for a lead a tree nobody has. Nor is what runs in one.
+    #[test]
+    fn a_multiplexer_server_is_spared_wherever_it_stands() {
+        let at = |_: u32| Some("/w/mine/web".to_string());
+        let ways = [
+            Homes {
+                held: vec!["/w/mine".into()],
+                ..Homes::default()
+            },
+            mine(),
+            Homes {
+                level: Some(Level::DomainLead),
+                ..Homes::default()
+            },
+        ];
+        for name in ["tmux", "tmux: server", "screen", "SCREEN", "zellij"] {
+            let mut t = fleet();
+            t.insert(700, proc_named(1, name));
+            t.insert(701, proc_named(700, "vim"));
+            t.insert(702, proc_named(1, "make"));
+            for (way, homes) in ways.iter().enumerate() {
+                let judged = |pid| judge_in(&t, ME, pid, |_| false, homes, &at, &|_| false);
+                assert_eq!(judged(702), Ok(()), "{way}: any other orphan there");
+                let why = judged(700).expect_err(&format!("{name}, way {way}"));
+                assert!(why.contains("is a multiplexer server"), "{why}");
+                let why = judged(701).expect_err(&format!("in {name}, way {way}"));
+                assert!(why.contains("runs in the multiplexer server 700"), "{why}");
+            }
+            // Neither a mark nor a report of the watch or doctor makes a server the caller's.
+            let marked = Homes {
+                marked: [700, 701].into(),
+                ..mine()
+            };
+            let judged = |homes: &Homes, pid, proof| {
+                judge_in(&t, ME, pid, |_| proof, homes, &at, &|_| false)
+            };
+            for proof in [false, true] {
+                assert!(judged(&marked, 700, proof).is_err(), "{name}: {proof}");
+                assert_eq!(judged(&marked, 701, proof), Ok(()), "its own by its mark");
+            }
+            assert!(never_killable(&t, 700).is_some(), "{name}");
+            // A test's own, proven whole (`standin`).
+            let proven = Homes {
+                proven: [700].into(),
+                ..marked
+            };
+            assert_eq!(judged(&proven, 700, false), Ok(()), "{name}");
+        }
+    }
+
+    /// A client is a multiplexer's process too, and as little the caller's; it is no server.
+    #[test]
+    fn a_multiplexer_client_is_spared_under_its_own_word() {
+        let at = |_: u32| Some("/w/mine/web".to_string());
+        let mut t = fleet();
+        t.insert(700, proc_named(1, "tmux: client"));
+        t.insert(701, proc_named(700, "vim"));
+        let judged = |pid| judge_in(&t, ME, pid, |_| false, &mine(), &at, &|_| false);
+        let whys = [
+            judged(700).unwrap_err(),
+            judged(701).unwrap_err(),
+            never_killable(&t, 700).unwrap(),
+        ];
+        for why in whys {
+            assert!(why.contains("multiplexer client"), "{why}");
+            assert!(!why.contains("multiplexer server"), "{why}");
         }
     }
 

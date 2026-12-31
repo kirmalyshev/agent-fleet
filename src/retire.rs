@@ -4514,7 +4514,7 @@ pub(crate) async fn unsent_in(mux: &Mux, kind: Option<&str>, pane: &str) -> Opti
 
 /// Refuses to close the pane an agent somebody started by hand was left in over a draft (#3075).
 /// A pane that is another agent's by now is not closed anyway.
-/// ponytail: a person's own pane only; every other one is #3085.
+/// ponytail: a person's own pane only; every other replaced agent's is #3169.
 async fn no_draft(
     state: &crate::state::State,
     agent: &str,

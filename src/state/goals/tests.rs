@@ -946,6 +946,7 @@ fn the_counts_add_up_and_an_ended_goal_lets_go_of_its_open_tasks() {
     let dep = Known::DepAdded(Dep { on: ids[4].clone() });
     l.say(ROOT, dep, Some(&ids[3]), None);
     let blocker = Known::BlockerRaised(BlockerRaised {
+        agent: None,
         what: "x".into(),
         owner: Some("h".into()),
         unblocks_when: None,
@@ -993,6 +994,7 @@ fn what_waits_for_the_person_is_counted_once() {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
         })
     };
     l.say(LEAD, ask(), Some(T), None);

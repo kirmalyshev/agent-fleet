@@ -829,6 +829,9 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // #2012: the times of the open PRs' checks, and the heads they were read of.
     let mut timed = Vec::new();
     let mut unread = false;
+    // #3173: the open PRs of each repository, whose running checks are looked at last.
+    let mut lists: Vec<(String, Vec<crate::prs::OpenPr>)> = Vec::new();
+    let mut lost_book = None;
     // #2233: for a first baseline, every PR on no live branch, sure or not.
     let mut unheld = tick::Snapshot::default();
     if cfg.prs {
@@ -886,6 +889,27 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         let spooled = tick::spooled_tells(&ctx.paths.spool());
         rings = tick::checks_rings(&state, results, &spooled);
         rings.extend(ci_time::rings(&state, chrono::Utc::now(), &spooled));
+        // #3173: before the red ones are read, so that the lost job of a run that is over runs
+        // again by then.
+        if !*dry_run && !*baseline && replica.is_none() {
+            let book = red_main::silent::again::Book::load(dir.join("ci-lost.json"));
+            let mut book = book.map_err(|e| format!("what it did before is not known: {e:#}"));
+            if let Ok(book) = &mut book {
+                let read = results.iter().chain(&others.results);
+                let read = read.filter_map(|(slug, prs)| Some((&**slug, &**prs.as_ref().ok()?)));
+                let read: Vec<(&str, &[_])> = read.collect();
+                // As it was before this goes on: the lists were read then.
+                let all = read
+                    .iter()
+                    .flat_map(|(r, prs)| prs.iter().map(move |p| (*r, p)));
+                let on = all.filter(|(r, p)| book.is_on(r, p));
+                let on: Vec<String> = on.map(|(r, p)| format!("{r}#{}", p.number)).collect();
+                rings.retain(|ring| !on.contains(&ring.reference));
+                let went = red_main::silent::again::go_on(&gh, &state, &dir, book, &read).await;
+                rings.extend(went);
+            }
+            lost_book = Some(book);
+        }
         // #1433: a red default branch, asked for all repositories at once.
         let jobs_file = dir.join("ci-jobs.json");
         let jobs = red_main::Cache::load(&jobs_file);
@@ -944,6 +968,11 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                     eprintln!("agent-fleet: tick: CI of {slug}'s default branch unknown: {e:#}");
                 }
             }
+        }
+        if !*dry_run && !*baseline && replica.is_none() {
+            // A list that could not be read has no PRs, and its default branch is still looked at.
+            let all = listed.results.into_iter().chain(others.results);
+            lists.extend(all.map(|(slug, prs)| (slug, prs.unwrap_or_default())));
         }
     }
     // #454: no `gh` needed; the host tells the implementer a veto or a gate refusal itself.
@@ -1145,6 +1174,51 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             eprintln!("agent-fleet: tick: pr.state of {what} not written: {e:#}");
         }
     }
+    write_rings(ctx, &host, rings).await;
+    // A tick that failed above does not count; a quiet one does.
+    if woke.is_ok()
+        && !*dry_run
+        && let Err(e) = tick::write_completed(&tick::completed_path(&dir), chrono::Utc::now())
+    {
+        eprintln!("agent-fleet: tick: completion not recorded: {e:#}");
+    }
+    // #3173: last, as it may wait a minute for its second look: nothing else waits with it.
+    if let Some(book) = lost_book.filter(|_| !lists.is_empty()) {
+        let silent = lost_machines(&dir, &lists).await;
+        let mut book = book;
+        let book = book.as_mut().map_err(|why| why.as_str());
+        let silent = red_main::silent::again::act(&gh, &state, &dir, book, silent).await;
+        let spooled = tick::spooled_tells(&ctx.paths.spool());
+        write_rings(
+            ctx,
+            &host,
+            red_main::silent::rings(&state, &silent, &spooled),
+        )
+        .await;
+    }
+    woke
+}
+
+/// #3173: the running jobs of the open PRs and default branches whose machine is gone.
+async fn lost_machines(
+    dir: &std::path::Path,
+    lists: &[(String, Vec<crate::prs::OpenPr>)],
+) -> Vec<red_main::silent::Silent> {
+    let file = dir.join("ci-files.json");
+    let cache = red_main::Cache::load(&file);
+    let repos: Vec<_> = lists
+        .iter()
+        .map(|(r, prs)| (r.as_str(), &prs[..]))
+        .collect();
+    let gh = crate::forge::program();
+    let found = red_main::silent::look(&gh, &repos, &cache, red_main::silent::APART).await;
+    if let Err(e) = cache.save(&file) {
+        eprintln!("agent-fleet: tick: workflow files not kept: {e:#}");
+    }
+    found
+}
+
+async fn write_rings(ctx: &Ctx, host: &Actor, rings: Vec<MsgSent>) {
     for ring in rings {
         let what = format!("{} {} to {}", ring.kind, ring.reference, ring.to);
         println!("coordinator tick: {what}");
@@ -1156,14 +1230,6 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             eprintln!("agent-fleet: tick: {what} not written: {e:#}");
         }
     }
-    woke?;
-    // Last, so a tick that failed above does not count; a quiet one does.
-    if !*dry_run
-        && let Err(e) = tick::write_completed(&tick::completed_path(&dir), chrono::Utc::now())
-    {
-        eprintln!("agent-fleet: tick: completion not recorded: {e:#}");
-    }
-    Ok(())
 }
 
 pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {

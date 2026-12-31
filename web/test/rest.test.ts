@@ -28,7 +28,7 @@ test('the lost tells are listed and filtered by why', () => {
 test('only lost doorbells are red; no stats, no facts', () => {
   assert.deepEqual(doorbellFacts(STATS).filter(f => f.standsOut).map(f => [f.label, f.standsOut]), [['lost, undelivered > 10 min', 'red']]);
   assert.deepEqual([doorbellFacts(null), hubFacts(null)], [[], []]);
-  assert.equal(hubFacts(STATS)[0].value, '1440m 00s');
+  assert.equal(hubFacts(STATS)[0].value, 'Up for 1 day');
   assert.deepEqual(flowFacts('p', FLOW['storefront-checkout-and-payments-service']).filter(f => f.standsOut).map(f => f.standsOut), ['orange']);
 });
 
