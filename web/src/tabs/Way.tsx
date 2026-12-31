@@ -3,7 +3,7 @@
 import {Link} from '@astryxdesign/core/Link';
 import {Text} from '@astryxdesign/core/Text';
 import type {Holds as Held, Way} from '../goals.ts';
-import {brief, goalAddress} from '../goalsView.ts';
+import {goalAddress, spelled} from '../goalsView.ts';
 
 const HUES = {done: 'var(--color-text-green)', working: 'var(--color-text-primary)', yours: 'var(--color-text-orange)', held: 'var(--color-text-orange)', todo: 'var(--color-border-emphasized)'};
 const KINDS = ['done', 'working', 'yours', 'held', 'todo'] as const;
@@ -27,6 +27,9 @@ export function Bar({way, width = 160}: {way?: Way; width?: number | string}) {
   );
 }
 
+/** "5 h", "1 day", "3 days". */
+const lasted = (since: string, now: number) => spelled(since, now).replace(/^1 d$/, '1 day').replace(/ d$/, ' days');
+
 /** The line under a goal's words; the goal's page is where it is answered. */
 export function Holds({id, holds, now}: {id: string; holds?: Held; now: number}) {
   if (!holds) return null;
@@ -34,7 +37,7 @@ export function Holds({id, holds, now}: {id: string; holds?: Held; now: number})
   return (
     <Link href={goalAddress(id)}>
       <Text type="supporting" display="block" wordBreak="break-word" maxLines={2}>
-        <span style={{color, fontWeight: holds.line === 'operator' ? 600 : 400}}>{`${holds.text}${holds.since ? `, for ${brief(holds.since, now)}` : ''}`}</span>
+        <span style={{color, fontWeight: holds.line === 'operator' ? 600 : 400}}>{[holds.text, holds.since ? `, ${lasted(holds.since, now)}` : '', holds.rest ? `: ${holds.rest}` : ''].join('')}</span>
       </Text>
     </Link>
   );

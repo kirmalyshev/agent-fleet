@@ -81,7 +81,7 @@ export type GoalMark = 'asking' | 'working' | 'stuck' | 'idle' | 'none';
 /** A goal's tasks by the part of its bar each is in (#2576). */
 export type Way = {done: number; working: number; yours: number; held: number; todo: number};
 /** Why a goal moves or does not, in the hub's words. */
-export type Holds = {line: 'moves' | 'operator' | 'stuck'; text: string; since?: string};
+export type Holds = {line: 'moves' | 'operator' | 'stuck'; text: string; since?: string; /** Said after `since`. */ rest?: string};
 
 export type GoalRow = {
   way?: Way;

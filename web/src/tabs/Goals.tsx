@@ -100,10 +100,11 @@ const askedSays = (at: string, now: number) => `You asked the coordinator for a 
 const Moved = ({row, now}: {row: GoalRow; now: number}) =>
   row.stillDays ? <Token size="sm" color="yellow" label={`${row.stillDays} days ago`} /> : <Text color="secondary" hasTabularNumbers textWrap="nowrap">{ago(row.moved, now)}</Text>;
 
-/** A goal that waits for its first yes: said on its row, answered on its page. */
-const StartIt = ({id}: {id: string}) => (
+/** A goal that waits for its first yes: said on its row, answered on its page. It has no line of
+ *  its own yet, so what else of it waits is counted here. */
+const StartIt = ({id, n = 0}: {id: string; n?: number}) => (
   <Link href={goalAddress(id)} type="supporting" hasUnderline>
-    <Text type="supporting" weight="semibold">Start it?</Text>
+    <Text type="supporting" weight="semibold">{`${n ? `${n} wait${n === 1 ? 's' : ''} for you · ` : ''}Start it?`}</Text>
   </Link>
 );
 
@@ -120,7 +121,7 @@ function GoalLink({row, skew}: {row: GoalRow; skew: number}) {
           </Link>
           {isProposed(row) && !asksToAccept(row) && !not.away && <Proposed />}
           <Holds id={row.id} holds={row.holds} now={Date.now() - skew} />
-          {asksToAccept(row) && !not.away && <StartIt id={row.id} />}
+          {asksToAccept(row) && !not.away && <StartIt id={row.id} n={row.waits?.n} />}
           <NotAGoalLine id={row.id} {...not} skew={skew} />
         </VStack>
       </StackItem>
@@ -163,7 +164,7 @@ function PhoneGoal({row, lead, now, skew, isLeadNamed = true}: {row: GoalRow; le
           {row.askedAt && <Dim>{askedSays(row.askedAt, now)}</Dim>}
           <Bar way={row.way} width="100%" />
           <Holds id={row.id} holds={row.holds} now={now} />
-          {asksToAccept(row) && <StartIt id={row.id} />}
+          {asksToAccept(row) && <StartIt id={row.id} n={row.waits?.n} />}
         </VStack>
       }
       endContent={row.stillDays ? <Token size="sm" color="yellow" label={brief(row.moved, now)} /> : <Text type="supporting" color="secondary" hasTabularNumbers>{brief(row.moved, now)}</Text>}

@@ -738,10 +738,11 @@ fn a_row_says_how_far_its_goal_is_and_why_it_stands() {
     let a = row("goal:a");
     assert_eq!(a["way"]["todo"], 1, "{a}");
     assert_eq!(a["holds"]["line"], "stuck");
-    assert_eq!(a["holds"]["text"], "No agent has “task:p/1” yet");
+    assert_eq!(a["holds"]["text"], "Nobody works on it");
     let waits = row("goal:b")["holds"].clone();
     assert_eq!(waits["line"], "operator");
-    assert_eq!(waits["text"], "Waits for you: Say which bank");
+    assert_eq!(waits["text"], "Waits for you");
+    assert_eq!(waits["rest"], "Say which bank");
     assert!(waits["since"].is_string());
     // A proposed goal stands nowhere yet.
     assert!(row("goal:c").get("holds").is_none());
