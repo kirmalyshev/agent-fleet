@@ -150,6 +150,7 @@ fn an_own_server_and_asking_pass() {
         "ssh box tmux kill-server",
         "env -i HOME={S}/h PATH=\"$PATH\" herdr server stop",
         "env -i HOME={S}/h herdr --session s server stop",
+        "env -i AGENT_FLEET_JOB=agent:h/s/me HOME={S}/h PATH=\"$PATH\" herdr server stop",
         "env -i HOME={S}/h -S 'herdr server stop'",
         "env -S 'tmux -L mytest' kill-server",
         "systemctl --user status agent-fleet-tmux",
