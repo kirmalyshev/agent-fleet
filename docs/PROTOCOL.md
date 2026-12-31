@@ -1439,8 +1439,9 @@ diff cannot become the baseline silently. `TICK` joins the coordinator digest, a
 tick still counts as pending until that digest is read. The snapshot holds only what is the root's to
 act on: per host, whether it is under its disk floor (`pressure=disk`, else `-`; load, memory and
 swap are left out), each quota's exhaustion, probes, and each watched open PR while it is red: not a
-draft, and failing a check or conflicting (`branch=<b> health=failing|conflict title=<t>`),
-whoever's PR it is, since a lead has no tick of its own. A green PR's new heads, its opening and
+draft, and failing a check or conflicting (`health=failing|conflict`, under its number: no title
+and no branch, which are its author's words), whoever's PR it is, since a lead has no tick of its
+own. A green PR's new heads, its opening and
 its merge are its agent's to report and are not in the snapshot, unless no live agent of this
 fleet works on its branch (an agent of another fleet, or one that retired): then nobody here would
 report it, and a PR that is not red stays in as `health=unowned`. While an agent's branch cannot be
