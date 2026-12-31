@@ -116,6 +116,14 @@ impl View {
         Ok(())
     }
 
+    /// While herdr is away the terminal of a new view is not known: each write asks for its own.
+    pub(crate) fn is_same(&self, other: &View) -> bool {
+        let terminals = self.terminal.get().zip(other.terminal.get());
+        self.session == other.session
+            && self.pane == other.pane
+            && terminals.is_none_or(|(a, b)| a == b)
+    }
+
     /// Whether `of`, an agent's or a pane's answer, names the terminal this view began with. A
     /// herdr that names none leaves it at the other checks.
     fn is_same_terminal(&self, of: &Value) -> bool {

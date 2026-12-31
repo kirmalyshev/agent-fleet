@@ -246,6 +246,10 @@ pub(crate) struct View {
 }
 
 impl View {
+    pub(crate) fn is_same(&self, other: &View) -> bool {
+        (self.server, self.pid, &self.pane) == (other.server, other.pid, &other.pane)
+    }
+
     pub(crate) async fn find(
         instance: &str,
         session: &str,

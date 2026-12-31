@@ -28,11 +28,12 @@ use super::{Scope, Shared, Tokens, error, operator_only, reject};
 use crate::event::AgentState;
 use crate::event::Level;
 use crate::mux::ORCA_BIN;
-use crate::mux::view::{AGAIN, Checks, Fault, Fit, Output, View, answered, sessions};
+use crate::mux::view::{AGAIN, Checks, Fault, Fit, Output, Proof, View, answered, sessions};
 use crate::pane_failures::Failures;
 use crate::pane_input::{
     self, Gate, Held, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms,
 };
+use crate::pane_keeper::{self, Joined, Names, Owner, Real, Says, Start, Word, said_to};
 use crate::program::Program;
 use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
 use crate::state::State;
@@ -40,6 +41,9 @@ use crate::state::State;
 mod remote;
 use remote::Offered;
 pub(super) use remote::{Ping, Remote, control, host_view};
+
+/// By who opened the page: a paired phone, or the board.
+pub(super) type PageNames = Names<Option<Peer>>;
 
 /// The WebSocket subprotocol of a pane. The token is offered beside it as `token.<hex>`: a
 /// browser cannot set `Authorization` on a WebSocket, and a token never goes in a URL.
@@ -50,6 +54,8 @@ const MAX_INPUT: usize = 1 << 20;
 const CHECK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
 /// How often a view is told the hub's clock, for what is typed to come back with.
 const BEAT: Duration = Duration::from_secs(1);
+/// How long a page that gives its name waits for the check of the pane.
+const ASKED: Duration = Duration::from_millis(500);
 /// A browser that takes nothing for this long is gone.
 const STALLED: Duration = Duration::from_secs(30);
 /// The sizes `Fit to this screen` may ask for.
@@ -410,6 +416,23 @@ enum Size {
     Release,
 }
 
+/// What ends the socket of a page that gave its name, once its reader is gone.
+struct Socketed {
+    line: u64,
+    words: mpsc::Sender<Word>,
+    open: Arc<()>,
+}
+
+impl Socketed {
+    fn of(page: &Joined) -> Socketed {
+        Socketed {
+            line: page.line,
+            words: page.words.clone(),
+            open: page.open.clone(),
+        }
+    }
+}
+
 async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target: View) {
     let (mut sink, mut stream) = socket.split();
     let (out, mut queued) = mpsc::channel::<Message>(16);
@@ -432,7 +455,8 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     }
     // Before any frame: from a hub that says so, silence means the socket is dead, and the page
     // may offer its composer.
-    for said in ["answers", "composes"] {
+    // The last one: what is typed may be sent again under the page's name.
+    for said in ["answers", "composes", "remembers"] {
         let said = json!({ "type": said }).to_string();
         let _ = out.send(Message::Text(said.into())).await;
     }
@@ -444,6 +468,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
     let (typed, inputs) = mpsc::channel::<Sent>(1024);
+    let named: Arc<Mutex<Option<Socketed>>> = Arc::default();
     // Apart from the input task, so a probe's answer never waits for a pane call. Only the newest
     // waits: the page asks several at once and listens for the last one's number.
     let (probe, mut probes) = watch::channel(None);
@@ -475,26 +500,98 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     };
     let reader = {
         let heard = heard.clone();
+        let (hub, seat, target, out) = (hub.clone(), seat.clone(), target.clone(), out.clone());
+        let named = named.clone();
         async move {
-            while let Some(Ok(message)) = stream.next().await {
+            let mut page: Option<Joined> = None;
+            'read: loop {
+                let message = tokio::select! {
+                    message = stream.next() => message,
+                    said = said_to(&mut page) => match said {
+                        Some(text) => match out.send(Message::Text(text.into())).await {
+                            Ok(()) => continue,
+                            Err(_) => break 'read,
+                        },
+                        None => break 'read,
+                    },
+                };
+                let Some(Ok(message)) = message else {
+                    break 'read;
+                };
                 *heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                if let Message::Text(text) = message
-                    && let Ok(sent @ Sent { .. }) = serde_json::from_str::<Sent>(&text)
-                {
-                    if matches!(sent.input, Input::Probe) {
-                        let _ = probe.send(sent.n);
-                    } else if typed.send(sent).await.is_err() {
-                        return;
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(sent @ Sent { .. }) = serde_json::from_str::<Sent>(&text) else {
+                    let went = match serde_json::from_str::<Says>(&text) {
+                        Ok(Says::Name {
+                            name,
+                            sent,
+                            ended,
+                            beat,
+                            after,
+                            ..
+                        }) if page.is_none() => {
+                            if is_ending(&hub) {
+                                break 'read;
+                            }
+                            // Now, before the check of the pane: that is no part of its way.
+                            let start = Start::now(sent, ended, beat, after);
+                            page = join(&hub, &seat, &target, name, start).await;
+                            // It may have begun to end meanwhile.
+                            if page.is_none() && is_ending(&hub) {
+                                break 'read;
+                            }
+                            *named.lock().unwrap_or_else(|e| e.into_inner()) =
+                                page.as_ref().map(Socketed::of);
+                            let said = pane_keeper::named(page.as_ref());
+                            out.send(Message::Text(said.to_string().into()))
+                                .await
+                                .is_ok()
+                        }
+                        Ok(Says::Heard { n }) => match &page {
+                            Some(page) => {
+                                let line = page.line;
+                                page.say(Word::Heard { line, n }).await.is_ok()
+                            }
+                            None => true,
+                        },
+                        _ => true,
+                    };
+                    if went {
+                        continue;
                     }
+                    break 'read;
+                };
+                if matches!(sent.input, Input::Probe) {
+                    let _ = probe.send(sent.n);
+                    continue;
+                }
+                let went = match &page {
+                    Some(page) if sent.input.is_typed() => page.input(sent).await.is_ok(),
+                    _ => typed.send(sent).await.is_ok(),
+                };
+                if !went {
+                    break 'read;
                 }
             }
+            let Some(page) = page.as_mut().filter(|p| p.words.is_closed()) else {
+                return;
+            };
+            // The hub ends. An input that came in just now must not cost the page the last word.
+            while let Some(text) = page.said.recv().await {
+                if out.send(Message::Text(text.into())).await.is_err() {
+                    return;
+                }
+            }
+            let _ = out.send(Message::Close(None)).await;
+            // To the page's own close: what is left unread could take the last word with it.
+            let read = async { while let Some(Ok(_)) = stream.next().await {} };
+            let _ = tokio::time::timeout(pane_keeper::LAST, read).await;
         }
     };
     let typist = Own {
-        failures: Failures::new("hub", &seat.agent),
-        hub: hub.clone(),
-        seat: seat.clone(),
-        target: target.clone(),
+        pane: Pane::new(&hub, &seat, &target),
         sizes,
     };
     let input = pane_input::type_in(typist, inputs, out.clone());
@@ -510,6 +607,22 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         () = beats => {}
     }
     drop(out);
+    let page = named.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // Held to the end of this function: until all is written.
+    let mut _open = None;
+    if let Some(Socketed { line, words, open }) = page {
+        _open = Some(open);
+        let removed = seat.peer.as_ref().is_some_and(|p| !p.still_paired());
+        let stop = match removed {
+            true => Some("this device was removed".to_string()),
+            false => replaced(&hub, &seat),
+        };
+        // First: the call under way ends, and no name leads back to it.
+        if let Some(why) = stop {
+            let _ = words.send(Word::Stop { why }).await;
+        }
+        let _ = words.send(Word::Closed { line }).await;
+    }
     let abort = writer.abort_handle();
     if tokio::time::timeout(STALLED, writer).await.is_err() {
         abort.abort();
@@ -524,29 +637,79 @@ fn uploaded(hub: &Shared, file: &str) -> Option<String> {
     crate::files::here(&dir, file).then(|| format!("{} ", crate::files::dropped(&dir.join(file))))
 }
 
-/// Whether the fold has the agent wait at a prompt.
-fn is_blocked(hub: &Shared, seat: &Seat) -> bool {
-    seat_of(hub, &seat.agent)
-        .2
-        .is_some_and(|s| s.state == AgentState::Blocked)
+/// Since when the fold has the agent wait at a prompt.
+fn asks_since(hub: &Shared, agent: &str) -> Option<u64> {
+    let hub = hub.lock().unwrap_or_else(|e| e.into_inner());
+    let agent = hub.state.agents.get(agent)?;
+    (agent.state == AgentState::Blocked).then(|| agent.since.timestamp_millis().max(0) as u64)
 }
 
-/// What a view of one of this machine's own panes types with.
-struct Own {
+/// Whether the hub ends: a page gives its name to the next one.
+fn is_ending(hub: &Shared) -> bool {
+    let hub = hub.lock().unwrap_or_else(|e| e.into_inner());
+    hub.pane_names.ends.is_ending()
+}
+
+/// The writer of the page `name`, and this socket as its newest. `None`: it types without.
+async fn join(
+    hub: &Shared,
+    seat: &Seat,
+    target: &View,
+    name: String,
+    start: Start,
+) -> Option<Joined> {
+    // So that the terminal is known: a name is of one. A multiplexer that is away now is no
+    // reason to refuse the page its name: that is when keys wait.
+    let asked = tokio::time::timeout(ASKED, still_there(hub, seat, target)).await;
+    if let Ok(Err(fault)) = asked
+        && fault.proof == Proof::Refused
+    {
+        return None;
+    }
+    let owner = Owner {
+        name,
+        opener: seat.peer.clone(),
+        agent: seat.agent.clone(),
+        life: seat.life.clone(),
+        target: target.clone(),
+    };
+    let hand = Real::new(Pane::new(hub, seat, target), target);
+    let mut hub = hub.lock().unwrap_or_else(|e| e.into_inner());
+    hub.pane_names.join(owner, start, hand)
+}
+
+/// One of this machine's own panes, and what each write into it asks first.
+struct Pane {
     failures: Failures,
     hub: Shared,
     seat: Seat,
     target: View,
+}
+
+impl Pane {
+    fn new(hub: &Shared, seat: &Seat, target: &View) -> Pane {
+        Pane {
+            failures: Failures::new("hub", &seat.agent),
+            hub: hub.clone(),
+            seat: seat.clone(),
+            target: target.clone(),
+        }
+    }
+}
+
+/// What a view of one types with.
+struct Own {
+    pane: Pane,
     sizes: mpsc::Sender<Size>,
 }
 
-impl Gate for Own {
+impl Gate for Pane {
     async fn may(&self) -> Result<(), Fault> {
         still_there(&self.hub, &self.seat, &self.target).await
     }
 
-    fn blocked(&self) -> bool {
-        is_blocked(&self.hub, &self.seat)
+    fn asks_since(&self) -> Option<u64> {
+        asks_since(&self.hub, &self.seat.agent)
     }
 
     fn file(&self, file: &str) -> Option<String> {
@@ -561,7 +724,7 @@ impl Gate for Own {
 impl Typist for Own {
     async fn take(&self, input: Input, beat: Option<u64>, held: &Held) -> Took {
         match input {
-            Input::History { lines } => Took::Answer(match self.target.history(lines).await {
+            Input::History { lines } => Took::Answer(match self.pane.target.history(lines).await {
                 Ok(text) => json!({ "type": "history", "text": text }).to_string(),
                 Err(why) => refused(&why),
             }),
@@ -570,7 +733,7 @@ impl Typist for Own {
                 let _ = self.sizes.send(Size::Release).await;
                 Took::Quiet
             }
-            Input::Fit { cols, rows } => match self.may().await {
+            Input::Fit { cols, rows } => match self.pane.may().await {
                 Ok(()) => {
                     let cols = cols.clamp(*COLS.start(), *COLS.end());
                     let rows = rows.clamp(*ROWS.start(), *ROWS.end());
@@ -582,7 +745,7 @@ impl Typist for Own {
             Input::Probe => Took::Quiet,
             typed => {
                 let timely = Timely {
-                    gate: self,
+                    gate: &self.pane,
                     beat,
                     // A tab opened by a build before the beats sends none, and must not go
                     // dumb (#2632). It can be `false` once no such tab is left: a release
@@ -590,7 +753,7 @@ impl Typist for Own {
                     may_lack: true,
                     clock: wall_ms,
                 };
-                pane_input::write(&timely, &self.target, typed, held).await
+                pane_input::write(&timely, &self.pane.target, typed, held).await
             }
         }
     }

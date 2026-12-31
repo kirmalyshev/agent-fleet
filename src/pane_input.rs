@@ -67,12 +67,18 @@ pub(crate) struct Sent {
     /// on (#2500, #2632).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) beat: Option<u64>,
+    /// How many ms after that beat it was typed. Only of a page that gave its name (#2879).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) after: Option<u64>,
+    /// The page kept it back, or sends it again. Of such a page too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) kept: bool,
     #[serde(flatten)]
     pub(crate) input: Input,
 }
 
 impl Input {
-    fn is_typed(&self) -> bool {
+    pub(crate) fn is_typed(&self) -> bool {
         match self {
             Input::Text { .. }
             | Input::Paste { .. }
@@ -88,7 +94,7 @@ impl Input {
     }
 }
 
-fn printable(text: &str) -> bool {
+pub(crate) fn printable(text: &str) -> bool {
     !text.chars().any(char::is_control)
 }
 
@@ -116,8 +122,14 @@ impl Arrow {
 pub(crate) trait Gate: Sync {
     /// Why nothing may be written into the pane now, if so. Asked right before each write.
     fn may(&self) -> impl Future<Output = Result<(), Fault>> + Send;
-    /// Whether the agent waits at a prompt, where a paste and an Enter would pick an answer.
-    fn blocked(&self) -> bool;
+    /// Since when the agent waits at a prompt, in ms of the wall clock; `None`: it does not.
+    fn asks_since(&self) -> Option<u64>;
+    /// Whether it does: a paste and an Enter would pick an answer there.
+    fn blocked(&self) -> bool {
+        self.asks_since().is_some()
+    }
+    /// The write begins: until here nothing of it was sent.
+    fn writes(&self) {}
     /// What is pasted for an uploaded file; `None` for one there is none of.
     fn file(&self, file: &str) -> Option<String>;
     /// Where the calls that failed are counted for the log.
@@ -234,8 +246,8 @@ impl<G: Gate, C: Fn() -> u64 + Sync> Gate for Timely<'_, G, C> {
         Ok(())
     }
 
-    fn blocked(&self) -> bool {
-        self.gate.blocked()
+    fn asks_since(&self) -> Option<u64> {
+        self.gate.asks_since()
     }
 
     fn file(&self, file: &str) -> Option<String> {
@@ -252,7 +264,7 @@ pub(crate) fn refused(why: &str) -> String {
 }
 
 /// What became of typed keys that are not confirmed (#2879), for a page to list them by it.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Fate {
     NotSent,
@@ -275,7 +287,7 @@ pub(crate) fn refused_keys(why: &str, fate: Fate) -> Value {
     json!({ "type": "refused", "reason": why, "fate": fate })
 }
 
-const AT_PROMPT: &str = "the agent waits at a prompt";
+pub(crate) const AT_PROMPT: &str = "the agent waits at a prompt";
 
 fn at_prompt() -> String {
     let mut said = refused_keys(AT_PROMPT, Fate::NotSent);
@@ -284,7 +296,7 @@ fn at_prompt() -> String {
 }
 
 /// Everything numbered up to `n` is written to the pane, or was refused by a message before this one.
-fn confirmed(n: u64) -> String {
+pub(crate) fn confirmed(n: u64) -> String {
     json!({ "type": "typed", "n": n }).to_string()
 }
 
@@ -300,7 +312,7 @@ enum Call<'a> {
 }
 
 /// Of what waited behind a call that was given up.
-const BEHIND: &str = "what was typed before it did not go through";
+pub(crate) const BEHIND: &str = "what was typed before it did not go through";
 /// Of what was held and is not typed into a question: its writer did nothing wrong. Said of all
 /// that waited behind it too, as a page shows the last refusal.
 const ASKS_NOW: &str = "the pane did not answer for a moment and the agent asks something now: \
@@ -454,6 +466,7 @@ async fn once(
         }
     }
     let write = async {
+        gate.writes();
         match call {
             Call::Text(text) => target.text(text).await,
             Call::Paste(text) => target.paste(text).await,
@@ -474,6 +487,37 @@ async fn once(
         gate.failures().note(Step::Write, fault);
     }
     written
+}
+
+/// One try of `input` for a caller that makes the next one itself (#2879): of part 0, or of the
+/// Enter behind a message, part 1. A multiplexer that hangs holds the pane no longer than
+/// [`TRIES`], however long the caller goes on.
+pub(crate) async fn one_try(
+    gate: &impl Gate,
+    target: &View,
+    input: &Input,
+    part: usize,
+    until: Instant,
+    free: Option<Duration>,
+) -> Result<(), Fault> {
+    let made;
+    let call = match input {
+        Input::Send { anyway, .. } if part == 1 => Call::Enter { anyway: *anyway },
+        Input::Send { anyway, .. } if !anyway && gate.blocked() => return Err(AT_PROMPT.into()),
+        Input::Send { text, files, .. } => {
+            made = message(gate, text, files)?;
+            Call::Paste(&made)
+        }
+        Input::File { file } => {
+            made = gate.file(file).ok_or("the hub no longer has that file")?;
+            Call::Paste(&made)
+        }
+        Input::Text { text } => Call::Text(text),
+        Input::Paste { text } => Call::Paste(text),
+        Input::Key { key } => Call::Key(key.name()),
+        Input::History { .. } | Input::Fit { .. } | Input::Release | Input::Probe => return Ok(()),
+    };
+    once(gate, target, &call, until.min(Instant::now() + TRIES), free).await
 }
 
 /// Writes what `input` types, once the gate lets it.
@@ -610,6 +654,7 @@ pub(crate) async fn type_in<M: From<String> + Send>(
             mut input,
             mut n,
             mut beat,
+            ..
         }) = next
         else {
             return;
@@ -715,8 +760,8 @@ mod tests {
         async fn may(&self) -> Result<(), Fault> {
             Ok(())
         }
-        fn blocked(&self) -> bool {
-            false
+        fn asks_since(&self) -> Option<u64> {
+            None
         }
         fn file(&self, _: &str) -> Option<String> {
             None

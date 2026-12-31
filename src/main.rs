@@ -81,8 +81,10 @@ mod page_source;
 mod pane;
 mod pane_failures;
 mod pane_input;
+mod pane_keeper;
 mod pane_setup;
 mod pane_shell;
+mod pane_writer;
 mod peers;
 mod per_pr;
 mod platform;
@@ -798,6 +800,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Not in `serve`: tests call it in-process, and this sets the process PATH (#634).
             host::init_path().await;
             let host = ctx.host_name();
+            pane_keeper::end_with_a_last_word();
             hub::serve(
                 listen,
                 &db,
@@ -875,6 +878,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Before the host hides itself: after that it cannot set its own score (#2216).
             limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
+            pane_keeper::end_with_a_last_word();
             log_to_file("host", &ctx);
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {

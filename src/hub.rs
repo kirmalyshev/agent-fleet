@@ -119,6 +119,8 @@ pub struct Hub {
     local: panes::Local,
     /// The other machines that offer their panes (#2500).
     remote: panes::Remote,
+    /// The pages that type into this machine's panes and gave their name (#2879).
+    pane_names: panes::PageNames,
     /// The hub's `pane-tokens` file, read at each connection.
     pane_tokens: Option<PathBuf>,
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
@@ -433,6 +435,7 @@ impl Hub {
             tally_reads: 0,
             local: panes::Local::default(),
             remote: Default::default(),
+            pane_names: Default::default(),
             pane_tokens: None,
             instance: None,
             quiet_tells: false,
@@ -2977,6 +2980,12 @@ pub async fn serve(
         let operator = Scope::Shared(tokens.own.clone());
         phones::start(&shared, config, dir, operator);
     }
+    (shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pane_names
+        .ends)
+        .are_mine();
     let app = router_shared(shared.clone(), tokens);
     match exe {
         Ok(exe) => {
@@ -2998,7 +3007,13 @@ pub async fn serve(
                         .unwrap_or_else(|e| e.into_inner())
                         .waiters
                         .release();
-                    tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
+                    // Before the lock below, which each write into a pane asks for.
+                    let last_words = async {
+                        let wait = tokio::time::sleep(Duration::from_millis(200));
+                        tokio::join!(wait, crate::pane_keeper::last_word());
+                    };
+                    let runtime = tokio::runtime::Handle::current();
+                    tokio::task::block_in_place(|| runtime.block_on(last_words));
                     // Between requests: one that writes twice (an answer) is not cut in half.
                     let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
                     held.drain();
