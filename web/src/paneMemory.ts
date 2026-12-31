@@ -103,6 +103,8 @@ export function paneMemory() {
   };
   const isOn = () => mode === 'open' || mode === 'full';
   const isWaiting = () => queue.length > 0 && !isOn();
+  /** By what it is not in, so that a new state is one of these until it says otherwise. */
+  const isSaid = () => isNamed && !['off', 'away', 'stopped'].includes(mode);
   const step = (part: Partial<Step> = {}): Step => {
     const was = waiting.has(self);
     if (was !== isWaiting()) {
@@ -178,12 +180,16 @@ export function paneMemory() {
     isKeeping: () => mode !== 'off' && mode !== 'stopped',
     /** What is typed now is kept: nothing before it was given up. */
     isTaking: () => mode === 'away' || mode === 'naming' || mode === 'open',
+    /** This page said its name on this socket, and types under it: a word that ends typing is for it. */
+    isSaid,
+    /** A composed message went on this socket and has no end yet: its answer is on the way. */
+    isAnswerDue: () => isOn() && queue.some(e => e.settle),
     /** Something is kept back. */
     isWaiting,
     /** Until the oldest of what is kept back is given up. */
     left: () => (isWaiting() ? Math.max(0, HOLDS_MS - since(queue[0].pressed)) : null),
     /** Since when an answer is waited for on this socket. */
-    askedAt: () => (isOn() ? (queue[0]?.sentAt ?? null) : isNamed && (mode === 'naming' || mode === 'shut') ? namedAt : null),
+    askedAt: () => (isOn() ? (queue[0]?.sentAt ?? null) : isSaid() ? namedAt : null),
     hasMessage: () => queue.some(e => e.settle),
 
     remembers() {
@@ -263,7 +269,7 @@ export function paneMemory() {
     },
     /** The program ends: all up to `n` is settled, and nothing after it was typed or will be. */
     last(n: number) {
-      if (!isNamed || !['naming', 'open', 'full', 'shut'].includes(mode)) return step();
+      if (!isSaid()) return step();
       if (mode !== 'shut') move(mode === 'full' ? 'shut' : 'away');
       const done = queue.filter(e => e.n !== undefined && e.n <= n);
       queue = queue.filter(e => e.n === undefined || e.n > n);

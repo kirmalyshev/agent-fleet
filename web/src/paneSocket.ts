@@ -211,7 +211,7 @@ export function paneSocket({open, answerMs, isFar, isHidden, onLink, onHeard, on
         if (own) return own({how: 'refused', why: message.why, isBlocked: !!message.blocked});
       }
       // Final, or typing there was turned off: what is held is never typed.
-      if (message.type === 'gone' ? message.isFinal : message.type === 'machine' && !message.isTyping && ['naming', 'open'].includes(memory.mode())) act(memory.stop());
+      if (message.type === 'gone' ? message.isFinal : message.type === 'machine' && !message.isTyping && memory.isSaid()) act(memory.stop());
       if (message.type === 'gone') move({state: 'gone', why: message.why, ...(message.isFinal && {isFinal: true})});
       onHeard(message);
     }
@@ -308,7 +308,7 @@ export function paneSocket({open, answerMs, isFar, isHidden, onLink, onHeard, on
       clearTimeout(old);
       if (isKept && memory.isKeeping()) return drop();
       // A message sent a moment before the pane was left: its answer is on the way.
-      const isAsked = pending.some(p => p.settle) || (memory.mode() === 'open' && memory.hasMessage());
+      const isAsked = pending.some(p => p.settle) || memory.isAnswerDue();
       if (socket && isAsked) closing = setTimeout(leave, answerMs);
       else leave();
     },

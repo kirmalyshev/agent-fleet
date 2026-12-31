@@ -634,6 +634,78 @@ test('a final end and typing turned off give up what is kept, and the next socke
   }
 });
 
+/** Brings the page to `full`, or to `shut` with its name said on the socket and not answered. */
+const filled = {
+  full: (v: ReturnType<typeof view>) => {
+    v.up();
+    v.line.answers = false;
+    v.type('x'.repeat(MOST));
+    assert.deepEqual(v.type('n'), [false]);
+  },
+  shut: (v: ReturnType<typeof view>) => {
+    v.up();
+    v.last().end();
+    v.type('a');
+    assert.equal(v.socket().send(tooMuch), false);
+    v.line.answers = false;
+    pass(250);
+    v.up();
+  },
+};
+
+test('typing turned off stops a page that is full, or shut with its name said', () => {
+  for (const mode of ['full', 'shut'] as const) {
+    const v = view({isFar: true});
+    filled[mode](v);
+    assert.equal(v.memory.mode(), mode);
+    const {name} = v.last().said.find(m => m.type === 'name')!;
+    v.last().hub({type: 'machine', host: 'attic', typing: false, why: 'off'});
+    assert.equal(v.memory.mode(), 'stopped', mode);
+    assert.equal(v.memory.hasMessage() || v.memory.isWaiting(), false);
+    const typed = v.pane.length;
+    v.last().end();
+    v.line.answers = true;
+    pass(5000);
+    v.up();
+    assert.notEqual(v.last().said.find(m => m.type === 'name')!.name, name, mode);
+    assert.equal(v.pane.length, typed, 'nothing of it goes later');
+  }
+});
+
+test('“not yet” as the first word of a fresh socket stops neither a page that is away nor one that is shut', () => {
+  for (const mode of ['away', 'shut'] as const) {
+    const v = view({isFar: true});
+    v.up();
+    const {name} = v.last().said.find(m => m.type === 'name')!;
+    v.last().end();
+    v.type('a');
+    if (mode === 'shut') v.socket().send(tooMuch);
+    pass(250);
+    v.last().hub({type: 'machine', host: 'attic', typing: false, why: 'not yet'});
+    assert.equal(v.memory.mode(), mode);
+    v.last().hub({type: 'machine', host: 'attic', typing: true});
+    v.up();
+    assert.equal(v.last().said.find(m => m.type === 'name')!.name, name, mode);
+    assert.deepEqual(v.pane, ['a'], mode);
+    assert.equal(v.memory.mode(), 'open');
+  }
+});
+
+test('a composed message on its way as the pane is left waits for its answer, also when the page is full', () => {
+  const v = view();
+  v.up();
+  v.line.answers = false;
+  const outcomes: Outcome[] = [];
+  v.socket().send({type: 'paste', text: 'hello'}, undefined, o => outcomes.push(o));
+  v.type('x'.repeat(MOST));
+  assert.equal(v.memory.mode(), 'full');
+  v.socket().close();
+  assert.deepEqual([outcomes, v.last().isClosed], [[], false]);
+  v.last().hub({type: 'typed', n: 1});
+  assert.deepEqual(outcomes, [{how: 'typed'}]);
+  assert.equal(v.last().isClosed, true);
+});
+
 test('a name that was stopped while the page was away is changed for a new one', () => {
   const v = view();
   v.up();
