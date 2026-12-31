@@ -31,7 +31,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
 use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
-use crate::state::{AskState, BOARD_TASK, State};
+use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -1319,7 +1319,9 @@ impl Hub {
             } else {
                 DONE_SHOWN
             };
-            finished.is_some_and(|at| now - at >= shown)
+            // A report that comes late is shown its own day.
+            let from = finished.map(|at| answered_at(id).map_or(at, |said| at.max(said)));
+            from.is_some_and(|at| now - at >= shown)
         };
         let sent: Vec<Value> = ids
             .into_iter()
@@ -1355,7 +1357,7 @@ impl Hub {
                     // An answer's line counts its age from the answer.
                     "since": answered_at(id).unwrap_or(since),
                     "state": state,
-                    "outcome": work.map(|w| self.state.outcome_of(w)),
+                    "outcome": work.map(|w| self.state.line_outcome(w)),
                     "answer": work.and_then(|w| match &w.phase {
                         crate::state::GivenPhase::Answered { words, .. } => Some(words),
                         crate::state::GivenPhase::Open => None,
@@ -1402,7 +1404,9 @@ impl Hub {
             self.state
                 .given_work
                 .iter()
-                .filter(|(id, w)| w.chat.is_none() && !mail.contains_key(id))
+                .filter(|(id, w)| {
+                    w.chat.is_none() && !w.waits_for_report() && !mail.contains_key(id)
+                })
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
@@ -2291,8 +2295,6 @@ const PRESS_TYPE: &str = "msg.sent";
 const GIVEN_SHOWN: usize = 3;
 /// How long a finished one stays listed (#1971).
 const DONE_SHOWN: chrono::Duration = chrono::Duration::minutes(10);
-/// How long an answered one does, unless cleared: it leaves no work behind to look at (#1902).
-const ANSWER_SHOWN: chrono::Duration = chrono::Duration::days(1);
 /// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
 /// The hub's own, not an event: it changes nothing about the work.
 const DISMISSED: &str = "board.dismissed";
@@ -4519,10 +4521,48 @@ async fn read_tally<T: Send + 'static>(
     .await?
 }
 
-/// `GET /kept`: what disk sweeps kept (#1716), as the state holds it. A route of its own, so
-/// `/board` does not carry it to every tab.
+/// A kept path, and what the hub knows of who had it (#2918).
+#[derive(Serialize)]
+struct KeptOf<'a> {
+    #[serde(flatten)]
+    item: &'a crate::state::KeptItem,
+    /// The agent that last had the tree, under the name it has now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+    /// The name it had the tree under, where that is another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    was: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<KeptGoal<'a>>,
+}
+
+#[derive(Serialize)]
+struct KeptGoal<'a> {
+    id: &'a str,
+    text: &'a str,
+}
+
+/// `GET /kept`: what disk sweeps kept (#1716). A route of its own, so `/board` does not carry it
+/// to every tab.
 async fn get_kept(AxState(hub): AxState<Shared>) -> Response {
-    let kept = hub.lock().unwrap().state.sweep_kept.clone();
+    let hub = hub.lock().unwrap();
+    let state = &hub.state;
+    // Once, not once a path: every writer waits for this lock.
+    let trees = crate::state::HadTrees::of(state);
+    let kept: Vec<KeptOf> = (state.sweep_kept.iter())
+        .map(|item| {
+            let had = trees.last_in_tree(&item.host, &item.path);
+            let agent = had.map(|a| state.current(a));
+            KeptOf {
+                item,
+                agent,
+                was: had.filter(|a| agent != Some(*a)),
+                goal: agent
+                    .and_then(|a| trees.last_goal_of(a))
+                    .map(|(id, text)| KeptGoal { id, text }),
+            }
+        })
+        .collect();
     Json(kept).into_response()
 }
 
@@ -7362,6 +7402,137 @@ mod tests {
             (kept[0]["path"].as_str(), kept[0]["bytes"].as_u64()),
             (Some("/w/a"), Some(7))
         );
+    }
+
+    #[tokio::test]
+    async fn kept_names_who_had_the_tree_under_the_name_it_has_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let mut hub = Hub::new(store).unwrap();
+        let by_host = |ty: &str, data: Value| {
+            let host = event::Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let body = serde_json::from_value::<Known>(json!({"type": ty, "data": data})).unwrap();
+            Envelope::new(host, "p", body).into_event()
+        };
+        for e in [
+            by_host(
+                "agent.up",
+                json!({"agent": "agent:h/s/up", "host": "h", "state": "working"}),
+            ),
+            by_host(
+                "agent.usage",
+                json!({"agent": "agent:h/s/up", "cwd": "/w/a"}),
+            ),
+            by_host(
+                "sweep.kept",
+                json!({"host": "h", "path": "/w/a", "reason": "dirty"}),
+            ),
+            by_host(
+                "sweep.kept",
+                json!({"host": "h", "path": "/w/b", "reason": "dirty"}),
+            ),
+            by_host(
+                "sweep.kept",
+                json!({"host": "h", "path": "/w/c", "reason": "dirty"}),
+            ),
+        ] {
+            hub.state.apply(&e);
+        }
+        hub.state.worktrees.insert(
+            crate::state::worktree_key("h", "/w/a"),
+            serde_json::from_value(json!({"since": "2026-03-02T10:00:00Z", "state": {
+                "host": "h", "path": "/w/a", "repo": "/w", "head": "a", "unpushed": 0,
+                "dirty": 0, "files": [], "last_commit": "2026-03-02T10:00:00Z"}}))
+            .unwrap(),
+        );
+        // One that was started into a tree and has since taken another name.
+        let mut asked = spawn_request();
+        (asked.agent, asked.host) = ("agent:h/s/old".into(), "h".into());
+        asked.worktree = Some("/w/b".into());
+        let spawn =
+            crate::state::Spawn::requested(asked, "you".into(), "p".into(), chrono::Utc::now());
+        hub.state.spawns.insert("s1".into(), spawn);
+        // An older start into a tree that somebody works in since: the later one had it.
+        let mut asked = spawn_request();
+        (asked.agent, asked.host) = ("agent:h/s/before".into(), "h".into());
+        asked.worktree = Some("/w/a".into());
+        let day_ago = chrono::Utc::now() - chrono::Duration::days(1);
+        let spawn = crate::state::Spawn::requested(asked, "you".into(), "p".into(), day_ago);
+        hub.state.spawns.insert("s0".into(), spawn);
+        // One task under a goal each, the second held under the name it had then.
+        let by_you = |n: u8, task: Option<&str>, ty: &str, data: Value| {
+            serde_json::from_value(json!({"id": format!("01J0000000000000000000001{n}"),
+                "v": 1, "ts": "2026-03-02T10:00:00Z",
+                "actor": {"kind": "human", "id": crate::event::BOARD_ACTOR},
+                "project": "p", "task": task, "type": ty, "data": data}))
+            .unwrap()
+        };
+        let mut n = 0;
+        for (goal, task, agent) in [
+            ("goal:one", "task:t1", "agent:h/s/up"),
+            ("goal:two", "task:t2", "agent:h/s/old"),
+        ] {
+            for (task, ty, data) in [
+                (
+                    None,
+                    "goal.created",
+                    json!({"goal": goal, "project": "p", "text": goal}),
+                ),
+                (Some(task), "task.created", json!({"title": "a task"})),
+                (Some(task), "task.assigned", json!({"agent": agent})),
+                (Some(task), "task.goal", json!({"goal": goal})),
+            ] {
+                n += 1;
+                hub.state.apply(&by_you(n, task, ty, data));
+            }
+        }
+        hub.state
+            .renamed
+            .insert("agent:h/s/old".into(), "agent:h/s/new".into());
+        let app = router(hub, "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let kept: Value = reqwest::Client::new()
+            .get(format!("{base}/kept"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let of = |path: &str| {
+            (kept.as_array().unwrap().iter())
+                .find(|k| k["path"] == path)
+                .unwrap()
+                .clone()
+        };
+        let had = |path: &str| {
+            let k = of(path);
+            (
+                k["agent"].as_str().map(str::to_string),
+                k["was"].as_str().map(str::to_string),
+            )
+        };
+        assert_eq!(had("/w/a"), (Some("agent:h/s/up".into()), None));
+        assert_eq!(
+            had("/w/b"),
+            (Some("agent:h/s/new".into()), Some("agent:h/s/old".into()))
+        );
+        assert!(of("/w/c").get("agent").is_none(), "no record, no field");
+        assert_eq!(
+            of("/w/a")["goal"],
+            json!({"id": "goal:one", "text": "goal:one"})
+        );
+        assert_eq!(
+            of("/w/b")["goal"],
+            json!({"id": "goal:two", "text": "goal:two"})
+        );
+        assert!(of("/w/c").get("goal").is_none());
     }
 
     /// #774: `/board` carries the first paint; a write must still show on the very next read.
@@ -11190,7 +11361,7 @@ console.log("ok");
             );
             h.submit(&serde_json::to_value(e).unwrap())
         };
-        let long = "x".repeat(crate::state::MAX_ANSWER + 1);
+        let long = "x".repeat(crate::state::MAX_REPORT + 1);
         for (from, kind, reference, text) in [
             ("agent:h/s/a", "DONE", "press:p1", "no"),
             (root, "INFO", "press:p1", "no"),
@@ -11217,26 +11388,128 @@ console.log("ok");
         let at = |after| h.given(chrono::Utc::now() + after)["sent"].clone();
         assert_eq!(at(DONE_SHOWN)[0]["answer"], json!("Already there."));
         assert_eq!(at(ANSWER_SHOWN), json!([]));
+    }
 
-        // One an agent has taken on ends by that agent's work, not by an answer.
-        h.give("do it", "p2", t0).unwrap();
-        presence(&mut h, "agent:h/s/a", Some(AgentState::Idle));
-        let go = Envelope::new(
-            agent(root),
-            "s",
-            Known::MsgSent(event::MsgSent {
-                to: "agent:h/s/a".into(),
-                kind: "GO".into(),
-                reference: "press:p2".into(),
-                text: "do it".into(),
+    /// #2884: a chat's early report turns Failed with its own task, and with no later one.
+    #[test]
+    fn a_reported_chat_line_follows_its_own_tasks_alone() {
+        for own_fails in [true, false] {
+            let mut h = hub();
+            let root = "agent:h/s/root";
+            let a = "agent:h/s/a";
+            let chat = "agent:h/chat/1a2b";
+            let role = declares(root, Level::RootCoordinator, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+            presence(&mut h, root, Some(AgentState::Idle));
+            presence(&mut h, a, Some(AgentState::Idle));
+            let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str| {
+                let body = Known::MsgSent(event::MsgSent {
+                    to: to.into(),
+                    kind: kind.into(),
+                    reference: reference.into(),
+                    text: "do it".into(),
+                    closes: Vec::new(),
+                    group: None,
+                    answer_by: None,
+                });
+                let e = Envelope::new(agent(from), "s", body);
+                let id = e.id.clone();
+                h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+                id
+            };
+            let assign = |h: &mut Hub, task: &str| {
+                let body = Known::TaskAssigned(event::TaskAssigned {
+                    agent: a.into(),
+                    lead: None,
+                    expect: None,
+                });
+                let e = Envelope::new(agent(a), "s", body).task(task);
+                let id = e.id.clone();
+                h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+                id
+            };
+            let end = |h: &mut Hub, task: &str, attempt: &str, state| {
+                let body = Known::TaskState(event::TaskStateChanged {
+                    state,
+                    reason: None,
+                });
+                let e = Envelope::new(agent(a), "s", body).task(task).re(attempt);
+                h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+            };
+            let task = tell(&mut h, chat, event::COORDINATOR, BOARD_TASK, "chat:1a2b");
+            tell(&mut h, root, a, "GO", &task);
+            let own = assign(&mut h, "task:o/r#1");
+            tell(&mut h, root, event::BOARD_ACTOR, "DONE", &task);
+            let later = assign(&mut h, "task:o/r#2");
+            let word =
+                |h: &Hub| h.given(chrono::Utc::now())["chats"]["tasks"][0]["outcome"].clone();
+            assert_eq!(word(&h), "answered");
+            let (own_end, later_end) = match own_fails {
+                true => (event::TaskState::Failed, event::TaskState::Completed),
+                false => (event::TaskState::Completed, event::TaskState::Failed),
+            };
+            end(&mut h, "task:o/r#1", &own, own_end);
+            end(&mut h, "task:o/r#2", &later, later_end);
+            assert_eq!(word(&h), if own_fails { "failed" } else { "answered" });
+        }
+    }
+
+    /// #2884: the coordinator passes a board task on, the work ends, and it reports the result.
+    #[test]
+    fn a_board_task_takes_a_report_after_its_work_ended() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let a = "agent:h/s/a";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        presence(&mut h, a, Some(AgentState::Idle));
+        h.give("do it", "p1", chrono::Utc::now()).unwrap();
+        let tell = |to: &str, kind: &str, text: &str| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: "press:p1".into(),
+                text: text.into(),
                 closes: Vec::new(),
                 group: None,
                 answer_by: None,
-            }),
+            });
+            serde_json::to_value(Envelope::new(agent(root), "s", body)).unwrap()
+        };
+        h.submit(&tell(a, "GO", "do it")).unwrap();
+        let assigned = Known::TaskAssigned(event::TaskAssigned {
+            agent: a.into(),
+            lead: None,
+            expect: None,
+        });
+        let assigned = Envelope::new(agent(a), "s", assigned).task("task:o/r#1");
+        let attempt = assigned.id.clone();
+        h.submit(&serde_json::to_value(assigned).unwrap()).unwrap();
+        let done = Known::TaskState(event::TaskStateChanged {
+            state: event::TaskState::Completed,
+            reason: None,
+        });
+        let done = Envelope::new(agent(a), "s", done)
+            .task("task:o/r#1")
+            .re(&attempt);
+        h.submit(&serde_json::to_value(done).unwrap()).unwrap();
+        assert_eq!(h.given(chrono::Utc::now())["sent"][0]["outcome"], "done");
+        // An hour later the line has left; the report brings it back for its day.
+        let at = |h: &Hub, after| h.given(chrono::Utc::now() + after)["sent"].clone();
+        let id = h.state.given_work.keys().next().unwrap().clone();
+        let an_hour = chrono::Duration::hours(1);
+        h.state.given_work.get_mut(&id).unwrap().finished_at =
+            Some(chrono::Utc::now() - an_hour * 48);
+        assert_eq!(at(&h, chrono::Duration::zero()), json!([]));
+        h.submit(&tell(event::BOARD_ACTOR, "DONE", "Done, as asked."))
+            .unwrap();
+        let line = at(&h, ANSWER_SHOWN - an_hour)[0].clone();
+        assert_eq!(
+            (&line["outcome"], &line["answer"]),
+            (&json!("done"), &json!("Done, as asked."))
         );
-        h.submit(&serde_json::to_value(go).unwrap()).unwrap();
-        let taken = tell(&mut h, root, "DONE", "press:p2", "No need.");
-        assert!(matches!(taken, Err(Reject::Conflict(_))), "{taken:?}");
+        assert_eq!(at(&h, ANSWER_SHOWN), json!([]));
     }
 
     /// #1902: an answered ask waits no more: the row offers again, and a second ask is taken.

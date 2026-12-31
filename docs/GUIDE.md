@@ -1074,9 +1074,9 @@ team is named after the agent that leads it, and what the log does not say is "n
 change is named by its title, else by the task its author held, else by its number. A question's
 text is there only while the Inbox lists it. The squares and tiles show 30 days at most, and a line
 says so under "All". The view of the tokens also names the tasks that wrote the most in the days
-chosen, under "All" of all days, with a list price where every token of a task has one. Under the squares, three tiles open their examples: the
-changes sent back before the merge, each task's time to its first change, and the share of tokens
-from a cheaper model.
+chosen, under "All" of all days, with a list price where every token of a task has one. Under the squares, three tiles count the changes sent
+back before the merge, each task's time to its first change, and the share of tokens from a cheaper
+model.
 
 Last, what was done by name: goals, your decisions with your answers, tasks finished, changes
 merged, agents' folders cleaned up, and the questions one agent settled for another. Each list
@@ -2443,7 +2443,22 @@ task, a link to its page. A mark beside the name is that agent's state, the same
 shapes as in Panes and in the Agents and Tree tables: a spinner while it works, a question while it
 waits for a person, a check when done, a ring when idle, a triangle when stuck. A name whose agent
 has a terminal in Panes is a link to it; Alt+O on the card in focus goes to the lead's when the card
-names one and else the asker's. A Kanban card has **Open pane** for its agent. While questions are open, the browser tab's title starts with their number
+names one and else the asker's. A Kanban card has **Open pane** for its agent.
+On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
+with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
+not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
+number of a task's blockers opens their words. On Findings a finding's subject opens that agent,
+task (`#tasks/task=<id>`), worktree (`#worktrees/<key>`) or resource (`#resources/<key>`). An
+address that names something no longer there says so.
+Tasks calls a task nobody started "Not started" and shows the open ones and the last week's failures;
+**Show ended** adds the others that ended. On Kanban a lead's card names the goal it leads. Findings says of each kind what it means and
+who does what in one line; **Details** under a finding holds the rest of that kind's words and the
+program's own text of it. Agents' CPU and memory
+are on Hosts, and there too the hub's "events in the log" and "followers" are behind **Details**.
+Worktrees lists above the trees what only you can decide, each with the last agent that had the
+folder, that agent's goal and what removing it would lose ("not known" where the host's counts do not
+say), and what the fleet tried to remove and could not; what it keeps on purpose is folded under the
+trees. While questions are open, the browser tab's title starts with their number
 and its icon carries a dot.
 A finding only you can handle (`agent-fleet doctor`) stands as one line above the questions, and
 above every other tab but Findings, with **Open** to that finding (several: one line with their
@@ -2536,7 +2551,7 @@ A press on one of the three examples puts its text in the field and sends nothin
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
 and read. Under it stand the agents started for it, each with its machine and state, linked to the
-Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. A task the coordinator found done or needless reads `Answered` with its words (`agent-fleet tell human:board DONE press:<press> "…"`), and stays a day unless cleared. One with no
+Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. When the work has ended the coordinator reports once (`agent-fleet tell human:board DONE press:<press> "…"`), also for a task it found done already or needless: the words stand under the line, two lines of them until **Whole report**, and the line reads `Done` or `Failed` as the tasks ended, `Answered` where no task was made or one is still open. It then stays a day unless cleared, also if it had left the list; a report is taken for up to 7 days after that. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
@@ -2548,9 +2563,20 @@ answer. A project's **Decisions** and, where its Rules screen answers, **Rules**
 name. By project, a goal whose lead is gone or missing has **Give to another** or **Give to a lead**,
 the window of the goal's page. The row then names the new lead, or says when the coordinator was asked for one.
 
-A goal's page shows its way (proposed, your yes, open, closed), the questions its leads answer
-among themselves (**Answer it yourself** steps in), and, for a repository connected on the hub's
-machine, **Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
+A goal's page starts with one sentence and one action. A wait of yours is said in its own words,
+and a **Next** line says what to do: look at its pull request (**Open PR**), else tell the lead in
+its pane (**Open pane**) or in its window on a named computer; with no lead, give the goal to a new
+one. A question of yours has **Choose**; a gone lead, and a goal with no lead yet, have **Give to a
+lead** (the second also says when the coordinator was asked for one); words you have not accepted
+have **Yes, start**. With nothing of that it says "Nothing waits for you." and the lead's last
+`goal said`. Under it, **Where it stands** draws each task once on the way to
+reached: done, what waits for you, is in work or is held, and not started. The arrows mean only that
+way; they are no order among the tasks. A task that waits for you is not counted as in work. With a
+wait or a question of yours and nothing in work, the middle reads "The goal is on hold". The last
+box of a reached goal says when it was reached, of a dropped one "Dropped". Then come the decisions, who answers, links and what waits
+for others. What the agents wrote to each other is folded at the foot (**Answer it yourself** steps
+in). **Add a link** is under **Change**. For a repository connected on the hub's machine there is
+**Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
 mode` is set, who says yes to a merge and where that is set; a yellow box says when the repository
 asks for a softer rule than yours. The page only shows; it changes nothing. Once
 [`[classes]`](#a-model-by-the-size-of-the-work) is set, it also lists the model that the project

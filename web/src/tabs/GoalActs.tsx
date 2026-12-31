@@ -232,7 +232,7 @@ export function Give({goal, leads, token, onClose}: {goal: Pick<GoalPage, 'id' |
     <Window title="Who answers for this goal?" onClose={onClose} foot={<><Failed press={press} again={false} onClose={onClose} /><Foot onClose={onClose} press={press} label="Give" onPress={() => void press.send({do: 'give', goal: goal.id, lead: lead === ANY ? undefined : lead}, onClose)} /></>}>
       <Words>{goal.words.text}</Words>
       <Selector label="Lead" value={lead} onChange={setLead} options={[{value: ANY, label: 'The coordinator chooses'}, ...others.map(agent => ({value: agent, label: short(agent)}))]} />
-      <Note>{lead === ANY ? 'The coordinator picks a lead, or starts a new one.' : `${short(lead)} gets the goal, its tasks and its decisions.`}</Note>
+      <Note>{lead === ANY ? 'The coordinator picks a lead, or starts a new one.' : `${short(lead)} is told at once.`}</Note>
     </Window>
   );
 }
@@ -253,10 +253,11 @@ function Move({goal, projects, token, onClose}: WindowProps & {projects: string[
 /** "Change" on a goal's page. An ended goal has none. `projects`: the ones the board has. */
 export function ChangeGoal({goal, projects, token}: {goal: GoalPage; projects: string[]; token: string}) {
   const {isMobile} = useAppShellMobile();
-  const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | null>(null);
+  const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | 'link' | null>(null);
   const others = projects.filter(name => name !== goal.project);
-  // A proposed goal has its own buttons, in the version line's place.
-  if (goal.phase !== 'open' && goal.phase !== 'closing') return null;
+  // A proposed goal has its own buttons, in the version line's place; a link it can still get.
+  const isRunning = goal.phase === 'open' || goal.phase === 'closing';
+  if (!isRunning && !goal.writes) return null;
   const props = {goal, token, onClose: () => setOpen(null)};
   return (
     <>
@@ -264,11 +265,12 @@ export function ChangeGoal({goal, projects, token}: {goal: GoalPage; projects: s
         button={{label: 'Change', variant: 'secondary', size: isMobile ? 'md' : 'sm'}}
         alignment="end"
         items={[
-          ...(others.length ? [{label: 'Move to another project', onClick: () => setOpen('move')}] : []),
-          {label: 'Close it myself', onClick: () => setOpen('reached')},
-          {label: 'Give it up', onClick: () => setOpen('dropped')},
+          ...(goal.writes ? [{label: 'Add a link', onClick: () => setOpen('link')}] : []),
+          ...(isRunning && others.length ? [{label: 'Move to another project', onClick: () => setOpen('move')}] : []),
+          ...(isRunning ? [{label: 'Close it myself', onClick: () => setOpen('reached')}, {label: 'Give it up', onClick: () => setOpen('dropped')}] : []),
         ]}
       />
+      {open === 'link' && <AddLink goal={goal.id} token={token} onClose={() => setOpen(null)} />}
       {open === 'move' && <Move {...props} projects={others} />}
       {(open === 'reached' || open === 'dropped') && <End {...props} outcome={open} />}
     </>
@@ -376,11 +378,11 @@ const Side = ({label, runs}: {label: string; runs: Run[]}) => (
   </VStack>
 );
 
-export function CompareWords({diff, labels}: {diff: Compare; labels: [string, string]}) {
+export function CompareWords({diff, labels, isChangedOnly}: {diff: Compare; labels: [string, string]; /** A field that did not change has no line. */ isChangedOnly?: boolean}) {
   const {isMobile} = useAppShellMobile();
   return (
     <VStack gap={3}>
-      {([['The goal', diff.text], ['Reached when', diff.known]] as const).map(([name, field]) => (
+      {([['The goal', diff.text], ['Reached when', diff.known]] as const).filter(([, field]) => field || !isChangedOnly).map(([name, field]) => (
         <VStack key={name} gap={1}>
           <Text weight="semibold">{field ? name : `${name}: not changed`}</Text>
           {field && (
