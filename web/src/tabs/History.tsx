@@ -79,10 +79,10 @@ export function OneHistory({id, token}: {id: string; token: string}) {
             </HStack>
             <VStack gap={0.5}>
               <Words>{`${v.how === 'written' ? 'Written' : 'Changed'} by ${short(v.by)}${v.accepted ? ', you said yes' : ''} · ${dayTime(v.at)}`}</Words>
-              <Dim>{`Tasks done for it: ${v.done}`}</Dim>
+              {v.done > 0 && <Dim>{`Tasks done for it: ${v.done}`}</Dim>}
               {v.why && <Words><b>Why: </b>{v.why}</Words>}
             </VStack>
-            {v.diff ? <CompareWords diff={v.diff} labels={['Was', 'Now']} /> : (
+            {v.diff ? <CompareWords diff={v.diff} labels={['Was', 'Now']} isChangedOnly /> : (
               <VStack gap={2}>
                 <Words><b>The goal: </b>{v.text}</Words>
                 {v.known && <Words><b>Reached when: </b>{v.known}</Words>}

@@ -1,15 +1,18 @@
-// The Worktrees tab's "Not removed" block (#1716): what the disk sweeps kept, in three lists.
-// Only the first asks anything of the operator, and nothing here is a button that removes.
+// The Worktrees tab's kept paths (#1716): above the trees what a person has to see, under them what
+// is kept on purpose. Nothing here is a button that removes.
 import {useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {CommandBlock} from '../CommandBlock.tsx';
+import {AgentLink} from '../agentLink.tsx';
 import {age} from '../board.ts';
-import {matches} from '../findings.ts';
-import {plural, type Fleet} from '../fleet.ts';
+import {matches, shortId} from '../findings.ts';
+import {goalAddress, headed} from '../goalsView.ts';
+import type {Fleet} from '../fleet.ts';
 import {size} from '../freed.ts';
 import {atCap, byReason, HELD, keptItems, total, type Item, type Kept, type Reason} from '../kept.ts';
 import {Path} from './marks.tsx';
@@ -44,10 +47,27 @@ const Row = ({item, now}: {item: Item; now: number}) => (
   </VStack>
 );
 
+/** Where an item came from and what goes with it: what a person needs to decide. */
+const From = ({item}: {item: Item}) => (
+  <VStack gap={0.5}>
+    <Text type="supporting">
+      {'Last agent: '}
+      {item.agent ? <AgentLink agent={item.agent} type="supporting" /> : 'no record'}
+      {item.was ? ` (then ${shortId(item.was)})` : ''}
+    </Text>
+    <Text type="supporting" wordBreak="break-word">
+      {'Goal: '}
+      {item.goal ? <Link type="supporting" hasUnderline href={goalAddress(item.goal.id)}>{headed(item.goal.text).head}</Link> : 'no record'}
+    </Text>
+    <Text type="supporting" wordBreak="break-word">{item.lost}</Text>
+  </VStack>
+);
+
 /** One of the operator's: path, reason and size; the commands are built only while it is open. */
 function Yours({item, now}: {item: Item; now: number}) {
   const [isOpen, setOpen] = useState(false);
   return (
+    <VStack gap={1}>
     <Collapsible
       isOpen={isOpen}
       onOpenChange={setOpen}
@@ -75,6 +95,8 @@ function Yours({item, now}: {item: Item; now: number}) {
         </VStack>
       )}
     </Collapsible>
+    <From item={item} />
+    </VStack>
   );
 }
 
@@ -124,25 +146,50 @@ const List = ({title, note, items, children}: {title: string; note: string; item
     </Card>
   );
 
+const lines = (items: Item[], now: number) => byReason(items).map(reason => <Line key={reason.why} reason={reason} now={now} />);
+
+/** What the sweeps kept, filtered: what a person has to see, and what is kept on purpose. */
+const shownOf = (kept: Kept[], fleet: Fleet, filter: string, now: number) =>
+  keptItems(kept, fleet, now).filter(i => matches(filter, i.path, i.host, i.why));
+
+/** Above the trees: what only the operator can decide, and what the fleet tried and could not. */
 export function KeptList({kept, fleet, filter}: {kept: Kept[]; fleet: Fleet; filter: string}) {
   const now = Date.now();
-  const items = keptItems(kept, fleet, now).filter(i => matches(filter, i.path, i.host, i.why));
-  if (!items.length) return null;
-  const of = (where: Item['where']) => items.filter(i => i.where === where);
-  const yours = of('yours');
-  const lines = (where: Item['where']) => byReason(of(where)).map(reason => <Line key={reason.why} reason={reason} now={now} />);
+  const items = shownOf(kept, fleet, filter, now);
+  const yours = items.filter(i => i.where === 'yours');
+  const failed = items.filter(i => i.where !== 'yours' && !i.isOnPurpose);
+  if (!yours.length && !failed.length) return null;
   return (
     <VStack gap={3} data-not-removed="">
       <VStack gap={0.5}>
         <Heading level={2}>Not removed</Heading>
-        <Dim>{`What cleanup left on the disks: ${plural(items.length, 'path')}.`}</Dim>
         {atCap(kept) && <Dim>{`The hub holds ${HELD} paths a host and one is at that, so this list may be short of some.`}</Dim>}
       </VStack>
       <List title="Only you can decide" note="Work that may exist nowhere else, and no agent is on it." items={yours}>
         <Rows items={yours} page={FIRST}>{item => <Yours item={item} now={now} />}</Rows>
       </List>
-      <List title="The fleet removes it by itself later" note="Nothing to do." items={of('later')}>{lines('later')}</List>
-      <List title="The fleet does not touch it" note="Nothing says these go by themselves." items={of('left')}>{lines('left')}</List>
+      <List title="The fleet could not remove it" note="Each reason says what comes next." items={failed}>{lines(failed, now)}</List>
+    </VStack>
+  );
+}
+
+/** Under the trees, folded: nothing here is work for anyone. */
+export function KeptOnPurpose({kept, fleet, filter}: {kept: Kept[]; fleet: Fleet; filter: string}) {
+  const [isOpen, setOpen] = useState(false);
+  const now = Date.now();
+  const items = shownOf(kept, fleet, filter, now).filter(i => i.where !== 'yours' && i.isOnPurpose);
+  if (!items.length) return null;
+  const of = (where: Item['where']) => items.filter(i => i.where === where);
+  return (
+    <VStack gap={3} data-not-removed="">
+      <Collapsible isOpen={isOpen} onOpenChange={setOpen} trigger={<Text weight="semibold">{`${items.length} kept on purpose`}</Text>}>
+        {isOpen && (
+          <VStack gap={3} paddingBlockStart={2}>
+            <List title="The fleet removes it by itself later" note="Nothing to do." items={of('later')}>{lines(of('later'), now)}</List>
+            <List title="The fleet does not touch it" note="Nothing says these go by themselves." items={of('left')}>{lines(of('left'), now)}</List>
+          </VStack>
+        )}
+      </Collapsible>
     </VStack>
   );
 }

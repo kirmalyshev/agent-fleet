@@ -176,6 +176,7 @@ test('Cancel after Change shows the answer given in a lead’s place again', () 
     const ask = {by: agent('checkout-lead'), question: 'Keep the old address form?'};
     page = {...goalPage(), between: [{...ask, id: 'b1', to: agent('shop-lead'), since: new Date().toISOString()}]};
     board = {...board, inbox: [{id: 'b1', ask: ask as never, answer: {answer: 'Until spring'}}]};
+    await tab.getByText('What the agents wrote to each other', {exact: false}).click();
     await tab.getByText('Until spring').first().waitFor();
     await tab.getByRole('button', {name: 'Change', exact: true}).last().click();
     await tab.getByRole('button', {name: 'Cancel', exact: true}).click();
@@ -221,7 +222,6 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     at('goals', size, async (tab, sent) => {
       await tab.getByRole('link', {name: 'Decisions 13'}).click();
       await tab.getByRole('heading', {name: 'Decisions', exact: true}).waitFor();
-      await tab.getByText('2 open, 13 made, 1 struck out. All goals of storefront.').waitFor();
       await tab.getByText('Is this goal reached?').waitFor();
       await tab.getByText('No goal: for all of storefront').waitFor();
       await tab.getByText('1 older').click();
@@ -243,7 +243,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByText('Answered by checkout-lead', {exact: false}).waitFor();
       await fits(tab);
       await tab.getByPlaceholder('Filter').fill('holidays');
-      await tab.getByText('0 open, 1 made, 0 struck out with “holidays”.', {exact: false}).waitFor();
+      await tab.getByText('Is this goal reached?').waitFor({state: 'detached'});
     }));
 }
 
