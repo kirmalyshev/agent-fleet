@@ -43,6 +43,7 @@ pub fn let_go(
             continue;
         }
         ledger.let_go.insert(id.to_string(), pr.to_string());
+        ledger.named.insert(pr.to_string(), now);
         let line = text(s, id, a.since, pr, &r.why, &lead, now);
         lines.entry(to.to_string()).or_default().push(line);
     }

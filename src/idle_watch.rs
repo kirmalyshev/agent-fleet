@@ -121,6 +121,10 @@ async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str, held: &Held) -> anyhow:
     let repos = crate::idle_work::repos(&view.state, &connected, now);
     list.refresh(gh, &repos, false).await;
     save(&issues, &list)?;
+    // A file of its own that cannot be read stops this look alone, not the rings below.
+    if let Err(e) = path(host, &view.state, &list, &kept.ledger).await {
+        eprintln!("agent-fleet host: work that did not reach its end: {e:#}");
+    }
     kept.pace.note(&view.state, now);
     kept.at = Some(now);
     let room = |peaks: &BTreeMap<String, u64>, s: &State, now| {
@@ -171,6 +175,29 @@ async fn pass(host: &Arc<Host>, gates: &Gates, gh: &str, held: &Held) -> anyhow:
     kept.ledger = ledger;
     // Saved first: a pass that cannot remember what it said says nothing.
     save(&file, &kept)?;
+    tell_all(host, say).await;
+    Ok(())
+}
+
+fn path_file(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("work_path.json")
+}
+
+/// The look at work that did not reach its end (#3172), over the list this pass has just read.
+/// `rings`: what this pass itself told, which the look does not say again.
+async fn path(host: &Arc<Host>, s: &State, list: &List, rings: &Ledger) -> anyhow::Result<()> {
+    let now = Utc::now();
+    let root = s.coordinator().and_then(|r| s.agents.get(r));
+    let Some(repo) = crate::work_path::own_repo().filter(|_| root.is_some()) else {
+        return Ok(());
+    };
+    let file = path_file(&host.cfg.data_dir);
+    let (before, _) = read::<crate::work_path::Ledger>(&file)?;
+    let elsewhere = |what: &str| rings.named_lately(what, now);
+    let (say, after) = crate::work_path::due(s, list, &repo, &elsewhere, before.clone(), now);
+    if after != before {
+        save(&file, &after)?;
+    }
     tell_all(host, say).await;
     Ok(())
 }
@@ -244,7 +271,18 @@ pub(crate) fn kept_for_board(
 pub(crate) fn findings(s: &State, data_dir: &Path) -> Vec<crate::doctor::Finding> {
     let list = read::<List>(&crate::issue_list::file(data_dir));
     let list = list.map(|(l, _)| l).unwrap_or_default();
-    crate::idle_work::findings(s, &list, Utc::now())
+    let mut out = crate::idle_work::findings(s, &list, Utc::now());
+    let ledger = read::<crate::work_path::Ledger>(&path_file(data_dir));
+    if let (Ok((ledger, _)), Some(repo)) = (ledger, crate::work_path::own_repo()) {
+        out.extend(crate::work_path::findings(
+            s,
+            &list,
+            &repo,
+            &ledger,
+            Utc::now(),
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -361,11 +399,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = fleet(dir.path()).await;
         let gh = gh(dir.path());
+        // The other look's file cannot be read: that look is off, this ring still goes.
+        std::fs::write(path_file(dir.path()), "{").unwrap();
         for _ in 0..2 {
             let held = Held::default();
             pass(&host, &Gates::default(), &gh, &held).await.unwrap();
         }
         let told = told(&host).await;
+        // What it named, the look at work that did not reach its end leaves out for a day.
+        let (kept, _) = read::<Kept>(&dir.path().join("idle_work.json")).unwrap();
+        let named =
+            |hours| (kept.ledger).named_lately("task:r/7", Utc::now() + Duration::hours(hours));
+        assert!(named(0) && named(23) && !named(25), "{:?}", kept.ledger);
         assert_eq!(told.len(), 1, "{told:?}");
         assert_eq!(told[0].0, LEAD);
         assert!(
@@ -400,6 +445,11 @@ mod tests {
             pass(&host, &Gates::default(), &gh, &held).await.unwrap();
         }
         let told = told(&host).await;
+        // What it named, the look at work that did not reach its end leaves out for a day.
+        let (kept, _) = read::<Kept>(&dir.path().join("idle_work.json")).unwrap();
+        let named =
+            |hours| (kept.ledger).named_lately("o/r#1", Utc::now() + Duration::hours(hours));
+        assert!(named(0) && named(23) && !named(25), "{:?}", kept.ledger);
         assert_eq!(told.len(), 1, "{told:?}");
         assert_eq!(told[0].0, LEAD);
         assert!(told[0].1.starts_with("w has rested since"), "{told:?}");
@@ -429,6 +479,44 @@ mod tests {
             .insert("h".into(), serde_json::from_value(h).unwrap());
         let read = peaks(&host, &s, now).await;
         assert_eq!(read, BTreeMap::from([(W.to_string(), 2 << 20)]));
+    }
+
+    /// The look at work that did not reach its end (#3172) goes with this pass: told once, kept
+    /// in its own file, and `doctor` reads it from there.
+    #[tokio::test]
+    async fn the_pass_tells_a_lead_once_of_a_task_that_ended_in_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = fleet(dir.path()).await;
+        let repo = crate::work_path::own_repo().unwrap();
+        let task = "task:r/own-7";
+        let url = format!("https://github.com/{repo}/issues/7");
+        let two_days = Utc::now() - Duration::days(2);
+        for (by, kind, data) in [
+            (LEAD, "task.created", json!({"title": "t", "url": url})),
+            (LEAD, "task.assigned", json!({"agent": W})),
+            (W, "task.state", json!({"state": "completed"})),
+        ] {
+            let e = json!({"id": crate::event::new_id(), "v": 1, "ts": two_days, "task": task,
+                "actor": {"kind": "agent", "id": by}, "project": "r", "type": kind, "data": data});
+            let e: crate::event::Event = serde_json::from_value(e).unwrap();
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let start = json!({"start": two_days - Duration::hours(1)});
+        std::fs::write(path_file(dir.path()), start.to_string()).unwrap();
+        let open = json!({"7": {"title": "t", "created": two_days, "touched": two_days}});
+        let list = json!({"repos": {repo: {"read": Utc::now(), "noted": two_days, "open": open}}});
+        std::fs::write(crate::issue_list::file(dir.path()), list.to_string()).unwrap();
+        let list: List = serde_json::from_value(list).unwrap();
+        let s = host.view().unwrap().state.clone();
+        for _ in 0..2 {
+            path(&host, &s, &list, &Ledger::default()).await.unwrap();
+        }
+        let told = told(&host).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, LEAD);
+        assert!(told[0].1.contains("task:r/own-7 ended"), "{told:?}");
+        let said = findings(&s, dir.path());
+        assert!(said.iter().any(|f| f.kind == "work-path"), "{said:?}");
     }
 
     /// What closed since the look, or what the forge does not answer for now, is not named, and

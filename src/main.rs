@@ -169,6 +169,7 @@ mod wakes;
 mod watch;
 mod whose;
 mod work_ended;
+mod work_path;
 mod worktree;
 mod writers;
 
