@@ -321,10 +321,13 @@ test('600 keys typed while the line is cut, goes silent and the hub is restarted
       const typedSoFar = () => page.evaluate(() => (window as Window & {typed?: number}).typed ?? 0);
       const startedAt = it.read().length;
       const typing = page.keyboard.type(words, {delay: 15}).then(() => (isTyped = true));
-      const breaks = [proxy.cut, proxy.silence, it.restart];
+      const breaks = [['cut', proxy.cut], ['silence', proxy.silence], ['restart', it.restart]] as const;
+      const order: string[] = [];
       let broken = 0;
       while (!isTyped) {
-        await breaks[broken++ % breaks.length]();
+        const [name, doBreak] = breaks[broken++ % breaks.length];
+        order.push(name);
+        await doBreak();
         // To where keys arrive again: a hub that ends while the line is silent cannot say its last
         // word, and what has no answer is named then, not typed.
         await new Promise(next => setTimeout(next, 100));
@@ -334,6 +337,8 @@ test('600 keys typed while the line is cut, goes silent and the hub is restarted
         await new Promise(next => setTimeout(next, 300));
       }
       await typing;
+      // What each run keeps: the order of the breaks, what the pane got, and what the page names as unsent.
+      console.log(`breaks: ${order.join(' ')}; pane: ${JSON.stringify(it.read().slice(it.answers.length))}; unsent: ${JSON.stringify(await page.locator('[data-unsent]').allTextContents())}`);
       assert.ok(broken >= breaks.length, `${broken} breaks`);
       await until('the last one arrived', () => it.read().endsWith(words.slice(-5)));
       assert.deepEqual([it.read().slice(it.answers.length), await page.locator('[data-unsent]').allTextContents()], [`before${words}`, []]);
