@@ -123,10 +123,12 @@ function Questions({goal, round, token}: {goal: GoalPage; round: Round; token: s
   const now = (body: PressBody): PressBody | undefined => {
     if (body.do !== 'round') return body;
     const answers = body.answers.flatMap(a => {
-      if (a.as_recommended) return [a];
       const draft = drafts.current.get(a.q);
       if (!draft) return [a];
-      return draft.picked.length || draft.words.trim() ? [answerOf(a.q, draft)] : [];
+      const isTouched = draft.picked.length || draft.words.trim();
+      // Touched since "All as recommended": it waits for its own Send, as at the first press.
+      if (a.as_recommended) return isTouched ? [] : [a];
+      return isTouched ? [answerOf(a.q, draft)] : [];
     });
     if (JSON.stringify(answers) === JSON.stringify(body.answers)) return body;
     return answers.length ? {...body, answers} : undefined;

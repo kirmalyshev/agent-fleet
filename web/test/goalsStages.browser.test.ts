@@ -320,3 +320,20 @@ test('a paused goal stands in the list in the plain colour, and the line over it
     }
   });
 });
+
+test('Try again after All as recommended leaves out what was typed since', () => {
+  page = {...goalPage(), course: interview};
+  return at(goal, COMPUTER, async (tab, sent, answer) => {
+    answer(500, {error: 'the line was cut'});
+    await tab.getByRole('button', {name: 'All as recommended'}).first().click();
+    await tab.getByText(/the line was cut/).waitFor();
+    const words = tab.locator('[data-question="2"]').getByLabel('Or answer in your own words');
+    await words.fill('Two euros');
+    answer(200, {now: new Date().toISOString()});
+    await tab.getByRole('button', {name: 'Try again'}).click();
+    await until(tab, () => sent.length === 2);
+    assert.deepEqual((sent[1] as {answers: unknown}).answers, [{q: 1, as_recommended: true}, {q: 3, as_recommended: true}]);
+    await tab.waitForTimeout(500);
+    assert.equal(await words.inputValue(), 'Two euros');
+  }, /500/);
+});
