@@ -1976,8 +1976,11 @@ The coordinator's tick starts such a job of the newest run again, once; lost a s
 tested. A run with another failed job stays red and is left alone.
 Such a machine is noticed while the job still counts as running, for every watched open PR and every default branch: a
 step more than 2 minutes past its own `timeout-minutes` has nobody left to end it. The tick then tells the PR's agent
-and its lead, or for a default branch the root and the leads, once for each attempt, with the commands to start the job
-again; it does not do so itself. A step without a `timeout-minutes` that the workflow file says plainly is not judged,
+and its lead, or for a default branch the root and the leads, once for each attempt. In a repository with a `[merge]
+gate` it also starts that job again, once for each job and commit: on the default branch, and for a PR an agent of the
+fleet holds, never a person's. GitHub starts no job of a run that still goes on, so the tick ends the run first, and
+only when no other job of it works or waits. Everywhere else, and when it is lost a second time, the tell has the
+commands to do it by hand. A step without a `timeout-minutes` that the workflow file says plainly is not judged,
 so give each step one.
 When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
 merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
