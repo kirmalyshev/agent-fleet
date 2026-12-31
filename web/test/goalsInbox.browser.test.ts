@@ -342,6 +342,17 @@ test('all the notes are a page of their own', () =>
     await fits(tab);
   }));
 
+test('on a phone the title of all the notes stands clear of Start new', () =>
+  at('goals', PHONE, async tab => {
+    board.goals = {...board.goals!, noted: [], notedAll: 1};
+    await tab.route('**/board/goals/notes', route => route.fulfill({json: {notes: [note('n1', 'keep it')]}}));
+    await tab.getByRole('link', {name: 'All notes (1)'}).click();
+    await tab.getByText('keep it').waitFor();
+    const title = await tab.getByRole('heading', {name: 'What you told your leads', level: 1}).boundingBox();
+    const start = await tab.getByRole('button', {name: 'Start new'}).boundingBox();
+    assert.ok(title && start && title.y >= start.y + start.height, JSON.stringify({title, start}));
+  }));
+
 test('a goal’s page has its newest decisions and the way to all of them', () =>
   at(goal, COMPUTER, async tab => {
     await tab.getByText('“Keep paying by invoice, but only for firms.”').waitFor();

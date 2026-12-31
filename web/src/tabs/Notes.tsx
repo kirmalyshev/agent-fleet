@@ -19,7 +19,7 @@ import {dayTime, short} from '../goalsView.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {askError, isSettled, useAsked} from '../useAsked.ts';
 import {Failed, usePress} from './GoalActs.tsx';
-import {Dim, Words} from './goalParts.tsx';
+import {Crumb, Dim, Words} from './goalParts.tsx';
 
 const TITLE = 'What you told your leads';
 /** The most that stand open on the goals page. */
@@ -185,7 +185,7 @@ export function NotesPage({token}: {token: string}) {
   useSeen(page?.notes.filter(n => !n.struck).map(n => n.id) ?? [], token);
   return (
     <VStack gap={3}>
-      <HStack><Link href="#goals">Goals</Link></HStack>
+      <Crumb />
       <Heading level={isMobile ? 2 : 1} accessibilityLevel={1}>{TITLE}</Heading>
       <Dim>Your leads work by these. Nothing to do unless one is wrong.</Dim>
       {!page ? (
