@@ -22,6 +22,7 @@ use crate::state::{
 use crate::tell::MailState;
 
 pub(super) mod decisions;
+mod order;
 pub(super) mod press;
 pub(super) mod proposals;
 pub(super) mod rules;
@@ -32,6 +33,9 @@ pub(super) struct GoalsBoard {
     projects: Vec<Project>,
     /// Their names as the order of projects stands, for the window that changes it.
     order: Vec<String>,
+    /// "In order": a page that gets none talks to an older hub.
+    #[serde(rename = "inOrder")]
+    in_order: order::InOrder,
     #[serde(rename = "byLead")]
     by_lead: Vec<ByLead>,
     leads: Vec<String>,
@@ -551,6 +555,7 @@ pub(super) fn board(
     let order = state.projects_standing(&names);
     GoalsBoard {
         order,
+        in_order: order::in_order(state, now),
         decisions_failed: None,
         by_lead: by_lead(state, &rows, now),
         leads: state.leads_up(now),

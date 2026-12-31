@@ -25,12 +25,14 @@ use super::super::{
 use crate::event::{
     AnswerMarked, Body, DecisionRestored, DecisionStruck, Envelope, GoalAccepted,
     GoalChangeAccepted, GoalChangeRefused, GoalChanged, GoalClosed, GoalCreated, GoalGiven,
-    GoalMoved, GoalOutcome, GoalReopened, GoalReturned, Known, LinkRole, MsgSent, TaskGoalSet,
-    over_goal_limit,
+    GoalMoved, GoalOrdered, GoalOutcome, GoalReopened, GoalReturned, Known, LinkRole, MsgSent,
+    TaskGoalSet, TaskOrdered, over_goal_limit,
 };
+use crate::priority::{goals_in_queue, project_at};
 use crate::state::decisions::{Book, Entry, Kind, Standing, because};
 use crate::state::{
-    AskState, Goal, GoalPhase, MAX_LINKS, State, WorkProposal, WorkProposalState, web_address,
+    AskState, Goal, GoalPhase, MAX_LINKS, State, TaskRow, WorkProposal, WorkProposalState,
+    web_address,
 };
 
 /// How many presses are remembered, so a retried one is taken once.
@@ -105,6 +107,15 @@ enum Action {
     Lead {
         project: String,
         lead: Option<String>,
+    },
+    /// An arrow of "In order": the goal, or the task, goes `up` or down past `past`, which the
+    /// page showed beside it. The hub says where that is; the page names no order and no writer.
+    Place {
+        goal: Option<String>,
+        task: Option<String>,
+        #[serde(default)]
+        up: bool,
+        past: String,
     },
     /// "Order of projects", as the window left it.
     Order {
@@ -249,6 +260,7 @@ impl Action {
             | Self::Proposal { .. }
             | Self::Unstart { .. }
             | Self::Lead { .. }
+            | Self::Place { .. }
             | Self::Order { .. }
             | Self::Task { .. }
             | Self::Given { .. }
@@ -474,6 +486,12 @@ impl Hub {
                 let on = crate::writers::WRITERS_ON;
                 return self.press_lead(project, lead.as_deref(), &p.press, now, on);
             }
+            Action::Place {
+                goal,
+                task,
+                up,
+                past,
+            } => return self.press_place(goal.as_deref(), task.as_deref(), *up, past, now),
             Action::Order { projects } => {
                 return self.press_order(projects, now, crate::writers::WRITERS_ON);
             }
@@ -724,6 +742,7 @@ impl Hub {
             | Action::Unstart { .. }
             | Action::Lead { .. }
             | Action::Order { .. }
+            | Action::Place { .. }
             | Action::TakeBack { .. }
             | Action::Task { .. }
             | Action::Given { .. }
@@ -1351,6 +1370,83 @@ impl Hub {
         if !events.is_empty() {
             self.append_all(events)?;
         }
+        Ok(json!({ "now": now }))
+    }
+
+    fn press_place(
+        &mut self,
+        goal: Option<&str>,
+        task: Option<&str>,
+        up: bool,
+        past: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value, Refused> {
+        let changed = || conflict("the order changed; look again");
+        let state = &self.state;
+        let queue = goals_in_queue(state);
+        let project = |goal: &str| state.goals.get(goal).map_or("", |g| g.project.as_str());
+        // What the page draws as one list: the goals, or a goal's tasks that nobody has begun.
+        let (moved, list): (&str, Vec<&str>) = match (goal, task) {
+            (Some(goal), None) => (goal, queue.iter().map(|(id, _)| *id).collect()),
+            (None, Some(task)) => {
+                let Some((_, tasks)) = queue.iter().find(|(_, t)| t.contains(&task)) else {
+                    return Err(changed());
+                };
+                let is_free = |id: &&str| {
+                    let t = state.tasks.get(*id);
+                    t.and_then(|t| state.task_row(id, t)) == Some(TaskRow::NotStarted)
+                };
+                (task, tasks.iter().copied().filter(is_free).collect())
+            }
+            _ => return Err(Reject::BadRequest("name a goal or a task".into()).into()),
+        };
+        let Some(at) = list.iter().position(|id| *id == moved) else {
+            return Err(changed());
+        };
+        let beside = if up { at.checked_sub(1) } else { Some(at + 1) };
+        if beside.and_then(|i| list.get(i)) != Some(&past) {
+            return Err(changed());
+        }
+        let same_place = |other: &str| {
+            goal.is_none() || project_at(state, project(other)) == project_at(state, project(moved))
+        };
+        if !same_place(past) {
+            return Err(conflict(
+                "projects stand in their own order first; change it there",
+            ));
+        }
+        // Down, with nothing left to stand before: what was below goes above instead.
+        let (id, before) = if up {
+            (moved, past)
+        } else {
+            match list.get(at + 2).filter(|next| same_place(next)) {
+                Some(next) => (moved, *next),
+                None => (past, moved),
+            }
+        };
+        let e = match goal {
+            Some(_) => {
+                let body = Known::GoalOrdered(GoalOrdered {
+                    goal: id.into(),
+                    before: Some(before.into()),
+                });
+                event(project(id), now, body, None)
+            }
+            None => {
+                let body = Known::TaskOrdered(TaskOrdered {
+                    before: Some(before.into()),
+                });
+                let of = state.tasks.get(id).map_or("", |t| t.project.as_str());
+                let mut e = event(of, now, body, None);
+                e.task = Some(id.into());
+                e
+            }
+        };
+        let e = checked(e)?;
+        if let Some(why) = state.refuses_order(&e) {
+            return Err(conflict(&why));
+        }
+        self.append_all(vec![e])?;
         Ok(json!({ "now": now }))
     }
 

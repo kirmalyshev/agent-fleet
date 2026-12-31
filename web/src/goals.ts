@@ -40,6 +40,8 @@ export type GoalsBoard = {
   suggested?: {newest: {name: string; project: string; text: string; gain?: string; cost?: string; by: string; at: string}[]; more?: {project: string; n: number}[]};
   /** The proposed goals, newest first: a card each. Absent from an older hub. */
   proposed?: GoalsBoard['fresh'];
+  /** "In order"; absent from an older hub. */
+  inOrder?: GoalsOrder;
   /** The hub shows and writes what is new of #2823: "Map" shows. */
   writes?: boolean;
   /** "What you told your leads": the ones the person has not seen, newest first. */
@@ -101,6 +103,27 @@ export type GoalRow = {
   moved: string;
   /** Days without a move, only for a goal that does not move: counted from `Goal.moved`. */
   stillDays?: number;
+};
+
+/** The goals as the queues take them; the page sorts nothing. */
+export type GoalsOrder = {goals: OrderedGoal[]};
+
+export type OrderedGoal = {
+  id: string;
+  project: string;
+  text: string;
+  lead?: Lead;
+  /** The person placed it. */
+  person?: true;
+  /** An arrow can take it past the goal beside it. */
+  up?: true;
+  down?: true;
+  /** Under way (`working`) and blocked. */
+  begun: GoalTask[];
+  /** What nobody has begun, in its order. */
+  free: (GoalTask & {person?: true})[];
+  /** The lead whose next task is the first of `free`. */
+  next?: string;
 };
 
 export type GoalProject = {
@@ -313,6 +336,8 @@ export type GoalPress = {press: string} & (
   | {do: 'move'; goal: string; project: string}
   /** "Who leads": no `lead` is "Nobody". */
   | {do: 'lead'; project: string; lead?: string}
+  /** An arrow of "In order": the goal or the task goes past `past`, drawn beside it. */
+  | {do: 'place'; goal?: string; task?: string; up?: true; past: string}
   /** "Order of projects", every name of `order`, as the window left them. */
   | {do: 'order'; projects: string[]}
   /** "Add a link"; `source`: where the goal comes from. */
