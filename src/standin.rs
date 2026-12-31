@@ -416,7 +416,9 @@ pub fn still(tree: &Tree, member: Member, owner: &Owner<'_>, named: &dyn Fn(u32)
         return prove(&procs, tree.server, owner, named, Some(tree))
             .is_ok_and(|t| t.members.contains(&member));
     }
-    !tree.trial && owner.marks_allow(member.pid) == Some(true)
+    !tree.trial
+        && owner.marks_allow(member.pid) == Some(true)
+        && !crate::scan::before_fleet(&procs, member.pid)
 }
 
 /// Ends `tree`: TERM, then KILL what is left after `grace`, each signal only while `still`
@@ -743,16 +745,22 @@ mod tests {
 
     impl Stopped {
         fn new(pid: u32) -> Self {
-            // SAFETY: a plain signal to the server this test started.
-            unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+            Self::signal(pid, "STOP");
             Self(pid)
+        }
+
+        fn signal(pid: u32, name: &str) {
+            let line = format!("kill -{name} {pid}");
+            let done = std::process::Command::new("sh")
+                .args(["-c", &line])
+                .status();
+            assert!(done.unwrap().success(), "{line}");
         }
     }
 
     impl Drop for Stopped {
         fn drop(&mut self) {
-            // SAFETY: as above.
-            unsafe { libc::kill(self.0 as i32, libc::SIGCONT) };
+            Self::signal(self.0, "CONT");
         }
     }
 
@@ -838,6 +846,13 @@ mod tests {
         let owner = owner(&s, &state);
         let tree = holding(&Procs::read(), s.stand_in, &owner, &named).expect("proven");
         let deaf = *tree.members.iter().find(|m| m.pid == pid).unwrap();
+        tmux(&s.socket, &s.tree, &["kill-server"]);
+        until(|| (!crate::scan::alive(s.server)).then_some(()));
+        assert!(still(&tree, deaf, &owner, &named), "proven under it");
+        for line in crate::since::tests::sparing() {
+            let _line = crate::since::tests::pretend(line);
+            assert!(!still(&tree, deaf, &owner, &named), "from before the fleet");
+        }
         let note = end(&tree, &owner, &named, Duration::from_secs(1)).await;
         assert!(note[0].starts_with("ended"), "{note:?}");
         assert!(!still(&tree, deaf, &owner, &named), "gone");
