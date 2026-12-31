@@ -148,10 +148,15 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
     use serde_json::Value;
 
     use super::super::tests::kept_board_server;
+    use super::super::{Tokens, router_shared};
     use super::*;
+    use crate::store::Store;
 
     /// Who sent each tell of the board page, to whom, and its text.
     fn tells(hub: &Shared) -> Vec<(String, String, String)> {
@@ -222,6 +227,28 @@ mod tests {
         }
         assert_eq!(send(&base, "other", r#"{"names":["a"]}"#.into()).await, 401);
         assert_eq!(tells(&hub), []);
+    }
+
+    #[tokio::test]
+    async fn a_hosts_or_an_agents_token_is_refused_and_tells_nobody() {
+        let mut tokens = Tokens::new("tok".into());
+        tokens.scoped = vec![
+            ("of-host".into(), Scope::Host("h".into())),
+            ("of-agents".into(), Scope::Agents("h".into())),
+        ];
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let hub: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = router_shared(hub.clone(), tokens);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = || json!({ "names": ["a"] }).to_string();
+        for token in ["of-host", "of-agents"] {
+            assert_eq!(send(&base, token, body()).await, 403, "{token}");
+        }
+        assert_eq!(tells(&hub), []);
+        assert_eq!(send(&base, "tok", body()).await, 200);
+        assert_eq!(tells(&hub).len(), 1);
     }
 
     #[test]

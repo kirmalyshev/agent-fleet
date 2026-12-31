@@ -17,8 +17,8 @@ const card = (page: Page, id: string) => page.locator(`[data-card="${id}"]`);
 const ask = (hub: Hub, id: string, question: string) =>
   hub.change(items => items.map(item => (item.id === id ? {...item, ask: {...item.ask, question}} : item)));
 
-async function open(run: (page: Page, hub: Hub) => Promise<void>) {
-  const hub = await fakeHub();
+async function open(run: (page: Page, hub: Hub) => Promise<void>, {keeps = false} = {}) {
+  const hub = await fakeHub(10_000, {}, {keeps});
   const context = await browser.newContext({viewport: {width: 1440, height: 900}});
   const problems: string[] = [];
   context.on('weberror', error => problems.push(error.error().message));
@@ -128,6 +128,70 @@ test('changes that do not fit bring the whole board at once', () =>
     await arrived(hub.differs, 1);
     assert.deepEqual(hub.differs[0]!.names, [`state/x${'\u{1F600}'.repeat(113)}`]);
     assert.equal(hub.sinces.at(-1), null);
+  }));
+
+/** Whole boards do not get through, as on a line too slow for them; all else does. */
+const blockChecks = async (page: Page, failed: string[]) => {
+  await page.route(/\/board\?.*whole=1/, route => {
+    failed.push(route.request().url());
+    return route.abort();
+  });
+};
+
+test('a check that does not get through holds up no change, and a later one still compares', () =>
+  open(async (page, hub) => {
+    await sees(page, hub, 'Changed once');
+    const failed: string[] = [];
+    await blockChecks(page, failed);
+    await page.clock.fastForward(TEN_MINUTES);
+    await arrived(failed, 1);
+    const from = hub.deltas;
+    await sees(page, hub, 'Changed after the check');
+    assert.ok(hub.deltas > from);
+    for (let n = 0; n < 5; n++) await polled(page);
+    assert.equal(failed.length, 1);
+    await page.getByText(/^Live/).first().waitFor();
+    await page.unroute(/\/board\?.*whole=1/);
+    await check(page, hub);
+    assert.deepEqual(hub.differs, []);
+  }));
+
+test('after a check that does not get through the hub keeps the page’s requests again, and a change comes with one', () =>
+  open(async (page, hub) => {
+    await sees(page, hub, 'Changed once');
+    const failed: string[] = [];
+    await blockChecks(page, failed);
+    // The request kept now ends with a change; the next one is the check.
+    await page.clock.fastForward(TEN_MINUTES);
+    await sees(page, hub, 'Changed before the check');
+    await soon(page, arrived(failed, 1));
+    const from = hub.asked.length;
+    await soon(page, (async () => {
+      while (!hub.asked.slice(from).includes('?wait=20')) await new Promise(next => setTimeout(next, 20));
+    })());
+    assert.ok(hub.sinces.at(-1)!.startsWith('"'));
+    const deltas = hub.deltas;
+    await sees(page, hub, 'Changed after the check');
+    assert.ok(hub.deltas > deltas);
+    assert.equal(failed.length, 1);
+  }, {keeps: true}));
+
+test('a press during a check gives it up, and the board after the press comes without one', () =>
+  open(async (page, hub) => {
+    await sees(page, hub, 'Changed once');
+    const checks: string[] = [];
+    // Never answered.
+    await page.route(/\/board\?.*whole=1/, route => void checks.push(route.request().url()));
+    await page.clock.fastForward(TEN_MINUTES);
+    await arrived(checks, 1);
+    const from = hub.asked.length;
+    await page.getByRole('button', {name: 'Start new'}).click();
+    await page.getByRole('textbox', {name: 'What should the fleet do?'}).fill('Invented task');
+    await page.getByRole('textbox', {name: 'What should the fleet do?'}).press('Control+Enter');
+    await arrived(hub.tasks, 1);
+    await sees(page, hub, 'Changed after the press');
+    assert.equal(checks.length, 1);
+    assert.ok(hub.sinces.slice(from).every(since => since?.startsWith('"')));
   }));
 
 test('a hub that does not take the names is not asked again, and the page says nothing', () =>

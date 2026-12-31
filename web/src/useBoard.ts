@@ -62,8 +62,8 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
     let held: Board | null = null;
     /** Changes were put into it since the hub last sent it whole. */
     let isMerged = false;
-    /** When it was last the hub's own, or compared with it. */
-    let provedAt = 0;
+    /** When it was last the hub's own, or the page last asked for a check, whether that got through or not. */
+    let checkedAt = 0;
     /** The seconds the hub keeps a request; 0: it keeps none. */
     let holds = 0;
     let isWaiting = false;
@@ -71,7 +71,9 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
       clearTimeout(timer);
       turn.abort();
       const mine = (turn = new AbortController());
-      const isCheck = isMerged && performance.now() - provedAt >= CHECK_MS;
+      const isCheck = isMerged && performance.now() - checkedAt >= CHECK_MS;
+      // Now and not once it is answered: on a line too slow for a whole board every poll would be one more check.
+      if (isCheck) checkedAt = performance.now();
       const seconds = mayWait && !isCheck && etag && isVisible() ? holds : 0;
       isWaiting = seconds > 0;
       // The ages on the page go on while nothing arrives.
@@ -102,9 +104,9 @@ export function useBoard(token: string, path: string, onRefused: () => void): Li
             return void poll(false);
           }
           [fresh, body] = [board, null];
-          if (answer.whole) [isMerged, provedAt] = [false, performance.now()];
+          if (answer.whole) isMerged = false;
           else isMerged ||= board !== held;
-        } else if (text !== null) [body, isMerged, provedAt] = [text, false, performance.now()];
+        } else if (text !== null) [body, isMerged, checkedAt] = [text, false, performance.now()];
         if (text !== null) etag = reply.headers.get('ETag');
         held = fresh ?? held;
         holds = Number(reply.headers.get('Board-Wait')) || 0;

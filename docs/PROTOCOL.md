@@ -6463,7 +6463,8 @@ answered, where the hub can tell and it is at most half as large, with a delta i
 - The board's page asks so with every request, and keeps the board as the hub has it apart from what
   it draws. Once 10 minutes have passed since it last had the whole board or compared, and changes
   were merged since, it asks with `whole=1` and without `If-None-Match` and `wait`, and compares.
-  An answer without `delta` compares nothing. When the two differ, or a change does not fit, it goes on
+  An answer without `delta` compares nothing. A check that fails or is given up for a press is not
+  repeated at once: the next is 10 minutes later, and the page asks for changes until then. When the two differ, or a change does not fit, it goes on
   with the whole board, sends no `since` until it is loaded again, and posts the names once to
   `/board/differs`; whether that arrives changes nothing for the page.
 
