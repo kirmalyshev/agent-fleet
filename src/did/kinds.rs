@@ -199,6 +199,7 @@ impl Kinds {
                     }
                 }
             }
+            Known::TaskState(d) if d.said_later().is_some() => {}
             Known::TaskState(TaskStateChanged { state, .. }) => {
                 let Some(task) = &e.task else { return };
                 if *state == TaskState::Completed {

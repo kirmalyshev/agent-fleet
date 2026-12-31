@@ -139,8 +139,8 @@ impl Silent {
 
 /// How far GitHub's clock is ahead of this machine's; `None` for no look: few calls are left, or
 /// GitHub did not say.
-async fn clock(gh: &str) -> Option<chrono::Duration> {
-    let (there, left) = forge::clock_and_calls(gh)
+async fn clock(gh: &str, repo: &str) -> Option<chrono::Duration> {
+    let (there, left) = forge::clock_and_calls(gh, repo)
         .await
         .inspect_err(|e| eprintln!("agent-fleet: tick: no look for lost machines: {e:#}"))
         .ok()?;
@@ -290,10 +290,10 @@ pub async fn look(
     cache: &Cache,
     apart: Duration,
 ) -> Vec<Silent> {
-    if repos.is_empty() {
+    let Some((repo, _)) = repos.first() else {
         return Vec::new();
-    }
-    let Some(ahead) = clock(gh).await else {
+    };
+    let Some(ahead) = clock(gh, repo).await else {
         return Vec::new();
     };
     let looks = repos.iter().map(|(repo, prs)| async move {
@@ -403,7 +403,8 @@ jobs:
 cd '{dir}'
 echo "$*" >>log
 case "$*" in
-  "api -i rate_limit") cat clock ;;
+  "api -i repos/o/r") test ! -e limited && cat clock ;;
+  *rate_limit*) echo '{{"resources":{{"core":{{"remaining":4590}}}}}}' ;;
   *"-X POST"*) test ! -e refuse ;;
   *contents/.agent-fleet/fleet.toml*) cat toml ;;
   *"runs?branch="*) cat runs ;;
@@ -432,7 +433,7 @@ esac
             self.put(
                 "clock",
                 &format!(
-                    "HTTP/2.0 200 OK\r\nDate: Thu, 31 Dec 2026 {at} GMT\r\n\r\n{{\"resources\":{{\"core\":{{\"remaining\":{left}}}}}}}"
+                    "HTTP/2.0 200 OK\r\nDate: Thu, 31 Dec 2026 {at} GMT\r\nX-Ratelimit-Remaining: {left}\r\n\r\n{{}}"
                 ),
             );
         }
@@ -560,19 +561,46 @@ esac
     }
 
     #[tokio::test]
+    async fn the_calls_left_are_those_in_the_headers_of_a_real_answer() {
+        let gh = Gh::new("08:10:00");
+        let bin = gh.0.path().join("gh").display().to_string();
+        let (at, left) = forge::clock_and_calls(&bin, "o/r").await.unwrap();
+        assert_eq!(
+            (at.to_rfc3339(), left),
+            ("2026-12-31T08:10:00+00:00".into(), 4000)
+        );
+        gh.jobs("jobs", &[rest(LINT, "07:54:16")]);
+        assert_eq!(gh.look().await.len(), 1);
+        let asked = gh.calls("actions/");
+        // None left, while `rate_limit` still says 4590.
+        gh.at("08:10:00", 0);
+        assert_eq!(gh.look().await, []);
+        // An answer without the header is no count, whatever its body says.
+        gh.put(
+            "clock",
+            "HTTP/2.0 200 OK\r\nDate: Thu, 31 Dec 2026 08:10:00 GMT\r\n\r\n{\"remaining\":4999}\nx-ratelimit-remaining: 4999",
+        );
+        assert_eq!(gh.look().await, []);
+        gh.at("08:10:00", 4000);
+        gh.put("limited", "");
+        assert_eq!(gh.look().await, [], "refused");
+        assert_eq!((gh.calls("actions/"), gh.calls("rate_limit")), (asked, 0));
+    }
+
+    #[tokio::test]
     async fn few_calls_and_few_left_means_none() {
         let gh = Gh::new("08:10:00");
         gh.jobs("jobs", &[rest(LINT, "07:54:16")]);
         gh.at("08:10:00", 499);
         assert_eq!(gh.look().await, []);
-        assert_eq!(gh.calls("repos/"), 0);
+        assert_eq!(gh.calls("actions/"), 0);
         // A run of a pull request that is not watched costs nothing more.
         let run =
             json!({"id": 8, "event": "pull_request", "head_branch": "names", "head_sha": "other"});
         gh.put("in_progress", &json!({"workflow_runs": [run]}).to_string());
         gh.at("08:10:00", 500);
         assert_eq!(gh.look().await, []);
-        assert_eq!(gh.calls("repos/"), 2);
+        assert_eq!(gh.calls("actions/"), 2);
         // The default branch is looked at with no pull request.
         let run = json!({"id": 8, "event": "push", "head_branch": "main", "head_sha": "other",
                          "path": ".github/workflows/rust.yml@refs/heads/main"});

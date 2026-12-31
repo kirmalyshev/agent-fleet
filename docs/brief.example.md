@@ -10,6 +10,7 @@ your own with `git worktree add`; if the work needs another one, ask @@LEAD@@ fo
 
 Rules:
 - Task `@@TASK@@` is assigned to you. Run `agent-fleet task done @@TASK@@` once the work is done.
+  When it says that the issue is still open, say what is left with one of the commands it prints.
 - Stuck on something you cannot resolve: `agent-fleet block @@TASK@@ "<what>"`.
 - A question or a decision goes to your lead, never straight to the operator, also when it looks
   like one only the operator can make: `agent-fleet ask @@TASK@@ "<question>"`, with the choices

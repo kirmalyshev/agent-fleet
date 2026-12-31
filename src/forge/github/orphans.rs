@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::text;
 
-async fn json(bin: &str, args: &[&str]) -> Result<Value> {
+pub(super) async fn json(bin: &str, args: &[&str]) -> Result<Value> {
     let out = text(bin, args).await?;
     serde_json::from_str(&out).with_context(|| format!("gh {}: bad JSON", args.join(" ")))
 }
