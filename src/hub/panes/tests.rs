@@ -34,7 +34,7 @@ struct Mux {
     scrolled: (u64, bool),
     /// How many calls of a method are acted on and get no answer.
     lost: BTreeMap<&'static str, u32>,
-    /// This call is acted on, and herdr hangs from there.
+    /// This call is acted on, and herdr hangs from there for as long as it is named here.
     hangs: Option<&'static str>,
     /// The pane is gone.
     closed: bool,
@@ -144,8 +144,8 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                     }
                 }
             };
-            if mux.lock().unwrap().hangs == Some(method.as_str()) {
-                tokio::time::sleep(Duration::from_secs(600)).await;
+            while mux.lock().unwrap().hangs == Some(method.as_str()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let is_lost = match mux.lock().unwrap().lost.get_mut(method.as_str()) {
                 Some(left @ 1..) => {
@@ -2043,11 +2043,20 @@ async fn starts_again(rig: &Rig) {
 async fn a_hub_that_ends_in_order_says_up_to_where_all_is_settled() {
     let rig = rig().await;
     let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
-    rig.mux.lock().unwrap().stuck = Duration::from_millis(100);
+    rig.mux.lock().unwrap().hangs = Some("pane.send_text");
     page.types(1, "\r", false).await;
+    until("the first call is under way", || rig.typed() == "\r").await;
     page.types(2, "b", false).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    starts_again(&rig).await;
+    // Read in turn, so its answer says that the second key was read too.
+    say(&mut page.socket, json!({"type": "probe", "n": 3})).await;
+    while next(&mut page.socket).await != json!({"type": "probed", "n": 3}) {}
+    // The call ends only once the hub does.
+    let ends = rig.hub.lock().unwrap().pane_names.ends.clone();
+    let answers = async {
+        until("the hub ends", || ends.is_ending()).await;
+        rig.mux.lock().unwrap().hangs = None;
+    };
+    tokio::join!(starts_again(&rig), answers);
     assert_eq!(page.end().await, "typed 1");
     assert_eq!(next_last(&mut page).await, Some(1));
     // The page sends the rest to the next hub, which does not know the name.
