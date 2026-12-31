@@ -56,6 +56,7 @@ mod tests {
 
     fn hold(scope: &str) -> Hold {
         Hold {
+            agent: None,
             pid: 1,
             started: None,
             cwd: Some("/w/a".into()),

@@ -148,8 +148,10 @@ fn of_row(app: &App, tab: Tab, id: &str) -> Option<Belongs> {
         }
         Tab::Resources => {
             let holder = s.resources.get(id).and_then(|r| {
-                let cwd = r.holder.as_ref()?.cwd.as_deref()?;
-                Some(agents_in(s, &r.host, cwd))
+                let h = r.holder.as_ref()?;
+                let there = s.agents.iter().filter(|(_, a)| a.host == r.host);
+                let its = there.filter(|(id, a)| s.charges(id, a, h));
+                Some(its.map(|(id, _)| id.clone()).collect())
             });
             let agents = holder.unwrap_or_default();
             with_agents(app, "resource", agents, "resources".into())

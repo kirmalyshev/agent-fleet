@@ -1210,6 +1210,9 @@ pub struct Hold {
     pub cwd: Option<String>,
     pub scope: Option<String>,
     pub since: DateTime<Utc>,
+    /// Whose it is, when its host said so (#3066); `State::charges` reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl Hold {
@@ -1241,6 +1244,7 @@ impl From<&ResourceHold> for Hold {
             cwd: d.cwd.clone(),
             scope: d.scope.clone(),
             since: d.since,
+            agent: d.agent.clone(),
         }
     }
 }
@@ -6207,10 +6211,32 @@ mod tests {
         assert!(s.agents.away_ids().next().is_none());
     }
 
+    /// #3066: a seat may name its agent; one written before that reads, and so does its state.
+    #[test]
+    fn a_seat_reads_with_its_agent_and_without() {
+        use crate::event::HeavyJob;
+        let old = r#"{"host":"h","resource":"heavy","pid":7,"since":"2026-12-30T10:00:00Z"}"#;
+        let d: ResourceHold = serde_json::from_str(old).unwrap();
+        assert_eq!(Hold::from(&d).agent, None);
+        assert!(
+            !serde_json::to_string(&d).unwrap().contains("agent"),
+            "nothing new is written"
+        );
+        let new = old.replace("\"pid\"", "\"agent\":\"agent:h/s/a\",\"pid\"");
+        let d: ResourceHold = serde_json::from_str(&new).unwrap();
+        assert_eq!(Hold::from(&d).agent.as_deref(), Some("agent:h/s/a"));
+        let kept = r#"{"pid":7,"cwd":null,"scope":null,"since":"2026-12-30T10:00:00Z"}"#;
+        assert_eq!(serde_json::from_str::<Hold>(kept).unwrap().agent, None);
+        let job = r#"{"pid":7,"since":"2026-12-30T10:00:00Z","agent":"agent:h/s/a"}"#;
+        let job: HeavyJob = serde_json::from_str(job).unwrap();
+        assert_eq!(job.agent.as_deref(), Some("agent:h/s/a"));
+    }
+
     #[test]
     fn resources_follow_their_holder_and_queue() {
         let since = Utc::now();
         let hold = |pid| ResourceHold {
+            agent: None,
             host: "h".into(),
             resource: "sim".into(),
             pid,
@@ -6263,6 +6289,7 @@ mod tests {
         let at = |s: i64| Some(DateTime::from_timestamp(s, 0).unwrap());
         let hold = |pid, started| {
             Known::ResourceTaken(ResourceHold {
+                agent: None,
                 host: "h".into(),
                 resource: "sim".into(),
                 pid,
@@ -6310,6 +6337,7 @@ mod tests {
         // release, folded late, does not clear the second.
         let seated = |at_seat: i64| {
             Known::ResourceTaken(ResourceHold {
+                agent: None,
                 host: "h".into(),
                 resource: "sim".into(),
                 pid: 5,
