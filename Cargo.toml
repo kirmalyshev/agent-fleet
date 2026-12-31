@@ -29,7 +29,8 @@ rustix = { version = "1", features = ["fs", "net", "stdio", "system", "termios"]
 schemars = { version = "1", features = ["chrono04"] }
 serde = { version = "1", features = ["derive"] }
 # A float in the saved state (`checkpoint`) reads back as the one that was written.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# `raw_value`: a board is split into its entries without reading them (#3117).
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "0.9"
