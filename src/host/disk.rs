@@ -460,6 +460,76 @@ struct SweepJob {
     free_before: Vec<(PathBuf, u64, u64)>,
 }
 
+/// What the machine watch (#3161) knows of the sweep of a full disk. That nothing more can be
+/// freed is the sweep's card to say, with the list of what it kept: a ring only refers to it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Freeing {
+    /// Since when this host frees space on the worktrees' disk, without having had room since.
+    pub began: Option<chrono::DateTime<Utc>>,
+    /// What it freed since then.
+    pub freed: u64,
+    /// When it last found nothing more that it may delete, the disk still short.
+    pub done: Option<chrono::DateTime<Utc>>,
+    /// When the sweep's card said so.
+    pub said: Option<chrono::DateTime<Utc>>,
+}
+
+impl Freeing {
+    /// `short`: the worktrees' disk is under the sweep's line, and a sweep begins at `now`.
+    fn sweep(&mut self, short: bool, now: chrono::DateTime<Utc>) {
+        if short {
+            self.began.get_or_insert(now);
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
+impl Host {
+    pub(crate) fn freeing(&self) -> Freeing {
+        *self.freeing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The one card of filesystems that are `still` short (#577): the key it was sent under.
+    /// The machine watch (#3161) hears of it: a ring that comes later does not repeat it.
+    async fn tell_floor(
+        &self,
+        still: &[String],
+        kept: &[(String, u64, crate::sweep::Keep)],
+        told: &HashSet<String>,
+    ) -> Option<String> {
+        let card = crate::sweep::floor_card(still, kept)?;
+        let roots: Vec<&str> = still
+            .iter()
+            .map(|s| s.rsplit_once(": ").map_or(s.as_str(), |(r, _)| r))
+            .collect();
+        let day = Utc::now().format("%Y-%m-%d");
+        let key = format!("floor card {day} {}", roots.join(" "));
+        let here = roots.iter().any(|r| self.is_watched_disk(r));
+        if here {
+            self.freeing.lock().unwrap_or_else(|e| e.into_inner()).done = Some(Utc::now());
+        }
+        if told.contains(&key) {
+            return None;
+        }
+        let to = crate::event::COORDINATOR.into();
+        if !self.tell(to, "BLOCKED", card).await {
+            return None;
+        }
+        if here {
+            self.freeing.lock().unwrap_or_else(|e| e.into_inner()).said = Some(Utc::now());
+        }
+        Some(key)
+    }
+
+    /// Whether `root` is on the filesystem the machine watch looks at.
+    fn is_watched_disk(&self, root: &str) -> bool {
+        let of = |p: &Path| (self.fs)(p).map(|(device, ..)| device);
+        let watched = of(&self.worktree_volume());
+        watched.is_some() && of(Path::new(root)) == watched
+    }
+}
+
 /// Persist a sent key once and suppress it for the rest of this sweep run too.
 fn remember_told(sent: Vec<String>, done: &mut SweepDone, run_told: &mut HashSet<String>) {
     done.told.extend(sent.iter().cloned());
@@ -887,6 +957,11 @@ impl Host {
                 };
                 host.run_repo_cleans(dirs, w, told, daily, trees).await
             });
+        }
+        let watched_short = crate::sweep::short_here(self.fs, &self.worktree_volume());
+        if !watched_short || why.is_some() {
+            let mut freeing = self.freeing.lock().unwrap_or_else(|e| e.into_inner());
+            freeing.sweep(watched_short, Utc::now());
         }
         if gone.is_empty() && why.is_none() {
             return;
@@ -1465,25 +1540,14 @@ impl Host {
             // Still under the floor with nothing regenerable left (#577): one decision card,
             // never a question per path; once a day per short filesystem.
             if floor {
+                self.freeing.lock().unwrap_or_else(|e| e.into_inner()).freed += rep.freed;
                 let still = crate::sweep::short_filesystems(
                     &job.roots,
                     crate::sweep::floor_line(),
                     self.fs,
                 );
-                if let Some(card) = crate::sweep::floor_card(&still, &full.kept) {
-                    let roots: Vec<&str> = still
-                        .iter()
-                        .map(|s| s.rsplit_once(": ").map_or(s.as_str(), |(r, _)| r))
-                        .collect();
-                    let day = Utc::now().format("%Y-%m-%d");
-                    let key = format!("floor card {day} {}", roots.join(" "));
-                    if !run_told.contains(&key)
-                        && self
-                            .tell(crate::event::COORDINATOR.into(), "BLOCKED", card)
-                            .await
-                    {
-                        remember_told(vec![key], &mut done, &mut run_told);
-                    }
+                if let Some(key) = self.tell_floor(&still, &full.kept, &run_told).await {
+                    remember_told(vec![key], &mut done, &mut run_told);
                 }
             }
             done.report = Some(full.text(why));
@@ -2352,6 +2416,108 @@ mod tests {
         assert_eq!(named, 200_000_000, "{spool}");
         // The second tell is no notice; the first is detailed once a repository.
         assert_eq!(spool.matches("\"disk.freed\"").count(), 2, "{spool}");
+    }
+
+    /// #3161: the loop reads this very machine and notes what it read, with no heavy queue set up.
+    #[tokio::test]
+    async fn the_machine_watch_looks_at_once_and_with_no_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        assert!(host.cfg.heavy_root.is_none());
+        let watch = tokio::spawn(crate::machine_watch::watch_loop(host.clone()));
+        let notes = dir.path().join("machine-watch.log");
+        let mut line = String::new();
+        for _ in 0..300 {
+            line = std::fs::read_to_string(&notes).unwrap_or_default();
+            if !line.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!watch.is_finished());
+        watch.abort();
+        let numbers: Vec<f64> = line
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert_eq!(numbers.len(), 7, "{line}");
+        assert!(
+            numbers[1] > 0.0 && numbers[4] > 0.0,
+            "memory and disk: {line}"
+        );
+    }
+
+    /// #3161: with no hub and no coordinator the ring is kept, and the leads of this machine
+    /// have theirs beside it.
+    #[tokio::test]
+    async fn the_machine_watch_rings_while_the_hub_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let state = host.view().unwrap();
+        assert!(crate::machine_watch::ring_for_test(&host, &state.state).await);
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        assert_eq!(
+            spool.matches("MACHINE CRITICAL on h: memory").count(),
+            1,
+            "{spool}"
+        );
+        assert!(
+            spool.contains("HIGH-LOAD") && spool.contains("machine:memory"),
+            "{spool}"
+        );
+        assert!(spool.contains("Biggest programs"), "{spool}");
+    }
+
+    /// #3161, #577: the card with what was kept goes out whether or not the watch rang before,
+    /// and the watch hears of the one about its own disk.
+    #[tokio::test]
+    async fn the_sweeps_card_goes_out_and_the_machine_watch_hears_of_its_own_disk() {
+        fn two_disks(p: &Path) -> Option<(u64, u64, u64)> {
+            let other = p.starts_with("/elsewhere");
+            Some((1 + u64::from(other), 1_000_000_000, 500_000_000_000))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let nobody = ("", false);
+        let (host, _fake, _) =
+            crate::host::tests::fake_host_fs(dir.path(), "idle", "claude", nobody, None, two_disks)
+                .await;
+        let cards = || {
+            let spool = std::fs::read_to_string(dir.path().join("spool.jsonl"));
+            spool
+                .unwrap_or_default()
+                .matches("DECIDE disk floor")
+                .count()
+        };
+        let (here, there) = (
+            ["/w: 1.0 GB free".into()],
+            ["/elsewhere: 1.0 GB free".into()],
+        );
+        let nothing = HashSet::new();
+        assert!(host.tell_floor(&there, &[], &nothing).await.is_some());
+        let f = host.freeing();
+        assert_eq!((cards(), f.done, f.said), (1, None, None), "another disk");
+        let key = host.tell_floor(&here, &[], &nothing).await.unwrap();
+        assert_eq!(cards(), 2);
+        assert!(host.freeing().said.is_some());
+        // Once a day; that nothing more can be freed is still known.
+        *host.freeing.lock().unwrap() = Freeing::default();
+        let told = HashSet::from([key]);
+        assert_eq!(host.tell_floor(&here, &[], &told).await, None);
+        let f = host.freeing();
+        assert_eq!((cards(), f.said), (2, None));
+        assert!(f.done.is_some());
+
+        // Room again: the next shortage is a new one.
+        let mut f = host.freeing();
+        f.sweep(true, Utc::now());
+        let began = f.began;
+        f.sweep(true, Utc::now() + chrono::Duration::minutes(30));
+        assert!(
+            began.is_some() && f.began == began,
+            "the first sweep counts"
+        );
+        f.sweep(false, Utc::now());
+        assert_eq!((f.began, f.said, f.done), (None, None, None));
     }
 
     #[tokio::test]

@@ -1576,8 +1576,8 @@ the fleet did not start; T3 Code, whose panes have no shell; or a container an a
 A lower class does not free memory. While a job of the heavy queue (`[heavy]`) runs, the host
 also watches the machine: when for a minute the 1-minute load stays over 3 a core while memory is
 short (the same floor the queue admits by), or over 8 a core whatever the memory, it tells the
-job's owner and the root coordinator `HIGH LOAD`, with what it measured and the job's processes,
-once per job. It stops nothing. macOS and Linux alike.
+job's owner `HIGH LOAD`, with what it measured and the job's processes, once per job; where the job
+is nobody's or the coordinator's own, the coordinator. It stops nothing. macOS and Linux alike.
 
 When several jobs wait for the heavy queue, a merge check goes first, then whatever has waited 30
 minutes, then reviewers, then the order of your goals and tasks, then age. Right after a merge
@@ -1587,6 +1587,39 @@ runs, the next one has no precedence. The same order picks
 among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal before`
 and `agent-fleet task before` change it, for the coordinator or you
 ([PROTOCOL](PROTOCOL.md#the-one-order)).
+
+## A machine that gets short
+
+The host looks at its machine every 30 seconds, on macOS and Linux, with no setting, also while no
+agent and no heavy job runs. It tells the coordinator before the limit is reached; while no
+coordinator is up it tells the leads on that machine too.
+
+| | It rings when | It is over when, for an hour (disk: three) |
+|---|---|---|
+| Memory with swap | the system itself says so for 5 minutes (macOS: its pressure level is a warning and a second sign is there; Linux: programs waited for memory over 10% of the last minute); or swap is over 30% of the memory with under 25% free, for 10 minutes; or under 20% is free and the last half hour leads to 5% within 20 minutes | over 15% is free, the swap is under 22% or 30% is free, and the system says nothing |
+| Memory, critical | for a minute: macOS says critical, or under 10% is free | |
+| Disk | under 5 GB is free, or under 15 GB and the last half hour leads to 5 GB within 20 minutes; both only when the host's own sweep did not help within 10 minutes | over 10 GB is free |
+| Disk, critical | under 2 GB is free | |
+| Load | over 3 a core for 15 minutes | under 2 a core |
+
+Of more than 40 GB of memory these shares are taken as of 40 GB. On a small disk the four lines are
+at most 2, 5, 10 and 15% of it. The disk is the one the worktrees are on: a home or data folder on
+another disk is not watched there. One shortage is one message, one more if it becomes critical (and
+again if it becomes so after six hours of not being it), and one when it is over (`MACHINE SHORT`,
+`MACHINE CRITICAL`, `MACHINE OK`). It has the numbers and the five biggest programs by name, also
+those that are not the fleet's, and how much of them is; a process that could be read only in part
+is counted as such. For a full disk it has what fills it by kind, and what the host freed itself;
+what the host kept and why is in the sweep's own `DECIDE disk floor`. The host stops nothing for it.
+
+The message asks for no new agents and no heavy work there for an hour, not until it is over: a Mac
+gives its swap back late, so an episode can stay open for days after the machine can be used again.
+`agent-fleet top` on that machine prints the numbers. Work may start when over 25% of the memory
+(of 40 GB at most) and over 10 GB of the disk are free and the load is under 3 a core.
+
+What was told stands in `machine-watch.json` in the host's data folder, so a restart rings nothing
+twice. `machine-watch.log` beside it has one line of numbers every 5 minutes, for two weeks at most
+(250 KB): time, free memory, swap, load, free disk, macOS' level, Linux' percent. It is there to check
+these limits, goes nowhere else, and may be deleted. A scratch host does not watch.
 
 ## On battery
 
