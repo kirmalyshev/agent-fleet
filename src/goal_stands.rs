@@ -32,6 +32,10 @@ pub enum Why {
     Operator { what: What, id: String, n: usize },
     /// Agents work on it: all that each of them could work on is of this goal.
     Moves { agents: usize },
+    /// Nobody works, and its lead is between two turns: at rest since `Stands::since`, for less than
+    /// an hour. `moves`: all that this lead could work on is of this goal, or something of the goal
+    /// moved in the last hour. Without it, it comes where `Shared` does.
+    Between { lead: String, moves: bool },
     /// It waits on somebody outside, in the words of its oldest `goal.wait_added`.
     Outside { wait: String, n: usize },
     /// Who holds a task of it rests with a reason; of several, who has rested longest.
@@ -69,7 +73,9 @@ pub enum Line {
 impl Why {
     pub fn line(&self) -> Line {
         match self {
-            Why::Moves { .. } | Why::Shared { moved: true, .. } => Line::Moves,
+            Why::Moves { .. }
+            | Why::Between { moves: true, .. }
+            | Why::Shared { moved: true, .. } => Line::Moves,
             Why::Operator { .. } => Line::Operator,
             _ => Line::Stuck,
         }
@@ -98,6 +104,12 @@ pub enum TaskWhy {
         agent: String,
         since: DateTime<Utc>,
         tasks: usize,
+        one_goal: bool,
+    },
+    /// Its holder is a lead between two turns, at rest since `since`. `one_goal` as in `Shared`.
+    Between {
+        lead: String,
+        since: DateTime<Utc>,
         one_goal: bool,
     },
     /// Its holder rests with a reason. `RestWhy::OwesTask`: the state knows none.
@@ -139,7 +151,10 @@ impl TaskWhy {
                 _ => Bar::Agent,
             },
             TaskWhy::Blocked | TaskWhy::Nobody { last: Some(_), .. } => Bar::Held,
-            TaskWhy::Works { .. } | TaskWhy::Shared { .. } | TaskWhy::HandedIn { .. } => Bar::Agent,
+            TaskWhy::Works { .. }
+            | TaskWhy::Shared { .. }
+            | TaskWhy::Between { .. }
+            | TaskWhy::HandedIn { .. } => Bar::Agent,
             TaskWhy::Nobody { last: None, .. } => Bar::NotBegun,
         }
     }
@@ -185,6 +200,25 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
     if let Some(since) = works.values().min() {
         let agents = works.len();
         return say(Why::Moves { agents }, Some(*since));
+    }
+
+    let moved = now - g.moved < LONG;
+    // The lead that was at it last, of those whose tasks are all of this goal or not.
+    let between = |all: bool| {
+        let of = tasks.iter().filter_map(move |(.., w)| match w {
+            TaskWhy::Between {
+                lead,
+                since,
+                one_goal,
+            } if *one_goal == all => Some((*since, lead)),
+            _ => None,
+        });
+        let (since, lead) = of.max()?;
+        let (lead, moves) = (lead.clone(), all || moved);
+        say(Why::Between { lead, moves }, Some(since))
+    };
+    if let Some(stands) = between(true) {
+        return Some(stands);
     }
 
     let outside = g.waits.values().filter(|w| w.on != OPERATOR);
@@ -233,13 +267,15 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
     });
     if let Some((since, agent, tasks)) = shared.min() {
         let agent = agent.clone();
-        let moved = now - g.moved < LONG;
         let why = Why::Shared {
             agent,
             tasks,
             moved,
         };
         return say(why, Some(since));
+    }
+    if let Some(stands) = between(false) {
+        return Some(stands);
     }
     // A task that had an agent before one that never had.
     let nobody = tasks.iter().filter_map(|(id, t, w)| match w {
@@ -287,6 +323,7 @@ pub fn task_stands(s: &State, id: &str, now: DateTime<Utc>) -> Option<TaskWhy> {
         .map(|(_, o)| o)
         .collect();
     let tasks = could.len();
+    let one_goal = could.iter().all(|o| s.goal_of(o) == s.goal_of(t));
     let explained = |r: &Rest| {
         let unexplained = r.why.unexplained() || r.why == RestWhy::Ended;
         !unexplained && r.why != RestWhy::OwesTask
@@ -301,6 +338,16 @@ pub fn task_stands(s: &State, id: &str, now: DateTime<Utc>) -> Option<TaskWhy> {
         return Some(TaskWhy::HandedIn { pr, since });
     }
     match rests {
+        // A lead rests between the messages it gets: an hour of it says nothing.
+        Some(Rest {
+            since: Some(since), ..
+        }) if stopped && now - since < LONG && leads(s, &agent) => {
+            return Some(TaskWhy::Between {
+                lead: agent,
+                since,
+                one_goal,
+            });
+        }
         // A turn ended a moment ago: the next one may come.
         Some(r) if !explained(&r) && r.since.is_some_and(|at| now - at < QUIET_BEFORE_RETIRE) => {}
         Some(r) if r.why.unexplained() || r.why == RestWhy::Ended => {
@@ -316,9 +363,17 @@ pub fn task_stands(s: &State, id: &str, now: DateTime<Utc>) -> Option<TaskWhy> {
             agent,
             since,
             tasks,
-            one_goal: could.iter().all(|o| s.goal_of(o) == s.goal_of(t)),
+            one_goal,
         },
     })
+}
+
+/// The coordinator, an agent in a lead's role, or the lead of a goal.
+fn leads(s: &State, agent: &str) -> bool {
+    let of = |g: &crate::state::Goal| g.answers().lead().map(|l| s.running_now(l));
+    s.coordinator() == Some(agent)
+        || s.is_lead_role(agent)
+        || s.goals.values().any(|g| of(g).as_deref() == Some(agent))
 }
 
 /// Why `agent` rests, as far as it holds for each of its tasks: what blocks one of them says
@@ -677,5 +732,132 @@ mod tests {
         up(&mut s, A, "idle", 80);
         let none_known = |w: Why| matches!(w, Why::Agent { rest, .. } if rest == RestWhy::OwesTask);
         assert!(none_known(why(&s)), "{:?}", why(&s));
+    }
+
+    fn block(s: &mut State, task: &str, min: i64) {
+        let block = json!({"what": "the bank has not approved it"});
+        put(s, min, LEAD, "blocker.raised", Some(task), block);
+    }
+
+    /// A lead rests between two messages: for an hour that is no stop, and no work either.
+    #[test]
+    fn a_lead_between_two_turns_holds_nothing_for_an_hour_and_is_not_said_to_work() {
+        let between = |moves| Why::Between {
+            lead: LEAD.into(),
+            moves,
+        };
+        let mut s = fleet();
+        let t = task(&mut s, 2, Some(LEAD));
+        for ago in [1, 6, 59] {
+            up(&mut s, LEAD, "idle", 200 - ago);
+            assert_eq!((why(&s), bar(&s, &t)), (between(true), Bar::Agent), "{ago}");
+            assert_eq!(why(&s).line(), Line::Moves);
+            assert_eq!(since(&s), Some(at(200 - ago)), "its last work");
+        }
+        up(&mut s, LEAD, "idle", 139);
+        assert_eq!((why(&s).line(), bar(&s, &t)), (Line::Stuck, Bar::Held));
+
+        // One that works is said first, and one that is no lead has 5 minutes as before.
+        up(&mut s, LEAD, "idle", 190);
+        up(&mut s, A, "working", 100);
+        let of_a = task(&mut s, 3, Some(A));
+        assert_eq!(why(&s), Why::Moves { agents: 1 });
+        up(&mut s, A, "idle", 194);
+        assert_eq!((why(&s), bar(&s, &of_a)), (between(true), Bar::Held));
+
+        // What waits for the operator comes before both.
+        let wait = json!({"w": {"what": "w", "on": OPERATOR, "since": at(30)}});
+        goal(&mut s, json!({"waits": wait}));
+        assert_eq!(why(&s).line(), Line::Operator);
+
+        // The lead is gone.
+        goal(&mut s, json!({}));
+        s.agents.remove(LEAD);
+        assert_eq!((why(&s).line(), bar(&s, &t)), (Line::Stuck, Bar::Held));
+    }
+
+    #[test]
+    fn a_role_makes_a_lead_too_and_so_does_being_the_coordinator() {
+        let mut s = fleet();
+        up(&mut s, B, "idle", 190);
+        let t = task(&mut s, 2, Some(B));
+        assert_eq!(bar(&s, &t), Bar::Held);
+        let role = json!({"agent": B, "level": "domain-lead", "domain": "d"});
+        put(&mut s, 3, "human:cli", "agent.role", None, role);
+        assert_eq!(bar(&s, &t), Bar::Agent);
+        let role = |level: &str| json!({"agent": B, "level": level});
+        put(
+            &mut s,
+            4,
+            "human:cli",
+            "agent.role",
+            None,
+            role("implementer"),
+        );
+        assert_eq!(bar(&s, &t), Bar::Held);
+        put(
+            &mut s,
+            5,
+            "human:cli",
+            "agent.role",
+            None,
+            role("root-coordinator"),
+        );
+        assert_eq!(s.coordinator(), Some(B));
+        assert_eq!(bar(&s, &t), Bar::Agent);
+    }
+
+    /// Ten blocked tasks and four free ones of a lead that was at work ten minutes ago.
+    #[test]
+    fn a_lead_that_rests_keeps_its_free_tasks_and_its_blocked_ones_stay_held() {
+        let mut s = fleet();
+        up(&mut s, LEAD, "idle", 190);
+        let all: Vec<String> = (2..16).map(|n| task(&mut s, n, Some(LEAD))).collect();
+        for t in &all[..10] {
+            block(&mut s, t, 20);
+        }
+        let count = |s: &State, b: Bar| all.iter().filter(|t| bar(s, t) == b).count();
+        assert_eq!((count(&s, Bar::Held), count(&s, Bar::Agent)), (10, 4));
+        assert_eq!(why(&s).line(), Line::Moves);
+        // All blocked: that its lead was up says nothing.
+        for t in &all[10..] {
+            block(&mut s, t, 21);
+        }
+        assert_eq!(count(&s, Bar::Held), 14);
+        assert!(matches!(why(&s), Why::Blocked { .. }), "{:?}", why(&s));
+    }
+
+    #[test]
+    fn a_resting_lead_with_a_wait_or_with_tasks_of_other_goals_proves_nothing() {
+        let mut s = fleet();
+        up(&mut s, LEAD, "idle", 190);
+        let (t, other) = (task(&mut s, 2, Some(LEAD)), task(&mut s, 3, Some(LEAD)));
+        s.tasks.get_mut(&other).unwrap().goal = None;
+        for (ago, moves, line) in [(10, true, Line::Moves), (90, false, Line::Stuck)] {
+            s.goals.get_mut(G).unwrap().moved = at(200 - ago);
+            let lead = LEAD.to_string();
+            assert_eq!(why(&s), Why::Between { lead, moves }, "{ago} min ago");
+            assert_eq!((why(&s).line(), bar(&s, &t)), (line, Bar::Agent));
+        }
+        // What is known comes before it.
+        let wait = json!({"w": {"what": "it has not approved", "on": "the bank", "since": at(5)}});
+        let mut outside = s.clone();
+        goal(&mut outside, json!({"waits": wait}));
+        assert!(matches!(why(&outside), Why::Outside { .. }));
+
+        // A wait it declared itself is a reason of its own.
+        let wait = json!({"what": "the bank answers"});
+        put(&mut s, 191, LEAD, "blocker.raised", None, wait);
+        let held = |w: Why| {
+            matches!(
+                w,
+                Why::Agent {
+                    rest: RestWhy::Held(_),
+                    ..
+                }
+            )
+        };
+        assert!(held(why(&s)), "{:?}", why(&s));
+        assert_eq!(bar(&s, &t), Bar::Held);
     }
 }
