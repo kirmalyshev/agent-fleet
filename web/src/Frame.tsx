@@ -54,6 +54,7 @@ import {setFilter, useAnswers, useKept, useUnsentKept} from './inboxStore.ts';
 import {GROUPS, More, TabBar, useCoordinator, type Coordinator} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
+import {ConnectPhone} from './ConnectPhone.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
 import type {TabProps} from './tabs/tab.ts';
 import {tabAddress} from './taskView.ts';
@@ -441,6 +442,12 @@ export function Frame({
               ];
             })}
           </SideNavSection>
+          {/* Not on a paired phone, which the app signs in as `phone`: the hub refuses it there. */}
+          {token !== 'phone' && (
+            <SideNavSection title="Phones" isHeaderHidden>
+              <ConnectPhone token={token} />
+            </SideNavSection>
+          )}
         </SideNav>
       }>
       <VersionSaid version={version} />

@@ -954,7 +954,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `POST` | `/ui/code` | `{code}`: a new one-time sign-in code (see The board); shared token only. With `{here: true}` in the request the code is bound to the user of this connection |
 | `POST` | `/ui/sign-in` | `{code}`: `200 {token}` with `Cache-Control: no-store`, the shared token for the code. No `Authorization` header. `403` without an `Origin` naming the request's own `Host` (the code stays good), `409` for a code bound to another user (it stays good), `410` for a code used, ended or unknown |
 | `GET` | `/ui/fleet` | `{name}`: the fleet's instance name, for the sign-in page. No `Authorization` header. `404` unless the connection and `Host` are both loopback and no `Forwarded` or `X-Forwarded-For` header is there |
-| `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
+| `POST` | `/phones/pair` | `{link, minutes, qr}`: a new pairing code (see Phones); `qr` is the link's QR code, a row of `0` and `1` per line of squares, without the quiet margin; shared token only. `409` when the hub listens for no phones, or while pairing is paused |
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
 | `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
 | `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept` (every size as written, measured or not: for a page from before), `high` (of them, what was counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new. `measured` is the same report of only the measured bytes (#2102), the one the card and `stats --disk` show: what a record names as `measured=<bytes>` after a freed size (the disk blocks that came free, where no clone shares them: ext2, ext3, ext4 and tmpfs on Linux, never macOS; every pass writes it after each size, 0 where nothing was measured, and never counts Docker's own figure or the disk's difference around a repository's `clean`), and, before 2027-01-01, the tree of a retire's answer with `unshared` from a host none of whose retires name a path under `/Users/`. `mac_cleanups` counts by day the unmarked cleanups of the other hosts, whose sizes are in no measured sum |
@@ -6650,7 +6650,10 @@ further. It closes after message 3, or later, when:
   arrives, or 256 connections are open;
 - nothing moved on the connection for 10 minutes.
 
-**Pairing.** `agent-fleet pair` asks the hub for a code and prints it as a QR code and a link:
+**Pairing.** `agent-fleet pair` asks the hub for a code and prints it as a QR code and a link.
+"Connect a phone" in the board's side menu shows the same (#3175): the press makes the code, the
+page keeps it in memory alone and takes it off the screen when its time is over or a phone has
+paired. The entry is not on a paired phone's page. The link:
 
 ```
 agentfleet://pair?v=1&a=<address>:<port>&k=<the hub's public key>&c=<the code>&name=<the hub's name>
