@@ -3351,20 +3351,53 @@ Two hosts declaring the same repository: the first keeps it until it has been si
 the second starts none and says so. Add the table only once the host runs a build that knows it:
 an older one refuses the whole fleet.toml.
 
-### Work for a free lead
+### Agents at rest beside free work
 
-When a domain or implementation lead has been free for 30 minutes (nothing waits for it, and it is
-under its limit of reports, as `leads` says) and its repositories hold a task nobody has, the
-coordinator's host asks the coordinator once whether to give it, naming the task and why that one:
-one on an open goal first, the lead's own goals before others', in [the order of goals and
-tasks](PROTOCOL.md#the-one-order); of work on no goal, what matches the lead's domain or areas,
-then the newest. It
-asks again only after something has waited on that lead and it is free again. While no host has
-room it asks nothing, and the question stays for when one has. A task counts as
-nobody's when it is `submitted`, or `working` with an owner that is down for an hour or retired;
-not while it has a blocker, an unfinished dependency, an open question or a spawn under way, or its
-goal is closing or ended. `agent-fleet doctor` shows the same as `free-lead`. A task nobody has
-moved for 14 days is offered to no lead: `doctor` counts those as `old-tasks`, to give or close.
+The fleet itself notices that agents stand idle while work has nobody. No agent, session or
+setting is needed for it, and it starts nobody: it says what it sees and a lead decides.
+
+**To the lead.** When nobody has worked under a lead for 15 minutes, at least one of its
+implementers could take more, the lead has started nothing for an hour, a machine has room and
+there is work, the lead is told once: who rests since when, which of them have a full context (then
+the next piece goes to a fresh agent), up to three pieces of work, the room on the machines and what
+the quota carries. If it starts nothing in the next 30 minutes the coordinator hears it too. The
+lead is told again only after it has started something, and not within 4 hours. To start something
+is to start an agent or to give a task; a handoff is neither, and work given by a bare tell is not
+seen.
+
+**To the coordinator.** When three or more implementers, over all leads, could take more and have
+stood for an hour, the coordinator gets one line with all of them, at most every 4 hours. It covers
+what the first ring leaves alone: a lead with one agent at work and others at rest.
+
+`IDLE`, `HELD` and `WAKE` stay as they are.
+
+**Who could take more.** An implementer that nothing keeps: no limit of its account, no open
+question, blocker, dependency or declared wait, no background job of its own in the last hour, no
+`CHANGES` to answer (as a verdict, or as a tell after its READY), no READY that waits for a verdict, nothing its lead told it in the last 30
+minutes, and no open task without a READY. Waiting for the merge keeps nobody.
+
+**Which work.** Tasks nobody holds, in [the order of goals and tasks](PROTOCOL.md#the-one-order).
+Then open issues of the connected repositories on GitHub that are no task yet, are assigned to
+nobody, that no open pull request names (`Closes`, `Fixes`, `Refs`) and that somebody touched within
+14 days: what matches the lead's areas first, then the newest, which the ring marks `by date alone`.
+Only repositories in which a lead had an agent's worktree within 7 days count.
+
+On a public repository anybody may open an issue, so a ring and `doctor` name one by its number
+and never by its title: not the title, and not which of its words fit a lead (`it fits what this
+lead works on`). A task of an issue is named by its number too, and so is one with a link.
+
+**To keep a piece from being named**, park it: `agent-fleet task add <task> --queued`, then
+`agent-fleet block <task> "<why>" --until "<when>"`. A word in a tell is not read.
+
+**Quota.** The host notes how fast each account is used. When the rest does not last until the reset
+the ring still comes and says so: no new agent now, and a free one takes the next piece only in
+place of other work. From 90% used it is silent, unless another account has room, which it then
+names. What is not known is said as not known.
+
+`agent-fleet doctor` shows the same as `idle-work`, a repository whose issues could not be read as
+`issues-unread`, and as `free-lead` a lead that has been free for 30 minutes while a task in its
+repositories has nobody. A task nobody has moved for 14 days is offered to nobody: `doctor` counts
+those as `old-tasks`, to give or close.
 
 ## Glossary
 

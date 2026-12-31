@@ -3751,14 +3751,33 @@ calls a lead of the repository overloaded: `reports` (10), `waited_hours` (3.0),
 fleet.toml with the table, so set it only once every `agent-fleet` on the machine knows it, and
 remove it before a rollback.
 
-The same pass of the root coordinator's host sends the coordinator an `ADVICE` tell with `ref`
-`free:<lead>` when a lead has been free for 30 minutes and a task in its repositories has no
-owner (#2576). The task offered is the next in the order ([Goals](#goals)): of the lead's own open
-goals first, then of the others, then work on no goal; the tell names it and its goal's number. It is said once per free stretch of the lead; `lead_offers.json` in the host's
-data dir keeps what was said, and an entry goes once something has waited on the lead again or
-the lead is no longer remembered. While no host has room nothing is sent and nothing is kept. No event or `State` field is added.
-The offer of a red gate's root-cause task says `the gate is already green again at <sha>` when it
-is ([below](#a-red-gate-that-is-green-again)).
+#### Agents at rest beside free work
+
+Once a minute the root coordinator's host looks for implementers that nothing keeps while work has
+nobody (#2576; the rule in words: GUIDE, "Agents at rest beside free work"). With no root
+coordinator up each host does it for the leads on it. It sends `ADVICE` tells: `ref` `idle:<lead>`
+to the lead and, 30 minutes later when it has started nothing, to the coordinator; `ref` `idle:all`
+to the coordinator, over all leads. No event or `State` field is added.
+
+- `idle_work.json` in the data dir holds what was said, and for each account the readings of its
+  longest quota window over the last day with the hours agents worked on it. It is written before a
+  tell goes out.
+- `issues.json` holds the open issues and pull requests of the repositories it asks. Each is asked
+  every 5 minutes for what was touched since the last answer, with that answer's `ETag`: an
+  unchanged one is a `304` and costs none of the hour's calls. With fewer than 500 calls left it asks
+  nobody until the next hour. A repository that does not answer keeps its last list and is said as
+  not read (`issues-unread`), and the others are read.
+- Of an issue the file keeps its number, its title, its two dates and whether somebody is assigned; of
+  a pull request the issues it names. The title is a `ForgeTitle`, cleaned and cut when read. It
+  ranks the work and goes into no tell and no finding (`tests/forge_title.rs`).
+- Before a tell goes out the issues and the state are read again and the rule is asked anew, so what
+  it names is true then.
+
+A red gate's root-cause task is named with `the gate is already green again at <sha>` when it is
+([below](#a-red-gate-that-is-green-again)).
+
+Rollout: these rings take the place of the tell `free:<lead>`. An older host sends that one again
+from its own `lead_offers.json` and does not read the new files; either order is safe.
 
 #### A red gate that is green again
 

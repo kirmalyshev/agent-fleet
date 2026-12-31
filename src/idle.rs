@@ -3585,6 +3585,24 @@ mod tests {
         assert!(acts(&s, 80, Config::default()).is_empty());
     }
 
+    /// #2576: the ring about agents at rest beside free work takes nothing away: with one at rest
+    /// beside one at work, which that ring leaves alone, the lead still hears `IDLE`.
+    #[test]
+    fn an_agent_at_rest_beside_one_at_work_is_still_rung() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        let mut works = s.agents["agent:h/s/a"].clone();
+        works.state = AgentState::Working;
+        s.agents.insert("agent:h/s/b".into(), works);
+        let role = s.roles["agent:h/s/a"].clone();
+        s.roles.insert("agent:h/s/b".into(), role);
+        let rung = acts(&s, 25, Config::default());
+        assert!(
+            matches!(&rung[..], [(_, Act::Ring { kind: "IDLE", .. })]),
+            "{rung:?}"
+        );
+    }
+
     /// #2576: a lead hears nothing of an agent it keeps at rest itself, until the time it named.
     #[test]
     fn an_agent_its_lead_keeps_at_rest_is_not_rung_before_the_named_time() {

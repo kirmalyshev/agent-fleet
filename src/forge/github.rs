@@ -8,6 +8,7 @@ use std::process::Output;
 use std::time::Duration;
 
 mod answer;
+pub(super) mod changes;
 pub(super) mod issues;
 pub(super) mod orphans;
 pub(super) mod reads;
