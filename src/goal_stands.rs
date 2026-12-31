@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 
 use crate::doctor::AgentHold;
-use crate::idle_work::{Rest, Why as RestWhy, rest};
+use crate::idle_work::{LONG, Rest, Why as RestWhy, rest};
 use crate::pr_lifecycle::{PrLifecycle, VerdictState};
 use crate::quiet::QUIET_BEFORE_RETIRE;
 use crate::state::{Asked, GoalPhase, OPERATOR, State, Task, TaskRow};
@@ -32,9 +32,6 @@ pub enum Why {
     Operator { what: What, id: String, n: usize },
     /// Agents work on it: all that each of them could work on is of this goal.
     Moves { agents: usize },
-    /// Only an agent works that has tasks outside this goal too, `tasks` in all. The state does not
-    /// know which of them it works on, so this is no proof that the goal moves.
-    Shared { agent: String, tasks: usize },
     /// It waits on somebody outside, in the words of its oldest `goal.wait_added`.
     Outside { wait: String, n: usize },
     /// Who holds a task of it rests with a reason; of several, who has rested longest.
@@ -47,6 +44,14 @@ pub enum Why {
     Blocked { task: String },
     /// Its work is handed in and has its verdict: it waits for the merge of `pr`.
     HandedIn { task: String, pr: String },
+    /// An agent works that has tasks outside this goal too, `tasks` in all, and the state does not
+    /// know on which. It proves nothing, so all that is known comes before it. `moved`: something of
+    /// the goal moved in the last hour, so it counts as moving.
+    Shared {
+        agent: String,
+        tasks: usize,
+        moved: bool,
+    },
     /// Open work that no agent does. `last`: who had it last.
     Nobody { task: String, last: Option<String> },
     /// It has no open task.
@@ -64,7 +69,7 @@ pub enum Line {
 impl Why {
     pub fn line(&self) -> Line {
         match self {
-            Why::Moves { .. } => Line::Moves,
+            Why::Moves { .. } | Why::Shared { moved: true, .. } => Line::Moves,
             Why::Operator { .. } => Line::Operator,
             _ => Line::Stuck,
         }
@@ -182,20 +187,6 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
         return say(Why::Moves { agents }, Some(*since));
     }
 
-    let shared = tasks.iter().filter_map(|(.., w)| match w {
-        TaskWhy::Shared {
-            agent,
-            since,
-            tasks,
-            ..
-        } => Some((*since, agent, *tasks)),
-        _ => None,
-    });
-    if let Some((since, agent, tasks)) = shared.min() {
-        let agent = agent.clone();
-        return say(Why::Shared { agent, tasks }, Some(since));
-    }
-
     let outside = g.waits.values().filter(|w| w.on != OPERATOR);
     let n = outside.clone().count();
     if let Some(w) = outside.min_by_key(|w| w.since) {
@@ -230,6 +221,25 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
     if let Some((since, id, pr)) = handed.min() {
         let (task, pr) = (id.to_string(), pr.clone());
         return say(Why::HandedIn { task, pr }, Some(since));
+    }
+    let shared = tasks.iter().filter_map(|(.., w)| match w {
+        TaskWhy::Shared {
+            agent,
+            since,
+            tasks,
+            ..
+        } => Some((*since, agent, *tasks)),
+        _ => None,
+    });
+    if let Some((since, agent, tasks)) = shared.min() {
+        let agent = agent.clone();
+        let moved = now - g.moved < LONG;
+        let why = Why::Shared {
+            agent,
+            tasks,
+            moved,
+        };
+        return say(why, Some(since));
     }
     // A task that had an agent before one that never had.
     let nobody = tasks.iter().filter_map(|(id, t, w)| match w {
@@ -640,9 +650,26 @@ mod tests {
         let (t, second) = (task(&mut s, 2, Some(A)), task(&mut s, 3, Some(A)));
         assert_eq!(why(&s), Why::Moves { agents: 1 });
         s.tasks.get_mut(&second).unwrap().goal = None;
-        let agent = A.to_string();
-        assert_eq!(why(&s), Why::Shared { agent, tasks: 2 });
-        assert_eq!(bar(&s, &t), Bar::Agent);
+        for (ago, moved, line) in [(10, true, Line::Moves), (90, false, Line::Stuck)] {
+            s.goals.get_mut(G).unwrap().moved = at(200 - ago);
+            let (agent, tasks) = (A.to_string(), 2);
+            let shared = Why::Shared {
+                agent,
+                tasks,
+                moved,
+            };
+            assert_eq!((why(&s), why(&s).line()), (shared, line), "{ago} min ago");
+            assert_eq!(bar(&s, &t), Bar::Agent);
+        }
+        // What is known comes before it.
+        let mut waits = s.clone();
+        let wait = json!({"w": {"what": "it has not approved", "on": "the bank", "since": at(5)}});
+        goal(&mut waits, json!({"waits": wait}));
+        assert!(
+            matches!(why(&waits), Why::Outside { .. }),
+            "{:?}",
+            why(&waits)
+        );
         // What blocks one of its tasks says nothing of the other.
         let block = json!({"what": "the bank has not approved it"});
         put(&mut s, 71, A, "blocker.raised", Some(&second), block);
