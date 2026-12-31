@@ -11,6 +11,7 @@ import type {GoalPage} from '../goals.ts';
 import {ago, day, plural, short} from '../goalsView.ts';
 import {Accept, Give} from './GoalActs.tsx';
 import {agentsOf, Dim, Words, type Paneof} from './goalParts.tsx';
+import {isStageWait} from './GoalStages.tsx';
 import {grouped} from './GoalWay.tsx';
 
 /** A time today by the clock, an earlier one by the day. */
@@ -25,7 +26,11 @@ type Top = {hue: 'orange' | 'red' | 'green' | 'border-emphasized'; head: string;
 
 export function topOf(goal: GoalPage, board: Board, now: number, pane: string | null): Top {
   const {lead, counts, closing, change, said} = goal;
-  const wait = goal.forYou[0];
+  // A round and a summary stand above, with their own buttons (#3035). A paused goal takes neither.
+  const {course} = goal;
+  if (course?.state === 'active' && course.at.stage === 'interview' && course.at.round) return {hue: 'orange', head: 'Your lead’s questions wait, above.'};
+  if (course?.state === 'active' && course.at.stage === 'summary') return {hue: 'orange', head: 'The summary waits for your yes, above.'};
+  const wait = goal.forYou.find(w => !isStageWait(w.what));
   if (wait) {
     const top = {hue: 'orange' as const, head: wait.what, said: {wait: wait.id}, also: wait.agentGone ? 'The agent that asked is gone.' : undefined};
     if (wait.pr) return {...top, next: `Next: look at PR #${wait.pr.number}`, action: {label: `Open PR #${wait.pr.number}`, href: wait.pr.url, isOut: true}};

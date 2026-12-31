@@ -59,8 +59,8 @@ async function call(path: string, body: object): Promise<{status: number; said: 
 const refusal = (status: number, said: Said) => new ([400, 403, 404, 409].includes(status) ? Refusal : Error)(said.error || `The hub answered ${status}.`);
 
 /** A task for the fleet: the hub takes one press once, and picks who gets it. */
-async function give({press, answer}: Press): Promise<Reply> {
-  const {status, said} = await call('/board/task', {press, text: answer});
+async function give({press, answer, withoutQuestions}: Press): Promise<Reply> {
+  const {status, said} = await call('/board/task', {press, text: answer, ...(withoutQuestions && {without_questions: true})});
   if (status !== 200) throw refusal(status, said);
   taskArrived(answer);
   return {kind: 'sent'};
