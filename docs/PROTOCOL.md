@@ -6417,12 +6417,17 @@ answered, where the hub can tell and it is at most half as large, with a delta i
 
 - The answer's `ETag` is the new board's, `since` the held one's. An answer without `delta` is the
   whole board, as without `since`; a hub from before this answers so always.
+- `now` is this answer's own and no part of the board here: `delta`, `whole` and the `order` of
+  `at: []` leave it out. An asker takes it from the answer and leaves it out when it compares its
+  board with `whole`.
 - Each change is of the one object that the keys of `at` lead to (`[]`: the board itself); an outer
   object comes before those in it. `set` has new values, whole, `gone` the keys to remove. A `null` in
   `set` is a value, never a removal. Entries are told apart down to three keys (`state`, `tasks`,
   `task:p/1`); a list is one value.
 - `order`, when there, is all keys of the object in the board's order. Without it a key that is new
-  goes to its place by ascending keys, and the others stay where they are.
+  goes to its place by ascending keys, and the others stay where they are. Ascending is by the
+  keys' UTF-8 bytes, which is by code points. JavaScript's `<` and plain `sort()` go by UTF-16 units
+  and differ where an object has a key with a character above U+FFFF and one with U+E000 to U+FFFF.
 - `since` says nothing about `304`: that needs `If-None-Match` as before, also with `wait`.
 - `since=` with no value is answered with the whole board and lets the hub know it, so the next
   request can be answered with a delta. The hub knows only boards it answered a `since` with.

@@ -490,10 +490,15 @@ async fn base_and_delta_are_the_whole_while_the_board_changes() {
             })
         })
         .collect();
+    let mut ended = Vec::new();
     for asker in askers {
-        let deltas = asker.await.unwrap();
-        assert!(deltas > 30, "{deltas} of 40 answers were changes");
+        ended.push(asker.await);
     }
+    // Before any of them is looked at: the test would wait for the writer and never say why.
     writes.store(false, Ordering::Relaxed);
     writer.await.unwrap();
+    for deltas in ended {
+        let deltas = deltas.unwrap();
+        assert!(deltas > 30, "{deltas} of 40 answers were changes");
+    }
 }
