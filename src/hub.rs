@@ -4062,7 +4062,7 @@ async fn post_task(
         }
         let a = hub.give_after(&b.text, &b.press, now, seen.as_ref())?;
         // Under the same lock: no goal is made from the text in between.
-        if b.without_questions && !a.id.is_empty() {
+        if b.without_questions && !a.id.is_empty() && !hub.state.no_questions.contains(&a.id) {
             hub.no_questions(&a.id, now)?;
         }
         Ok(a)
@@ -10777,6 +10777,12 @@ console.log("ok");
             shared.lock().unwrap().state.no_questions.contains(&id),
             "{said}"
         );
+        assert_eq!(post("p1").await.status(), StatusCode::OK);
+        let log = shared.lock().unwrap().store.all().unwrap();
+        let written = log
+            .iter()
+            .filter(|e| serde_json::to_value(e).unwrap()["type"] == "goal.no_questions");
+        assert_eq!(written.count(), 1, "the same press again writes nothing");
     }
 
     /// #1496: the board's task field over HTTP: who gets it, one press once, what it refuses,

@@ -26,7 +26,9 @@ import {answered, postPress, pressed, type Answered, type PressBody, type Pressi
 import {ago, dayTime, plural, short} from '../goalsView.ts';
 import {Dim, Shape, TALL, Words} from './goalParts.tsx';
 
-export function usePress(token: string) {
+/** `told`: what the page holds of the thing pressed on, where a taken press may be followed by
+ *  another: once the page is told anew, the buttons take a press again. */
+export function usePress(token: string, told?: string) {
   const toast = useToast();
   const [state, setState] = useState<Pressing>({at: 'idle'});
   // Read by a second click before the page is drawn again.
@@ -37,10 +39,13 @@ export function usePress(token: string) {
   };
   // Kept for `retry`: what follows a press follows its repeat too.
   const then = useRef<(reply: Extract<Answered, {ok: true}>) => void>(undefined);
+  const sentOn = useRef(told);
   const send = async (body: PressBody, onDone?: (reply: Extract<Answered, {ok: true}>) => void) => {
-    const sending = pressed(held.current, body, pressId);
+    const isTold = held.current.at === 'done' && sentOn.current !== told;
+    const sending = pressed(isTold ? {at: 'idle'} : held.current, body, pressId);
     if (!sending) return;
     then.current = onDone;
+    sentOn.current = told;
     put(sending);
     const reply = await postPress(token, {...body, press: sending.press} as GoalPress);
     const after = answered(held.current, sending.press, reply);
@@ -57,7 +62,7 @@ export function usePress(token: string) {
     send,
     retry: () => void (held.current.at === 'failed' && send(held.current.body, then.current)),
     /** Nothing more to press: on its way, or taken and the page not yet told. */
-    isOff: state.at === 'sending' || state.at === 'done',
+    isOff: state.at === 'sending' || (state.at === 'done' && sentOn.current === told),
     isSending: state.at === 'sending',
   };
 }
@@ -250,7 +255,6 @@ function Move({goal, projects, token, onClose}: WindowProps & {projects: string[
   );
 }
 
-/** "Change" on a goal's page. An ended goal has none. `projects`: the ones the board has. */
 const STAGE_ACTS = {
   interview: {title: 'Ask me first', words: 'The lead asks you its questions. Nothing new starts before your yes to its summary. What runs goes on.'},
   skip: {title: 'Start without questions', words: 'Work on this goal may start at once, without the lead’s questions and without your yes to a summary.'},
@@ -259,8 +263,9 @@ const STAGE_ACTS = {
 type StageAct = keyof typeof STAGE_ACTS;
 
 /** The moves of a goal's stages (#3035) that the person may make from where it stands. */
-function stageActs({stages, course}: GoalPage): StageAct[] {
-  if (!stages || course?.state === 'paused') return [];
+function stageActs({stages, course, phase}: GoalPage): StageAct[] {
+  // The hub moves no stage of a goal that is asked to be closed.
+  if (!stages || phase !== 'open' || course?.state === 'paused') return [];
   const stage = course?.at.stage;
   if (!stage) return ['interview'];
   return stage === 'placed' || stage === 'interview' || stage === 'summary' ? ['skip', 'pause'] : ['interview', 'pause'];
@@ -282,6 +287,7 @@ function Stages({goal, act, token, onClose}: {goal: GoalPage; act: StageAct; tok
   );
 }
 
+/** "Change" on a goal's page. An ended goal has none. `projects`: the ones the board has. */
 export function ChangeGoal({goal, projects, token}: {goal: GoalPage; projects: string[]; token: string}) {
   const {isMobile} = useAppShellMobile();
   const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | 'link' | StageAct | null>(null);

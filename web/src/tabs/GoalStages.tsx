@@ -8,7 +8,7 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {Token} from '@astryxdesign/core/Token';
-import type {GoalPage, Question, Round, RoundAnswer, Summary} from '../goals.ts';
+import type {Course, GoalPage, Question, Round, RoundAnswer, Summary} from '../goals.ts';
 import {short} from '../goalsView.ts';
 import {load, save} from '../storage.ts';
 import {Failed, usePress, type Press} from './GoalActs.tsx';
@@ -38,7 +38,7 @@ function useDraft(key: string) {
 const said = (a: RoundAnswer, q: Question) =>
   a.as_recommended ? q.recommended.join(', ') : [a.picked?.join(', '), a.words].filter(Boolean).join(' · ');
 
-function Asked({round, q, press, onSend, onTouched}: {round: Round; q: Question; press: Press; onSend: (answer: RoundAnswer) => void; onTouched: (q: number, isTouched: boolean) => void}) {
+function Asked({round, q, press, onSend, onTouched}: {round: Round; q: Question; press: Press; /** `taken`: called once the hub has the answer. */ onSend: (answer: RoundAnswer, taken: () => void) => void; onTouched: (q: number, isTouched: boolean) => void}) {
   const {isMobile} = useAppShellMobile();
   const size = isMobile ? 'lg' : 'md';
   const given = round.answers?.find(a => a.answer.q === q.q);
@@ -50,13 +50,14 @@ function Asked({round, q, press, onSend, onTouched}: {round: Round; q: Question;
     setWords(nextWords);
     onTouched(q.q, !!nextPicked.length || !!nextWords.trim());
   };
-  const send = () => {
-    onSend({q: q.q, ...(picked.length && {picked}), ...(words.trim() && {words: words.trim()})});
-    setChanging(false);
-    touch([], '');
-  };
+  // Cleared once the hub has it: a refusal or a cut line leaves what was ticked and typed.
+  const send = () =>
+    onSend({q: q.q, ...(picked.length && {picked}), ...(words.trim() && {words: words.trim()})}, () => {
+      setChanging(false);
+      touch([], '');
+    });
   return (
-    <Card>
+    <div data-question={q.q}><Card>
       <VStack gap={2}>
         <Heading level={3} wordBreak="break-word">{`${q.q}. ${q.title}`}</Heading>
         <Words><Text>{q.text}</Text></Words>
@@ -100,18 +101,18 @@ function Asked({round, q, press, onSend, onTouched}: {round: Round; q: Question;
           </VStack>
         )}
       </VStack>
-    </Card>
+    </Card></div>
   );
 }
 
 function Questions({goal, round, token}: {goal: GoalPage; round: Round; token: string}) {
   const {isMobile} = useAppShellMobile();
-  const press = usePress(token);
+  const press = usePress(token, JSON.stringify(round.answers ?? []));
   const [touched, setTouched] = useState<ReadonlySet<number>>(
     () => new Set(round.questions.filter(q => load(`round:${round.id}:${q.q}`)).map(q => q.q)),
   );
   const via = isMobile ? 'phone' : 'board';
-  const send = (answers: RoundAnswer[]) => void press.send({do: 'round', goal: goal.id, round: round.id, answers, via});
+  const send = (answers: RoundAnswer[], taken?: () => void) => void press.send({do: 'round', goal: goal.id, round: round.id, answers, via}, taken);
   // Only what nobody has touched: what is ticked or typed and not sent stays.
   const open = round.questions.filter(q => !touched.has(q.q) && !round.answers?.some(a => a.answer.q === q.q));
   const waiting = round.questions.filter(q => touched.has(q.q)).length;
@@ -129,7 +130,7 @@ function Questions({goal, round, token}: {goal: GoalPage; round: Round; token: s
       {all}
       <Failed press={press} />
       {round.questions.map(q => (
-        <Asked key={q.q} round={round} q={q} press={press} onSend={a => send([a])} onTouched={(n, is) => setTouched(was => {
+        <Asked key={q.q} round={round} q={q} press={press} onSend={(a, taken) => send([a], taken)} onTouched={(n, is) => setTouched(was => {
           const next = new Set(was);
           if (is) next.add(n);
           else next.delete(n);
@@ -138,6 +139,25 @@ function Questions({goal, round, token}: {goal: GoalPage; round: Round; token: s
       ))}
       {all}
     </VStack>
+  );
+}
+
+/** A paused goal takes no answer and no yes: only its end is offered. Drawn anew at each pause. */
+function Paused({goal, course, token}: {goal: GoalPage; course: Extract<Course, {state: 'paused'}>; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const press = usePress(token);
+  return (
+    <Card>
+      <VStack gap={2}>
+        <Heading level={2} wordBreak="break-word">{`Paused by ${course.by.startsWith('human:') ? 'you' : course.by === 'coordinator' ? 'the coordinator' : short(course.by)}: ${course.why}`}</Heading>
+        <Words><Text>{`Ends: ${course.ends}`}</Text></Words>
+        <Dim>New work stops. What runs goes on.</Dim>
+        <Failed press={press} />
+        <HStack>
+          <Button size={isMobile ? 'lg' : 'md'} variant="primary" label="Resume" isDisabled={press.isOff} onClick={() => void press.send({do: 'stages', goal: goal.id, act: 'resume'})} />
+        </HStack>
+      </VStack>
+    </Card>
   );
 }
 
@@ -181,30 +201,13 @@ function SummedUp({goal, summary, token}: {goal: GoalPage; summary: Summary; tok
 }
 
 /** Whether the block asks the person something: the top card would only point at it. */
-export const stagesAsk = ({course}: GoalPage) =>
-  course?.state === 'active' && ((course.at.stage === 'interview' && !!course.at.round) || course.at.stage === 'summary');
+export const stagesAsk = ({course, phase}: GoalPage) =>
+  phase === 'open' && course?.state === 'active' && ((course.at.stage === 'interview' && !!course.at.round) || course.at.stage === 'summary');
 
 export function GoalStages({goal, token}: {goal: GoalPage; token: string}) {
-  const {isMobile} = useAppShellMobile();
-  const press = usePress(token);
   const course = goal.course;
   if (!course) return null;
-  if (course.state === 'paused') {
-    // A paused goal takes no answer and no yes: only its end is offered.
-    return (
-      <Card>
-        <VStack gap={2}>
-          <Heading level={2} wordBreak="break-word">{`Paused by ${course.by.startsWith('human:') ? 'you' : course.by === 'coordinator' ? 'the coordinator' : short(course.by)}: ${course.why}`}</Heading>
-          <Words><Text>{`Ends: ${course.ends}`}</Text></Words>
-          <Dim>New work stops. What runs goes on.</Dim>
-          <Failed press={press} />
-          <HStack>
-            <Button size={isMobile ? 'lg' : 'md'} variant="primary" label="Resume" isDisabled={press.isOff} onClick={() => void press.send({do: 'stages', goal: goal.id, act: 'resume'})} />
-          </HStack>
-        </VStack>
-      </Card>
-    );
-  }
+  if (course.state === 'paused') return <Paused goal={goal} course={course} token={token} />;
   const {at} = course;
   if (at.stage === 'interview' && at.round) return <Questions key={at.round.id} goal={goal} round={at.round} token={token} />;
   if (at.stage === 'summary') return <SummedUp key={at.id} goal={goal} summary={at} token={token} />;

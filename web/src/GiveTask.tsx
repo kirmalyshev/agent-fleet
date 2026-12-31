@@ -104,6 +104,9 @@ export function useTaskTruth(board: Board | null, askedAt: number) {
  * Without `isPrompt`, only what did not go through. A field that has the focus
  * stays, so none is taken from under the person typing.
  */
+/** The presses sent as "Start without questions": the other choice is another press. */
+const skipped = new Set<string>();
+
 export function GiveTask({
   given,
   isPrompt,
@@ -148,8 +151,9 @@ export function GiveTask({
 
   const give = (withoutQuestions: boolean) => {
     if (!canSend) return;
-    // The same text after a failure is the same press: the hub may have taken it.
-    const press = mine?.phase === 'failed' && mine.answer === text ? mine.press : pressId();
+    // The same text and choice after a failure is the same press: the hub may have taken it.
+    const press = mine?.phase === 'failed' && mine.answer === text && skipped.has(mine.press) === withoutQuestions ? mine.press : pressId();
+    if (withoutQuestions) skipped.add(press);
     pressed.current = press;
     answers.press({ask: NEW_TASK, press, answer: text, approve: false, ...(withoutQuestions && {withoutQuestions})});
   };

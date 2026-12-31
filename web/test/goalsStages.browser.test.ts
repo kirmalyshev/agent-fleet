@@ -1,7 +1,8 @@
 // A goal's stages on its page (#3035): what each press sends, and what a pause leaves.
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
-import type {Course} from '../src/goals.ts';
+import type {Page} from 'playwright';
+import type {Course, Stage} from '../src/goals.ts';
 import {CHECKOUT, goalPage, proposedPage, withGoals} from './goalsFixture.ts';
 import {COMPUTER, PHONE, fits, goal, goalsHub, until, without} from './goalsHub.ts';
 
@@ -148,4 +149,102 @@ test('the coordinator is called that, and a paused goal says why it has no task'
 test('a goal with no task says before the yes when tasks come', () => {
   page = {...goalPage(), tasks: [], course: summary};
   return at(goal, COMPUTER, async tab => void (await tab.getByText('Tasks come after your yes.', {exact: true}).waitFor()));
+});
+
+/** The hub's page follows each press, as it does: the tab is not opened again. */
+const following = (tab: Page, after: (body: Record<string, unknown>) => Course) =>
+  tab.route('**/board/goals', route => {
+    page = {...page, course: after(route.request().postDataJSON() as Record<string, unknown>)};
+    return route.fallback();
+  });
+
+test('one round takes every answer, with the tab open', {timeout: 45_000}, () => {
+  page = {...goalPage(), course: interview};
+  return at(goal, COMPUTER, async (tab, sent) => {
+    const round = (interview as {at: Extract<Stage, {stage: 'interview'}>}).at.round!;
+    let given: NonNullable<typeof round.answers> = [];
+    await following(tab, body => {
+      const answers = body.answers as (typeof given)[number]['answer'][];
+      given = [...given.filter(g => !answers.some(a => a.q === g.answer.q)), ...answers.map(answer => ({answer, via: 'board' as const, by: 'human:board', at: new Date().toISOString()}))];
+      return {state: 'active', at: {stage: 'interview', round: {...round, answers: given}}};
+    });
+    await tab.getByRole('button', {name: 'Everyone (recommended)'}).click();
+    await tab.getByRole('button', {name: 'Send answer 1'}).click();
+    await tab.getByText('1 of 3 answered', {exact: false}).waitFor();
+    await tab.locator('[data-question="2"]').getByLabel('Or answer in your own words').fill('Two euros');
+    await tab.getByRole('button', {name: 'Send answer 2'}).click();
+    await tab.getByText('2 of 3 answered', {exact: false}).waitFor();
+    await tab.locator('[data-question="1"]').getByRole('button', {name: 'Change'}).click();
+    await tab.getByRole('button', {name: 'Only with an account'}).click();
+    await tab.getByRole('button', {name: 'Send answer 1'}).click();
+    await tab.getByText('Only with an account', {exact: true}).waitFor();
+    await tab.getByRole('button', {name: 'All as recommended'}).first().click();
+    await tab.getByText('3 of 3 answered', {exact: false}).waitFor();
+    assert.equal(sent.length, 4);
+  });
+});
+
+test('a pause ends a second time too', {timeout: 45_000}, () => {
+  page = {...goalPage(), stages: true, course: {state: 'paused', at: {stage: 'placed'}, by: 'human:board', why: 'the bank', ends: 'its word'}};
+  return at(goal, COMPUTER, async (tab, sent) => {
+    await following(tab, body => body.act === 'pause'
+      ? {state: 'paused', at: {stage: 'placed'}, by: 'human:board', why: 'the bank again', ends: 'its word'}
+      : {state: 'active', at: {stage: 'placed'}});
+    await tab.getByRole('button', {name: 'Resume'}).click();
+    await tab.getByText('Nothing new starts before your yes.', {exact: false}).waitFor();
+    await tab.getByRole('button', {name: 'Change'}).first().click();
+    await tab.getByRole('menuitem', {name: 'Pause'}).click();
+    await tab.getByLabel('Why', {exact: true}).fill('the bank again');
+    await tab.getByLabel('What ends the pause').fill('its word');
+    await tab.getByRole('dialog').getByRole('button', {name: 'Pause'}).click();
+    await tab.getByText('Paused by you: the bank again').waitFor();
+    await tab.getByRole('button', {name: 'Resume'}).click();
+    await tab.getByText('Nothing new starts before your yes.', {exact: false}).waitFor();
+    assert.equal(sent.length, 3);
+  });
+});
+
+test('a refused answer keeps what was ticked and typed', () => {
+  page = {...goalPage(), course: interview};
+  return at(goal, COMPUTER, async (tab, _sent, answer) => {
+    answer(409, {error: 'the round is over'});
+    const option = tab.getByRole('button', {name: 'Everyone (recommended)'});
+    const words = tab.locator('[data-question="1"]').getByLabel('Or answer in your own words');
+    await option.click();
+    await words.fill('and guests');
+    await tab.getByRole('button', {name: 'Send answer 1'}).click();
+    await tab.getByText(/the round is over/).waitFor();
+    assert.equal(await words.inputValue(), 'and guests');
+    assert.equal(await option.getAttribute('aria-pressed'), 'true');
+  }, /409/);
+});
+
+test('a goal that asks to be closed offers no move of its stages', () => {
+  page = {...goalPage(), phase: 'closing', stages: true, course: interview};
+  return at(goal, COMPUTER, async tab => {
+    await tab.getByRole('button', {name: 'Change'}).first().click();
+    await tab.getByRole('menuitem', {name: 'Close it myself'}).waitFor();
+    assert.equal(await tab.getByRole('menuitem', {name: 'Pause'}).count(), 0);
+    assert.equal(await tab.getByRole('button', {name: 'All as recommended'}).count(), 0);
+  });
+});
+
+test('Send after a failed Start without questions is another press', () => {
+  board.given = {stages: true, coordinator: 'agent:h/s/root', sent: []};
+  return at('inbox', COMPUTER, async tab => {
+    const bodies: {press: string; without_questions?: boolean}[] = [];
+    await tab.route('**/board/task', route => {
+      bodies.push(route.request().postDataJSON());
+      return route.fulfill({status: 500, json: {error: 'the line was cut'}});
+    });
+    await tab.getByRole('button', {name: 'Start new'}).first().click();
+    const field = tab.getByRole('dialog').getByRole('textbox');
+    await field.fill('The basket shows the delivery price.');
+    await tab.getByRole('button', {name: 'Start without questions'}).click();
+    await tab.getByText(/the line was cut/).first().waitFor();
+    await field.press('Control+Enter');
+    await until(tab, () => bodies.length === 2);
+    assert.equal(bodies[1]!.without_questions, undefined);
+    assert.notEqual(bodies[1]!.press, bodies[0]!.press);
+  }, /500/);
 });
