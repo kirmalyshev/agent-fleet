@@ -77,9 +77,11 @@ pub struct Round {
     pub id: String,
     pub number: u32,
     pub questions: Vec<Question>,
-    /// By question number; a later answer replaces an earlier one until the round closes.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub answers: BTreeMap<u32, Given>,
+    /// In the order of the questions, one for each that has one; a later answer replaces an
+    /// earlier one until the round closes. A list: a map keyed by number does not read back
+    /// from inside the tagged enums above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Given>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -108,7 +110,10 @@ fn answered(
             by: by.to_string(),
             at,
         };
-        round.answers.insert(given.answer.q, given);
+        match (round.answers).binary_search_by_key(&given.answer.q, |g| g.answer.q) {
+            Ok(i) => round.answers[i] = given,
+            Err(i) => round.answers.insert(i, given),
+        }
     };
     for a in &d.answers {
         let Some(question) = round.questions.iter().find(|q| q.q == a.q) else {
@@ -129,7 +134,7 @@ fn answered(
     if d.rest_as_recommended {
         let open: Vec<u32> = (round.questions.iter())
             .map(|q| q.q)
-            .filter(|q| !round.answers.contains_key(q))
+            .filter(|q| round.answers.iter().all(|g| g.answer.q != *q))
             .collect();
         for q in open {
             let answer = RoundAnswer {
@@ -141,7 +146,8 @@ fn answered(
             give(&mut round, answer);
         }
     }
-    let closed = (round.questions.iter()).all(|q| round.answers.contains_key(&q.q));
+    // One for each question, and none for anything else.
+    let closed = round.answers.len() == round.questions.len();
     Ok((!closed).then_some(round))
 }
 
@@ -300,7 +306,7 @@ fn step(at: Option<&Step>, e: CourseEvent, m: Move) -> Result<Step, &'static str
                     id: id.to_string(),
                     number: d.round,
                     questions: d.questions.clone(),
-                    answers: BTreeMap::new(),
+                    answers: Vec::new(),
                 })),
             }
         }
@@ -423,7 +429,7 @@ impl Course {
             (Self::Active { at }, e) => Self::Active {
                 at: step(Some(at), e, m)?,
             },
-            (Self::Paused { .. }, _) => return Err(NOT_HERE),
+            (Self::Paused { .. }, _) => return Err("the goal is paused; resume it first"),
         })
     }
 
@@ -612,19 +618,31 @@ impl State {
             // A lead with nothing but a locked goal starts nobody, on that goal or beside it.
             // Its own handoff passes.
             Known::SpawnRequested(r) if r.replaces.is_none() => {
-                let led = |goal: &str| {
-                    let g = self.goals.get(goal);
-                    g.is_some_and(|g| g.answers.lead() == Some(e.actor.id.as_str()))
-                };
-                let why = (self.goals.keys())
-                    .filter(|g| led(g))
-                    .find_map(|g| self.goal_locked(g))?;
-                let elsewhere = (self.open_tasks_of(&e.actor.id))
-                    .any(|(_, g)| !g.is_some_and(|g| led(g) && self.goal_locked(g).is_some()));
-                (!elsewhere).then_some(why)
+                // The retry of a spawn queued before: allowed then, and refused then if not.
+                let entry = e.re.as_ref().and_then(|re| self.queued.get(re));
+                if entry.is_some_and(|q| q.phase.open() && q.by == e.actor.id) {
+                    return None;
+                }
+                self.refuses_start_by(&e.actor.id)
             }
+            // Queued is asked for: it is refused now, as its retry will not be.
+            Known::SpawnQueued(_) => self.refuses_start_by(&e.actor.id),
             _ => None,
         }
+    }
+
+    /// Why `agent`, a lead with nothing but a locked goal, starts nobody.
+    fn refuses_start_by(&self, agent: &str) -> Option<String> {
+        let led = |goal: &str| {
+            let g = self.goals.get(goal);
+            g.is_some_and(|g| g.answers.lead() == Some(agent))
+        };
+        let why = (self.goals.keys())
+            .filter(|g| led(g))
+            .find_map(|g| self.goal_locked(g))?;
+        let elsewhere = (self.open_tasks_of(agent))
+            .any(|(_, g)| !g.is_some_and(|g| led(g) && self.goal_locked(g).is_some()));
+        (!elsewhere).then_some(why)
     }
 
     /// Whether `agent` leads a goal that has stages, locked now or not. Its `spawn.requested`

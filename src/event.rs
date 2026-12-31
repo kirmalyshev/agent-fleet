@@ -566,6 +566,7 @@ pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
     }
     match k {
         Known::GoalWorkflow(d) => words("words", &d.words),
+        Known::GoalNoQuestions(d) => long("start", &d.start, MAX_GOAL_NAME),
         Known::GoalRoundAsked(d) => over_round_limit(d),
         Known::GoalRoundAnswered(d) => (d.answers.len() > MAX_QUESTIONS)
             .then_some(("answers", MAX_QUESTIONS))

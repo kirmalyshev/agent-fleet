@@ -328,14 +328,14 @@ fn a_round_closes_when_every_question_has_an_answer() {
         answers(vec![picked(1, &["that"])], false, None, "phone"),
         &r,
     );
-    assert_eq!(l.round().answers[&1].answer.picked, ["that"]);
+    assert_eq!(l.round().answers[0].answer.picked, ["that"]);
     // A later one replaces it until the round is closed.
     l.re(
         PERSON,
         answers(vec![picked(1, &["this"])], false, None, "board"),
         &r,
     );
-    assert_eq!(l.round().answers[&1].answer.picked, ["this"]);
+    assert_eq!(l.round().answers[0].answer.picked, ["this"]);
     // The lead writes only what was said in its pane.
     let own = RoundAnswer {
         q: 1,
@@ -350,7 +350,7 @@ fn a_round_closes_when_every_question_has_an_answer() {
         Some(&r),
     );
     l.re(LEAD, answers(vec![own], false, None, "pane"), &r);
-    assert_eq!(l.round().answers[&1].via, "pane");
+    assert_eq!(l.round().answers[0].via, "pane");
     for bad in [
         vec![picked(3, &["this"])],
         vec![picked(1, &["this", "that"])],
@@ -604,4 +604,79 @@ fn a_stage_moves_and_the_goal_moves_with_it() {
             at: Step::Design { .. }
         }
     ));
+}
+
+/// Every stage, and a round with answers, is written and read back inside a whole state.
+#[test]
+fn every_stage_reads_back() {
+    let mut l = placed();
+    let r = l.by(LEAD, asked());
+    l.re(
+        PERSON,
+        answers(vec![picked(2, &["this", "that"])], false, None, "board"),
+        &r,
+    );
+    let mut all = states();
+    all.push(("one answer", l.course().clone()));
+    let mut two = l.round().clone();
+    two.answers.push(two.answers[0].clone());
+    two.answers[0].answer.q = 1;
+    all.push((
+        "two answers",
+        at(Step::Interview {
+            round: Some(Box::new(two)),
+        }),
+    ));
+    for (name, course) in all {
+        let mut s = l.s.clone();
+        s.goals.get_mut(G).unwrap().course = course;
+        let text = serde_json::to_string(&s).unwrap();
+        let read: State = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(read.goals, s.goals, "{name}");
+        let value = serde_json::to_value(&s).unwrap();
+        let read: State = serde_json::from_value(value).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(read.goals, s.goals, "{name}");
+    }
+}
+
+#[test]
+fn a_paused_goal_says_so_and_a_long_start_is_not_kept() {
+    let mut l = placed();
+    let s = l.by(LEAD, summed_up());
+    l.by(PERSON, paused());
+    let e = l.event(PERSON, understood(), None, Some(&s));
+    let why = l.s.refuses_course(&e).unwrap().unwrap_err();
+    assert!(why.contains("is paused; resume it first"), "{why}");
+    l.by(
+        PERSON,
+        Known::GoalNoQuestions(GoalNoQuestions {
+            start: "x".repeat(MAX_GOAL_NAME + 1),
+        }),
+    );
+    assert!(l.s.no_questions.is_empty());
+}
+
+/// A spawn queued before the pause was allowed then: its retry passes; a new one does not.
+#[test]
+fn a_spawn_queued_before_a_pause_is_retried_during_it() {
+    let mut l = understood_goal();
+    l.task(T, ROOT);
+    l.assign(T, LEAD);
+    l.set_goal(ROOT, T, Some(G));
+    let queued = Known::SpawnQueued(SpawnQueued {
+        target: "o/r".into(),
+        args: vec!["o/r".into()],
+        host: "h".into(),
+        dir: "d".into(),
+        reason: "full".into(),
+    });
+    let entry = l.by(LEAD, queued.clone());
+    l.by(PERSON, paused());
+    let start = || Known::SpawnRequested(Box::new(spawn(None)));
+    let retry = l.event(LEAD, start(), None, Some(&entry));
+    assert_eq!(l.s.refuses_locked(&retry), None);
+    for body in [start(), queued] {
+        let e = l.event(LEAD, body, None, None);
+        assert!(l.s.refuses_locked(&e).is_some(), "{e:?}");
+    }
 }

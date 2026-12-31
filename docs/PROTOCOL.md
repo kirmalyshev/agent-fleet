@@ -672,7 +672,11 @@ and `task add --goal` and `spawn --goal` refuse before they write anything:
 - `task.goal` that puts a task on it, unless it is the one task of the goal's lead (before a lead
   is named, of the lead about to be);
 - `task.assigned` of a task on it to anyone but that lead;
-- `spawn.requested` (not a handoff) by a lead that has no open task but on such a goal.
+- `spawn.requested` (not a handoff) and `spawn.queued` by a lead that has no open task but on
+  such a goal.
+
+A pause, like the wait for the yes, stops new work, not what was begun or already asked for: a
+spawn queued before it was allowed then, and its retry starts.
 
 A host's and the hub's own events pass. A lead of a goal with stages sends its `spawn.requested`
 at once or not at all, never through the spool.
