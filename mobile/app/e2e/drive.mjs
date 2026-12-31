@@ -396,6 +396,8 @@ await step('06b-the-open-hub-away-waits-and-goes-back-to-the-kept-board', async 
   await onBoard('it did not go back', 90000);
   // The same port: gone back to, not opened anew.
   assert.equal(await page('return location.origin'), origin);
+  // The board's frame is there before its fields are. One that stays away or empty fails here.
+  await until(`return !!document.querySelector('textarea')?.value`, 'no words in the field, or no field');
   assert.equal(await page(`return document.querySelector('textarea').value`), words);
 });
 // No way back here, so no look at the hub either: the page itself is what tells.
