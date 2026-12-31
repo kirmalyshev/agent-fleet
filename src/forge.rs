@@ -242,6 +242,34 @@ pub async fn closed_prs_headed(
     github::closed_prs_headed(gh, repo, sha, limit).await
 }
 
+/// The forge's answer to "what changed among the issues", with what its next question needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Changes {
+    /// 200, 304 for no change since the mark, or why it does not say.
+    pub status: u16,
+    /// The issues and pull requests as the forge words them; `None` when it did not say.
+    pub items: Option<Vec<serde_json::Value>>,
+    pub mark: Option<String>,
+    /// How many calls of the hour are left, and when the next hour begins.
+    pub left: Option<i64>,
+    pub again: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// As many as one page of `changed` holds at most.
+pub const CHANGES_A_PAGE: usize = github::issues::PAGE;
+
+/// Page `page` of the issues and pull requests of `repo` touched since `since`, or of all open
+/// ones; with the `mark` of the same question's last answer an unchanged one costs no call.
+pub async fn changed(
+    gh: &str,
+    repo: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    page: usize,
+    mark: Option<&str>,
+) -> Result<Changes> {
+    github::issues::changed(gh, repo, since, page, mark).await
+}
+
 /// Where the forge says a record stands, and since when. A reopening has no date of the forge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Told {

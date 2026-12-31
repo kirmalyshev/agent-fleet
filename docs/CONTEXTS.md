@@ -20,6 +20,7 @@ the others ask it and do not write it again. The file list is the
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host; one to or from another hub also `state/peers.rs`; a question between agents until it is answered `state/owed.rs`, its reminders `State::owed_reminders`; the tables of both `state/chase.rs` (`TellPhase::next`, `Chase::next`) |
 | Tokens | what a task or an agent spent; a total only grows | `state/tokens.rs` in the fold, `tokens.rs` on the host |
 | Lead load | what waits on a lead, when a reply settles it, when a lead is over its limits | `state/load.rs` in the fold, `lead_advice.rs` |
+| Agents at rest | why an agent that does not work rests, which work has no agent, and when a lead or the coordinator is told of both (#2576) | `idle_work::rest`, `idle_work::Work`; what the quota carries `quota_pace::Pace`; the open issues `issue_list::List` |
 | Order of the queues | who goes next of what waits, for the heavy queue, the spawn queue, a batch merge and offers | `priority::key`, `priority::places` (the order of goals and tasks itself: `State::in_order`) |
 | Phones | who may connect as a phone: the hub's key, the paired devices, the open code | `Phones::admit`, `is_paired` (`hub/phones/store.rs`) |
 | Platform | how one operating system answers; not every question stands there yet (`tests/platform_names.txt` counts the rest) | the functions of `platform.rs`, `FACTS` |

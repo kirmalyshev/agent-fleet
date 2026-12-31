@@ -4667,7 +4667,7 @@ pub(crate) mod tests {
 
     /// A herdr stand-in: one pane `w:1` with one agent `a`, speaking the same NDJSON socket API.
     #[derive(Default)]
-    pub(super) struct FakeHerdr {
+    pub(crate) struct FakeHerdr {
         status: Mutex<String>,
         pub(super) prompts: Mutex<Vec<String>>,
         /// The `(target, text)` of each `agent.prompt`.
@@ -5128,7 +5128,7 @@ pub(crate) mod tests {
     }
 
     /// As `fake_host`, with a hub that answers.
-    pub(super) async fn fake_host_with_hub(dir: &Path) -> (Arc<Host>, Arc<FakeHerdr>) {
+    pub(crate) async fn fake_host_with_hub(dir: &Path) -> (Arc<Host>, Arc<FakeHerdr>) {
         let hub = crate::hub::Hub::new(Store::open(&dir.join("hub.db")).unwrap()).unwrap();
         let app = crate::hub::router(hub, "t".into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -2,7 +2,7 @@
 //! lead could be given, and why that one. Pure; it gives nothing and orders nothing.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -30,9 +30,6 @@ pub struct Offer {
     pub why: String,
     /// The number of its goal in the order of goals (#2576), when it is next there.
     pub goal_no: Option<usize>,
-    /// For a red gate's root-cause task: the commit the gate has passed at since (#3030). Git
-    /// says so, so whoever rings fills it in.
-    pub gate_green: Option<String>,
 }
 
 impl Offer {
@@ -47,11 +44,8 @@ impl Offer {
             Some(n) => format!(". Next in the order: {task} \"{title}\", goal {n} ({why})"),
             None => format!(", and nobody holds {task} \"{title}\" ({why})"),
         };
-        let green = self.gate_green.as_ref().map_or_else(String::new, |sha| {
-            format!(" (the gate is already green again at {sha})")
-        });
         format!(
-            "{free}{what}{green}. Will you give it? `agent-fleet task add {task} --to {}`",
+            "{free}{what}. Will you give it? `agent-fleet task add {task} --to {}`",
             self.lead
         )
     }
@@ -154,15 +148,27 @@ fn takes(s: &State, l: &Lead, now: DateTime<Utc>) -> bool {
         })
 }
 
-/// The work of `l`'s repositories among `tasks`, the one to give first: on an open goal, its own
+/// The tasks nobody holds that are not too old to give.
+pub(crate) fn unheld_now(s: &State, now: DateTime<Utc>) -> Vec<(&str, &Task)> {
+    let mut tasks = unheld(s, now);
+    tasks.retain(|(_, t)| now - moved(t) < OLD);
+    tasks
+}
+
+/// One task a lead could be given.
+pub(crate) struct Ranked {
+    pub task: String,
+    pub title: String,
+    /// `None`: only its date speaks for it.
+    pub why: Option<String>,
+    goal_no: Option<usize>,
+}
+
+/// The work of `l`'s repositories among `tasks`, the one to give first ahead: on an open goal, its own
 /// goals before others', each in the order of goals and tasks (#2576); then work on no goal, what
 /// matches the lead's domain or areas first, then the newest.
-fn best(
-    s: &State,
-    l: &Lead,
-    tasks: &[(&str, &Task)],
-    places: &BTreeMap<&str, (usize, usize)>,
-) -> Option<(String, String, String, Option<usize>)> {
+pub(crate) fn ranked(s: &State, l: &Lead, tasks: &[(&str, &Task)]) -> Vec<Ranked> {
+    let places = priority::places(s);
     let in_repos = |id: &str, t: &Task| {
         let linked = t.url.as_deref().unwrap_or_default().to_lowercase();
         l.repos.iter().any(|r| {
@@ -172,7 +178,7 @@ fn best(
                 || linked.starts_with(&format!("https://github.com/{}/", r.to_lowercase()))
         })
     };
-    tasks
+    let mut all: Vec<_> = tasks
         .iter()
         .filter(|(id, t)| in_repos(id, t))
         .map(|(id, t)| {
@@ -200,14 +206,17 @@ fn best(
                 .into_iter()
                 .collect();
             why.extend(fit.map(|f| f.2));
-            if why.is_empty() {
-                why.push("the newest in its repositories".into());
-            }
-            let what = (id.to_string(), t.title.clone(), why.join("; "));
-            (key, what, place.map(|p| p.1))
+            let one = Ranked {
+                task: id.to_string(),
+                title: t.title.clone(),
+                why: (!why.is_empty()).then(|| why.join("; ")),
+                goal_no: place.map(|p| p.1),
+            };
+            (key, one)
         })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(&a.1.0)))
-        .map(|(_, (id, title, why), goal_no)| (id, title, why, goal_no))
+        .collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.task.cmp(&b.1.task)));
+    all.into_iter().map(|(_, one)| one).collect()
 }
 
 /// What to offer now. A lead in `told` was offered something in this free stretch, and a task in
@@ -228,12 +237,13 @@ pub fn offers(
         .filter(|l| !told.contains(&l.id) && takes(s, l, now))
         .collect();
     free.sort_by_key(|l| free_since(s, &l.id, now));
-    let places = priority::places(s);
     let mut offers = Vec::new();
     for l in free {
-        let Some((task, title, why, goal_no)) = best(s, &l, &tasks, &places) else {
+        let Some(first) = ranked(s, &l, &tasks).into_iter().next() else {
             continue;
         };
+        let (task, title, goal_no) = (first.task, first.title, first.goal_no);
+        let why = (first.why).unwrap_or_else(|| "the newest in its repositories".into());
         tasks.retain(|(id, _)| *id != task);
         offers.push(Offer {
             free_for: now - free_since(s, &l.id, now),
@@ -242,37 +252,11 @@ pub fn offers(
             title,
             why,
             goal_no,
-            gate_green: None,
         });
     }
     Offers {
         offers,
         old: old.len(),
         no_room: false,
-    }
-}
-
-#[cfg(test)]
-mod green_tests {
-    use super::*;
-
-    #[test]
-    fn an_offer_says_that_the_gate_is_green_again() {
-        let mut o = Offer {
-            lead: "agent:h/s/lead".into(),
-            free_for: Duration::hours(1),
-            task: "task:r/gate-red-x".into(),
-            title: "t".into(),
-            why: "w".into(),
-            goal_no: None,
-            gate_green: None,
-        };
-        assert!(!o.text().contains("green again"));
-        o.gate_green = Some("abc1234".into());
-        let text = o.text();
-        assert!(
-            text.contains("(the gate is already green again at abc1234)"),
-            "{text}"
-        );
     }
 }

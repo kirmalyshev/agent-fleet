@@ -1,0 +1,435 @@
+use super::*;
+use crate::event::Event;
+use crate::pr_lifecycle::{OpenPr, Ready};
+use chrono::TimeZone;
+use serde_json::{Value, json};
+
+const ROOT: &str = "agent:h/s/root";
+const LEAD: &str = "agent:h/s/lead";
+const OTHER: &str = "agent:h/s/other";
+
+/// Minutes since midnight.
+fn at(min: i64) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap() + Duration::minutes(min)
+}
+
+fn put(s: &mut State, min: i64, by: &str, kind: &str, task: Option<&str>, data: Value) {
+    let actor = by.split(':').next().unwrap();
+    let mut e = json!({"id": crate::event::new_id(), "v": 1, "ts": at(min),
+        "actor": {"kind": actor, "id": by}, "project": "r", "type": kind, "data": data});
+    if let Some(task) = task {
+        e["task"] = json!(task);
+    }
+    let e: Event = serde_json::from_value(e).unwrap();
+    assert!(
+        matches!(e.body, crate::event::Body::Known(_)),
+        "{kind}: not a known shape"
+    );
+    s.apply(&e);
+}
+
+fn up(s: &mut State, agent: &str, level: &str, lead: Option<&str>) {
+    let data = json!({"agent": agent, "host": "h", "kind": "claude", "state": "working"});
+    put(s, 0, "host:h", "agent.up", None, data);
+    let data = json!({"agent": agent, "level": level, "lead": lead});
+    put(s, 0, "host:h", "agent.role", None, data);
+}
+
+fn state(s: &mut State, min: i64, agent: &str, to: &str) {
+    let data = json!({"agent": agent, "state": to});
+    put(s, min, "host:h", "agent.state", None, data);
+}
+
+fn id(name: &str) -> String {
+    format!("agent:h/s/{name}")
+}
+
+/// `name` under `lead`: it handed its pull request in, got its READY verdict, and rests since
+/// `min`; `None`: it works.
+fn worker(s: &mut State, name: &str, lead: &str, rests: Option<i64>) {
+    let agent = id(name);
+    up(s, &agent, "implementer", Some(lead));
+    let n = s.prs.len() + 1;
+    let pr = OpenPr {
+        implementer: Some(agent.clone()),
+        ready: Some(Ready {
+            sha: "a".repeat(40),
+            worker: agent.clone(),
+            profile: None,
+            repo: None,
+            lead: None,
+            at: at(0),
+        }),
+        verdict: VerdictState::Ready {
+            sha: "a".repeat(40),
+            by: lead.into(),
+            at: at(1),
+            at_head: None,
+        },
+        ..OpenPr::default()
+    };
+    s.prs
+        .insert(format!("o/r#{n}"), PrLifecycle::Open(Box::new(pr)));
+    if let Some(min) = rests {
+        state(s, min, &agent, "idle");
+    }
+}
+
+fn tokens(s: &mut State, name: &str, tokens: u64) {
+    let size = json!({"tokens": tokens, "session": null, "at": at(0)});
+    s.context
+        .insert(id(name), serde_json::from_value(size).unwrap());
+}
+
+/// A coordinator and two leads with trees in `o/r`.
+fn fleet() -> State {
+    let mut s = State::default();
+    up(&mut s, ROOT, "root-coordinator", None);
+    for lead in [LEAD, OTHER] {
+        up(&mut s, lead, "domain-lead", Some(ROOT));
+        let tree = json!({"lead": lead, "repo": "o/r", "areas": [], "at": at(0)});
+        let tree = serde_json::from_value(tree).unwrap();
+        s.lead_load.trees.insert(format!("h:/{lead}"), tree);
+    }
+    s
+}
+
+/// Open issues of `o/r`, each filed at its minute.
+fn issues(of: &[(u64, i64)]) -> List {
+    let open: serde_json::Map<String, Value> = of
+        .iter()
+        .map(|(n, min)| {
+            let i =
+                json!({"title": format!("piece {n}"), "created": at(*min), "touched": at(*min)});
+            (n.to_string(), i)
+        })
+        .collect();
+    serde_json::from_value(json!({"repos": {"o/r": {"open": open}}})).unwrap()
+}
+
+fn pass(s: &State, list: &List, ledger: &mut Ledger, room: Option<u64>, min: i64) -> Vec<Ring> {
+    let gates = Gates::default();
+    let work = Work::read(s, list, &gates, at(min));
+    let limits = |_: Option<&str>| crate::fleet_config::LeadLimits::default();
+    let leads = crate::lead_advice::leads(s, None, &limits, at(min));
+    let pace = Pace::default();
+    let seen = Seen {
+        work: &work,
+        leads: &leads,
+        room,
+        pace: &pace,
+        root: s.coordinator(),
+        mine: &|_| true,
+    };
+    let (rings, after) = due(s, &seen, ledger.clone(), at(min));
+    *ledger = after;
+    rings
+}
+
+/// Every ring from minute `from` to `to`, a pass every 5 minutes.
+fn over(s: &State, list: &List, ledger: &mut Ledger, from: i64, to: i64) -> Vec<(i64, Ring)> {
+    (from..=to)
+        .step_by(5)
+        .flat_map(|m| {
+            pass(s, list, ledger, Some(4), m)
+                .into_iter()
+                .map(move |r| (m, r))
+        })
+        .collect()
+}
+
+/// 31 Dec, 06:00: one agent free since 05:39, one full, nobody at work under that lead, new
+/// issues nobody has. The program was silent; the operator saw it hours later.
+#[test]
+fn a_lead_nobody_works_under_is_told_of_the_free_agent_and_the_issue_once() {
+    let mut s = fleet();
+    worker(&mut s, "w-free", LEAD, Some(339));
+    worker(&mut s, "w-full", LEAD, Some(300));
+    tokens(&mut s, "w-free", 103_000);
+    tokens(&mut s, "w-full", 210_000);
+    let list = issues(&[(48, 337), (44, 309)]);
+    let mut ledger = Ledger::default();
+    let rings = over(&s, &list, &mut ledger, 340, 600);
+    let to: Vec<(i64, &str)> = rings.iter().map(|(m, r)| (*m, r.to.as_str())).collect();
+    assert_eq!(
+        to,
+        [(355, LEAD), (385, ROOT)],
+        "the lead first, the coordinator half an hour later, then nobody: {rings:?}"
+    );
+    let text = &rings[0].1.text;
+    for part in [
+        "nobody works under you",
+        "w-free has rested since 1 Jan 05:39Z (103k tokens)",
+        "w-full has rested since 1 Jan 05:00Z (its context is full: its next piece goes to a fresh agent)",
+        "o/r#48, as task:r/48 \"piece 48\" (by date alone); o/r#44",
+        "Room for 4 more",
+        "the quota is not known",
+        "agent-fleet block <task>",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(rings[1].1.text.starts_with(
+        "lead was told at 1 Jan 05:55Z and has started no agent and given no task since"
+    ));
+    // A handoff starts nothing new, so it opens no new stretch.
+    let handoff = json!({"name": "w-next", "agent": id("w-next"), "host": "h", "session": "s",
+        "repo": "o/r", "branch": "b", "profile": "claude", "brief": "b", "lead": LEAD, "why": "w",
+        "replaces": "p1"});
+    put(&mut s, 400, LEAD, "spawn.requested", None, handoff);
+    assert!(over(&s, &list, &mut ledger, 596, 600).is_empty());
+    // The lead gives the piece: it is a new stretch once nothing was started for an hour again,
+    // and not within four hours of the last ring.
+    put(
+        &mut s,
+        601,
+        LEAD,
+        "task.assigned",
+        Some("task:r/48"),
+        json!({"agent": id("w-free")}),
+    );
+    assert!(pass(&s, &list, &mut ledger, Some(4), 630).is_empty());
+    put(
+        &mut s,
+        640,
+        id("w-free").as_str(),
+        "task.state",
+        Some("task:r/48"),
+        json!({"state": "completed"}),
+    );
+    let again = over(&s, &list, &mut ledger, 645, 700);
+    assert_eq!(
+        again.first().map(|(m, r)| (*m, r.to.as_str())),
+        Some((665, LEAD))
+    );
+    assert!(again[0].1.text.contains("o/r#44") && !again[0].1.text.contains("o/r#48"));
+}
+
+/// 31 Dec, 08:33: three stand for an hour under two leads, and each lead has one at work. No
+/// lead is told; the coordinator gets one line with all three.
+#[test]
+fn agents_that_stand_beside_working_ones_are_one_line_to_the_coordinator() {
+    let mut s = fleet();
+    worker(&mut s, "a-free", LEAD, Some(400));
+    worker(&mut s, "a-works", LEAD, None);
+    worker(&mut s, "b-full", OTHER, Some(410));
+    worker(&mut s, "b-free", OTHER, Some(420));
+    worker(&mut s, "b-works", OTHER, None);
+    tokens(&mut s, "b-full", 293_000);
+    let list = issues(&[(48, 337)]);
+    let mut ledger = Ledger::default();
+    let rings = over(&s, &list, &mut ledger, 425, 735);
+    let to: Vec<(i64, &str)> = rings.iter().map(|(m, r)| (*m, r.to.as_str())).collect();
+    assert_eq!(to, [(480, ROOT), (720, ROOT)], "an hour, then every four");
+    let text = &rings[0].1.text;
+    for part in [
+        "3 agents stand for an hour or longer and nothing keeps them, 2 work (leads: lead, other)",
+        "a-free has rested",
+        "b-full has rested",
+        "b-free has rested",
+        "how full its context is is not known",
+        "o/r#48",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    // Two are not many.
+    state(&mut s, 736, &id("b-free"), "working");
+    assert!(over(&s, &list, &mut Ledger::default(), 740, 900).is_empty());
+}
+
+#[test]
+fn nobody_is_told_with_no_work_no_room_or_a_lead_that_started_something() {
+    let mut s = fleet();
+    worker(&mut s, "w", LEAD, Some(300));
+    let list = issues(&[(48, 300)]);
+    let first = |s: &State, list: &List, room| pass(s, list, &mut Ledger::default(), room, 330);
+    assert_eq!(first(&s, &list, Some(1)).len(), 1);
+    assert_eq!(first(&s, &list, None).len(), 1, "room is not known");
+    assert!(first(&s, &list, Some(0)).is_empty());
+    assert!(first(&s, &List::default(), Some(1)).is_empty());
+    put(
+        &mut s,
+        310,
+        LEAD,
+        "task.created",
+        Some("task:r/9"),
+        json!({"title": "t"}),
+    );
+    worker(&mut s, "x", LEAD, Some(300));
+    put(
+        &mut s,
+        311,
+        LEAD,
+        "task.assigned",
+        Some("task:r/9"),
+        json!({"agent": id("x")}),
+    );
+    assert!(first(&s, &list, Some(1)).is_empty(), "started 19 min ago");
+}
+
+#[test]
+fn an_issue_somebody_has_or_nobody_touched_is_no_free_work() {
+    let mut s = fleet();
+    let day = 24 * 60;
+    put(
+        &mut s,
+        5,
+        LEAD,
+        "task.created",
+        Some("task:r/2"),
+        json!({"title": "a task already"}),
+    );
+    put(
+        &mut s,
+        5,
+        LEAD,
+        "task.state",
+        Some("task:r/2"),
+        json!({"state": "canceled"}),
+    );
+    let url = json!({"title": "linked", "url": "https://github.com/o/r/issues/3"});
+    put(&mut s, 5, LEAD, "task.created", Some("task:r/slug"), url);
+    put(
+        &mut s,
+        6,
+        LEAD,
+        "task.assigned",
+        Some("task:r/slug"),
+        json!({"agent": LEAD}),
+    );
+    let list: List = serde_json::from_value(json!({"repos": {"o/r": {
+        "open": {
+            "1": {"title": "free", "created": at(day * 20), "touched": at(day * 20)},
+            "2": {"title": "a task", "created": at(day * 20), "touched": at(day * 20)},
+            "3": {"title": "linked", "created": at(day * 20), "touched": at(day * 20)},
+            "4": {"title": "a person's", "created": at(day * 20), "touched": at(day * 20), "assigned": true},
+            "5": {"title": "old", "created": at(0), "touched": at(0)},
+            "6": {"title": "has a pull request", "created": at(day * 20), "touched": at(day * 20)},
+        },
+        "pulls": {"7": [6]},
+    }}}))
+    .unwrap();
+    let gates = Gates::default();
+    let work = Work::read(&s, &list, &gates, at(day * 20 + 60));
+    assert_eq!(work.issues, [("o/r", 1)]);
+}
+
+#[test]
+fn a_repository_no_lead_works_in_is_left_out() {
+    let s = fleet();
+    let connected = BTreeSet::from(["O/R".to_string(), "o/people".to_string()]);
+    assert_eq!(
+        repos(&s, &connected, at(60)),
+        BTreeSet::from(["O/R".to_string()])
+    );
+    assert!(repos(&s, &connected, at(8 * 24 * 60)).is_empty());
+}
+
+#[test]
+fn why_an_agent_rests_is_the_first_that_fits() {
+    let mut s = fleet();
+    worker(&mut s, "w", LEAD, None);
+    let w = id("w");
+    let why = |s: &State, min: i64| rest(s, &w, at(min)).map(|r| r.why);
+    assert_eq!(why(&s, 10), None, "it works");
+    state(&mut s, 10, &w, "idle");
+    let r = rest(&s, &w, at(20)).unwrap();
+    assert_eq!((r.why, r.since), (Why::Free, Some(at(10))));
+    tokens(&mut s, "w", 150_000);
+    assert_eq!(why(&s, 20), Some(Why::Full));
+
+    // It has a task: its READY waits for the verdict, then the verdict is CHANGES.
+    put(
+        &mut s,
+        5,
+        LEAD,
+        "task.created",
+        Some("task:r/1"),
+        json!({"title": "t"}),
+    );
+    put(
+        &mut s,
+        6,
+        LEAD,
+        "task.assigned",
+        Some("task:r/1"),
+        json!({"agent": w}),
+    );
+    let set = |s: &mut State, v: VerdictState| {
+        let Some(PrLifecycle::Open(o)) = s.prs.get_mut("o/r#1") else {
+            panic!()
+        };
+        o.verdict = v;
+    };
+    set(&mut s, VerdictState::None);
+    let r = rest(&s, &w, at(20)).unwrap();
+    assert_eq!((r.why, r.since), (Why::InReview, Some(at(0))));
+    let changes = VerdictState::Changes {
+        sha: "a".repeat(40),
+        by: LEAD.into(),
+        at: at(12),
+        at_head: None,
+    };
+    set(&mut s, changes);
+    let r = rest(&s, &w, at(20)).unwrap();
+    assert_eq!((r.why, r.since), (Why::ReviewToAnswer, Some(at(12))));
+
+    // No pull request: it owes the task, and with none it is done with.
+    s.prs.clear();
+    assert_eq!(why(&s, 20), Some(Why::OwesTask));
+    let blocked = json!({"what": "the other one"});
+    put(
+        &mut s,
+        13,
+        LEAD,
+        "blocker.raised",
+        Some("task:r/1"),
+        blocked,
+    );
+    let r = rest(&s, &w, at(20)).unwrap();
+    assert_eq!(r.why, Why::Held("held: the other one".into()));
+    assert_eq!(r.since, Some(at(13)));
+    put(
+        &mut s,
+        14,
+        &w,
+        "task.state",
+        Some("task:r/1"),
+        json!({"state": "completed"}),
+    );
+    assert_eq!(why(&s, 20), Some(Why::Ended));
+
+    // A background job explains an hour, not more.
+    s.agents.get_mut(&w).unwrap().bg_job = true;
+    assert_eq!(why(&s, 69), Some(Why::OwnJob));
+    assert_eq!(why(&s, 70), Some(Why::Ended));
+    state(&mut s, 71, &w, "blocked");
+    assert_eq!(why(&s, 72), Some(Why::Asked), "a prompt of its program");
+}
+
+#[test]
+fn doctor_counts_who_stands_and_says_what_it_could_not_read() {
+    let mut s = fleet();
+    worker(&mut s, "a-free", LEAD, Some(300));
+    worker(&mut s, "b-works", OTHER, None);
+    let mut list = issues(&[(48, 300), (49, 300)]);
+    let refused = json!({"refused": "the forge answers 403", "read": at(100)});
+    let refused = serde_json::from_value(refused).unwrap();
+    list.repos.insert("o/shut".into(), refused);
+    let f = findings(&s, &list, at(330));
+    let said: Vec<(&str, &str)> = f.iter().map(|f| (f.kind, f.detail.as_str())).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[0].0, "idle-work");
+    assert!(
+        said[0].1.starts_with(
+            "agents: 1 work, 1 free; 2 tasks and issues have nobody: a-free has rested"
+        ),
+        "{said:?}"
+    );
+    assert_eq!(
+        said[1],
+        (
+            "issues-unread",
+            "its open issues are not read since 1 Jan 01:40Z: the forge answers 403"
+        )
+    );
+}
