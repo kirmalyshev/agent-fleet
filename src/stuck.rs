@@ -12,6 +12,7 @@ use chrono::{DateTime, Datelike, Duration, Utc};
 use serde_json::json;
 
 use crate::agent_id::agent_prefix;
+use crate::doctor::AgentHold;
 use crate::event::*;
 use crate::fleet_config::quota_kind;
 use crate::fleet_config::{Profile, load_in};
@@ -355,11 +356,21 @@ pub(crate) fn same_reset(until: DateTime<Utc>, r: DateTime<Utc>) -> bool {
 /// The cause for a stopped agent: an intentional hold first, then herdr's `blocked` (a
 /// permission or trust prompt) and a legitimate resource wait, then the program's own
 /// signal, and `waiting` once the agent has worked, `unknown` before that.
-pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Cause {
-    if let Some(detail) = crate::doctor::held(s, id) {
+///
+/// The word of a lead that it rests on purpose is not asked here: it explains the rest alone and
+/// hides none of these (`kept_at_rest`).
+pub fn cause_of(
+    s: &State,
+    id: &str,
+    a: &Agent,
+    detected: Option<Cause>,
+    now: DateTime<Utc>,
+) -> Cause {
+    let mut holds = crate::doctor::holds_of(s, id, now);
+    if let Some(h) = holds.find(|h| !matches!(h, AgentHold::Kept { .. })) {
         return Cause {
             kind: StuckCause::Held,
-            detail,
+            detail: h.text(),
             until: None,
         };
     }
@@ -397,6 +408,21 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
             Cause::simple(StuckCause::Unknown, "no known cause on screen")
         }
     })
+}
+
+/// `cause`, or the word of its lead where nothing else explains why `id` rests (#2576). The last
+/// one asked: what stopped its program, a prompt or an unread tell is told as without the word.
+fn kept_at_rest(s: &State, id: &str, a: &Agent, cause: Cause, now: DateTime<Utc>) -> Cause {
+    let rests = matches!(a.state, AgentState::Idle | AgentState::Done)
+        && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown);
+    match s.kept(id, now).filter(|_| rests) {
+        Some((id, b)) => Cause {
+            kind: StuckCause::Held,
+            detail: AgentHold::Kept { id, b }.text(),
+            until: None,
+        },
+        None => cause,
+    }
 }
 
 // ---------- the action, once per episode ----------
@@ -1549,7 +1575,7 @@ pub async fn check(
     // The screen read is a hint only: it may ride along in the message to the lead, never
     // decide the cause or drive an action.
     let hint = stuck_cause(a.kind.as_deref(), &screen, quota, now);
-    let mut cause = cause_of(s, id, a, signal_cause(s, id, a, now));
+    let mut cause = cause_of(s, id, a, signal_cause(s, id, a, now), now);
     // A known blocking startup screen (#368) is the one screen read that decides the cause: the
     // agent cannot move until the operator answers it, so its lead hears at once, not after the
     // stall grace. An intentional hold still wins.
@@ -1612,6 +1638,9 @@ pub async fn check(
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
     {
         cause.detail = d.clone();
+    }
+    if deaf.is_none() {
+        cause = kept_at_rest(s, id, a, cause, now);
     }
     // A quota cause takes `until` from the spent window's `resets_at` when there is one: the
     // account row is absolute, while a signal detail is only the countdown as first read.
@@ -4134,7 +4163,8 @@ profile = "work"
                 &State::default(),
                 "agent:h/s/a",
                 &agent(AgentState::Blocked, false),
-                None
+                None,
+                now,
             )
             .kind,
             StuckCause::Permission
@@ -4146,6 +4176,7 @@ profile = "work"
                 "agent:h/s/a",
                 &agent(AgentState::Blocked, true),
                 Some(Cause::simple(kind, "the notice")),
+                now,
             );
             assert_eq!(c.kind, kind);
         }
@@ -4154,7 +4185,8 @@ profile = "work"
                 &State::default(),
                 "agent:h/s/a",
                 &agent(AgentState::Idle, true),
-                None
+                None,
+                now,
             )
             .kind,
             StuckCause::Waiting
@@ -4164,7 +4196,8 @@ profile = "work"
                 &State::default(),
                 "agent:h/s/a",
                 &agent(AgentState::Idle, false),
-                None
+                None,
+                now,
             )
             .kind,
             StuckCause::Unknown
@@ -4174,7 +4207,8 @@ profile = "work"
                 &State::default(),
                 "agent:h/s/a",
                 &agent(AgentState::Working, true),
-                None
+                None,
+                now,
             )
             .kind,
             StuckCause::Unknown
@@ -4628,7 +4662,7 @@ profile = "work"
             },
         );
         let detected = Some(Cause::simple(StuckCause::Error, "e"));
-        assert_eq!(cause_of(&s, id, &a, detected).kind, StuckCause::Held);
+        assert_eq!(cause_of(&s, id, &a, detected, now).kind, StuckCause::Held);
         let mut ep = Episode::default();
         let ep = ep.for_cause(&a, a.since, StuckCause::Held);
         let hc = cause(StuckCause::Held, None);
@@ -4702,7 +4736,7 @@ profile = "work"
             ts: now,
             behind: None,
         });
-        let c = cause_of(&s2, id, &aq, None);
+        let c = cause_of(&s2, id, &aq, None, now);
         assert_eq!(c.kind, StuckCause::Resource);
         assert!(c.detail.contains("waiting for sim"), "{}", c.detail);
         let mut ep2 = Episode::default();
@@ -4775,7 +4809,7 @@ profile = "work"
         sig(&mut s, now - Duration::minutes(10));
         assert!(signal_cause(&s, id, &a, now).is_none());
         assert_eq!(
-            cause_of(&s, id, &a, None).kind,
+            cause_of(&s, id, &a, None, now).kind,
             StuckCause::Waiting,
             "a stale rate_limit is no cause, and no continue"
         );
@@ -4785,6 +4819,58 @@ profile = "work"
             kind(signal_cause(&s, id, &a, now)),
             Some(StuckCause::RateLimit)
         );
+    }
+
+    /// #2576: the word of a lead that its agent rests explains the rest alone.
+    #[test]
+    fn a_word_that_an_agent_rests_hides_no_other_cause() {
+        let now = Utc::now();
+        let id = "agent:h/s/a";
+        let mut s = state_with_lead();
+        s.agents.insert(id.into(), agent(AgentState::Idle, true));
+        s.blockers.insert(
+            "k1".into(),
+            crate::state::Blocker {
+                agent: Some(id.into()),
+                task: None,
+                what: "kept for a trial".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: Some(now + Duration::hours(1)),
+                pid: None,
+                started: None,
+                by: "agent:h/s/lead".into(),
+                since: now,
+            },
+        );
+        let said = |a: &Agent, c: Option<Cause>, at: DateTime<Utc>| {
+            kept_at_rest(&s, id, a, cause_of(&s, id, a, c, at), at)
+        };
+        let idle = agent(AgentState::Idle, true);
+        let c = said(&idle, None, now);
+        assert_eq!(c.kind, StuckCause::Held);
+        assert!(c.detail.starts_with("held: kept for a trial · until "));
+        let over = said(&idle, None, now + Duration::hours(1));
+        assert_eq!(over.kind, StuckCause::Waiting, "its time is over");
+        for kind in [
+            StuckCause::Account,
+            StuckCause::Quota,
+            StuckCause::RateLimit,
+            StuckCause::Error,
+            StuckCause::Question,
+            StuckCause::ContextFull,
+        ] {
+            let c = said(&idle, Some(Cause::simple(kind, "x")), now);
+            assert_eq!(c.kind, kind);
+        }
+        let c = said(&agent(AgentState::Blocked, true), None, now);
+        assert_eq!(c.kind, StuckCause::Permission);
+        // At work it is judged as any other: a hang is told.
+        let works = said(&agent(AgentState::Working, true), None, now);
+        assert_eq!(works.kind, StuckCause::Unknown);
+        let mut s = s.clone();
+        s.agents.get_mut(id).unwrap().state = AgentState::Working;
+        assert!(crate::doctor::held(&s, id, now).is_none());
     }
 
     #[test]
@@ -4808,7 +4894,7 @@ profile = "work"
         let mut a = agent(AgentState::Idle, true);
         a.since = t_out - Duration::minutes(10);
         assert!(signal_cause(&s, id, &a, now).is_none());
-        assert_eq!(cause_of(&s, id, &a, None).kind, StuckCause::Waiting);
+        assert_eq!(cause_of(&s, id, &a, None, now).kind, StuckCause::Waiting);
         // Idle since after the outage began: the quota cause.
         a.since = t_out + Duration::minutes(5);
         assert_eq!(kind(signal_cause(&s, id, &a, now)), Some(StuckCause::Quota));
@@ -4824,7 +4910,7 @@ profile = "work"
             ),
         );
         assert!(signal_cause(&s, id, &a, now).is_none());
-        assert_eq!(cause_of(&s, id, &a, None).kind, StuckCause::Waiting);
+        assert_eq!(cause_of(&s, id, &a, None, now).kind, StuckCause::Waiting);
     }
 
     impl std::fmt::Debug for Act {
@@ -5589,6 +5675,16 @@ profile = "work"
 
     #[tokio::test]
     async fn a_done_agent_deaf_to_a_rung_tell_is_stalled_once_through_its_flips() {
+        deaf_is_stalled_once(false).await;
+    }
+
+    /// #2576: the word of its lead that it rests quiets no tell it does not read.
+    #[tokio::test]
+    async fn an_agent_kept_at_rest_that_reads_no_tell_is_stalled_the_same() {
+        deaf_is_stalled_once(true).await;
+    }
+
+    async fn deaf_is_stalled_once(kept: bool) {
         // #348 x-4042 (codex): each ring flipped it `working` for a second, then `done`, so its
         // state clock restarted every few minutes and `done` was never stall-eligible. A tell
         // rung again and still unread `stall_min` after its send is the stall, whatever the flips.
@@ -5618,6 +5714,23 @@ profile = "work"
                 3,
             ),
         );
+        if kept {
+            s.blockers.insert(
+                "k1".into(),
+                crate::state::Blocker {
+                    agent: Some("agent:h/s/a".into()),
+                    task: None,
+                    what: "kept for a trial".into(),
+                    owner: None,
+                    unblocks_when: None,
+                    wake_at: Some(now + chrono::Duration::hours(1)),
+                    pid: None,
+                    started: None,
+                    by: "agent:h/s/lead".into(),
+                    since: now,
+                },
+            );
+        }
         // A claude pane takes rings mid-turn (queued input): rings piled up while it worked
         // prove nothing until it has sat stopped `stall_min` itself.
         let min = chrono::Duration::minutes(15);

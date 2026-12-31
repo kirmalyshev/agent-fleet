@@ -28,6 +28,10 @@ pub fn let_go(
         if !matches!(r.why, Why::Free | Why::Full | Why::Held(_)) || s.retire_open(id) {
             continue;
         }
+        // Its lead said so itself.
+        if s.kept(id, now).is_some() {
+            continue;
+        }
         let Some(pr) = OnPrs::read(s, id).judged_ready() else {
             continue;
         };

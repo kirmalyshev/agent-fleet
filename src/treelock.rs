@@ -189,7 +189,7 @@ fn decide(
 
 /// Up or held, and no retire of it under way: a retire lifts the lock, and must find it off.
 fn holds(s: &State, agent: &str, now: DateTime<Utc>) -> bool {
-    (s.agents.contains_key(agent) || crate::doctor::held(s, agent).is_some())
+    (s.agents.contains_key(agent) || crate::doctor::held(s, agent, now).is_some())
         && !matches!(s.life(agent, now), Life::Retiring | Life::Retired)
 }
 
