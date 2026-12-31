@@ -183,20 +183,28 @@ async fn ends(
         let of_it = |j: &&Value| {
             text(j, "name") == t.job && j["run_attempt"].as_u64().unwrap_or(1) == t.attempt
         };
+        // GitHub lists the newest attempt only.
+        let is_later = |j: &Value| j["run_attempt"].as_u64().unwrap_or(1) > t.attempt;
         let same = |l: &&Live| l.repo.eq_ignore_ascii_case(&t.repo) && id_of_run(&l.run) == t.run;
-        let job = match live.iter().find(same) {
-            Some(l) => l.jobs.iter().find(of_it).cloned(),
+        let jobs: Option<Vec<Value>> = match live.iter().find(same) {
+            Some(l) => Some(l.jobs.clone()),
             // The run is over: one more question for each job that was told.
             None => match crate::forge::run_jobs(gh, &t.repo, t.run).await {
-                Ok(jobs) => listed(&jobs).and_then(|j| j.iter().find(of_it).cloned()),
+                Ok(jobs) => listed(&jobs).cloned(),
                 Err(_) => None,
             },
         };
-        let Some(job) = job.filter(|j| j["status"] == "completed") else {
+        let Some(jobs) = jobs else {
             continue;
         };
+        let is_green = match jobs.iter().find(of_it) {
+            Some(j) if j["status"] == "completed" => j["conclusion"] == "success",
+            // Started again since: it did not end well.
+            None if jobs.iter().any(is_later) => false,
+            _ => continue,
+        };
         let is_job = |o: &Told| o.is_job(&t.repo, &t.workflow, &t.job);
-        if job["conclusion"] != "success" {
+        if !is_green {
             // The word was right, so the green ones before it are no pattern.
             book.told.retain(|o| *o != t && !(o.is_green && is_job(o)));
             continue;
@@ -394,6 +402,24 @@ mod tests {
         let later = |days| now() + chrono::Duration::days(days);
         assert_eq!(ask(&gh, &usual, &mut book, slow(), later(6)).await, []);
         assert_eq!(ask(&gh, &usual, &mut book, slow(), later(8)).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_job_started_again_is_not_asked_for_without_end() {
+        let (gh, usual, mut book) = (unlimited(), known(), Book::default());
+        ask(&gh, &usual, &mut book, live(7, HEAD, job(1300, "")), now()).await;
+        let elsewhere = || live(8, "other", job(1, ""));
+        // Not read: asked for again.
+        gh.put("jobs", "{}");
+        ask(&gh, &usual, &mut book, elsewhere(), now()).await;
+        assert_eq!((book.told.len(), gh.calls("runs/7/jobs")), (1, 1));
+        let mut second = job(1500, "success");
+        second["run_attempt"] = json!(2);
+        gh.jobs("jobs", &[second]);
+        for _ in 0..3 {
+            ask(&gh, &usual, &mut book, elsewhere(), now()).await;
+        }
+        assert_eq!((book.told.len(), gh.calls("runs/7/jobs")), (0, 2));
     }
 
     #[tokio::test]

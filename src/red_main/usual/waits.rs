@@ -1,6 +1,7 @@
 //! #3173: jobs that wait for a machine [`LONGER`] more than usual. One word for each kind of
 //! machine and owner on GitHub, however many pull requests wait, and one at its end to whoever
-//! heard the beginning. Kept in `ci-waits.json`, so a restart of the host tells nothing twice.
+//! heard the beginning. A job that its `concurrency` group holds waits for no machine, and GitHub's
+//! `created_at` does not tell the two apart, so the look keeps when it first saw a job queued. Kept in `ci-waits.json`, so a restart of the host tells nothing twice.
 
 use super::*;
 use crate::red_main::silent::Live;
@@ -18,9 +19,60 @@ struct Told {
     at: DateTime<Utc>,
 }
 
+/// A job first seen queued later than this after its creation was held, or nobody looked: its
+/// wait counts from then. In doubt too short, never too long.
+const PROMPT: chrono::Duration = chrono::Duration::minutes(10);
+
+/// What the looks saw of a job that has no machine yet.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Sight {
+    /// It was seen held, by its group or for an approval.
+    was_held: bool,
+    /// When it was first seen in the queue for a machine.
+    queued: Option<DateTime<Utc>>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Book {
     told: Vec<Told>,
+    /// By the job's id; one that has its machine is forgotten.
+    #[serde(default)]
+    seen: BTreeMap<u64, Sight>,
+}
+
+impl Book {
+    /// Notes the jobs of `live` that have no machine at `now`.
+    fn see(&mut self, live: &[Live], now: DateTime<Utc>) {
+        let mut seen = BTreeMap::new();
+        for j in live.iter().flat_map(|l| &l.jobs) {
+            let is_queued = j["status"] == "queued";
+            let is_held = ["pending", "waiting", "requested"].contains(&text(j, "status"));
+            let (Some(id), true) = (j["id"].as_u64(), is_queued || is_held) else {
+                continue;
+            };
+            let mut sight = self.seen.remove(&id).unwrap_or_default();
+            if is_held {
+                sight = Sight {
+                    was_held: true,
+                    queued: None,
+                };
+            } else {
+                sight.queued.get_or_insert(now);
+            }
+            seen.insert(id, sight);
+        }
+        self.seen = seen;
+    }
+
+    /// Since when `job`, which is queued, waits for a machine.
+    fn since(&self, job: &Value) -> Option<DateTime<Utc>> {
+        let created = DateTime::parse_from_rfc3339(text(job, "created_at")).ok()?;
+        let created = created.with_timezone(&Utc);
+        let sight = self.seen.get(&job["id"].as_u64()?)?;
+        let first = sight.queued?;
+        let is_prompt = !sight.was_held && first - created <= PROMPT;
+        Some(if is_prompt { created } else { first })
+    }
 }
 
 /// The jobs that wait for one kind of machine, the longest first.
@@ -44,24 +96,26 @@ fn is_githubs(labels: &BTreeSet<String>) -> bool {
     !labels.contains("self-hosted") && labels.iter().any(known)
 }
 
-fn queues(live: &[Live], now: DateTime<Utc>) -> BTreeMap<(String, BTreeSet<String>), Queue<'_>> {
-    let mut out: BTreeMap<_, Queue<'_>> = BTreeMap::new();
+fn queues<'a>(
+    book: &Book,
+    live: &'a [Live],
+    now: DateTime<Utc>,
+) -> BTreeMap<(String, BTreeSet<String>), Queue<'a>> {
+    let mut out: BTreeMap<_, Queue<'a>> = BTreeMap::new();
     for l in live {
         for j in &l.jobs {
             let (waits, works) = (j["status"] == "queued", j["status"] == "in_progress");
-            let since = DateTime::parse_from_rfc3339(text(j, "created_at"));
             let labels = labels(j);
-            let (true, Ok(since), false) = (waits || works, since, labels.is_empty()) else {
+            if !(waits || works) || labels.is_empty() {
                 continue;
-            };
+            }
             let q = out.entry((owner(&l.repo), labels)).or_insert(Queue {
                 jobs: Vec::new(),
                 is_taken: false,
             });
             q.is_taken |= works;
-            if waits {
-                let waited = (now - since.with_timezone(&Utc)).num_seconds();
-                q.jobs.push((waited, l, j));
+            if let Some(since) = book.since(j).filter(|_| waits) {
+                q.jobs.push(((now - since).num_seconds(), l, j));
             }
         }
     }
@@ -82,7 +136,8 @@ pub(super) async fn look(
     who: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Vec<MsgSent> {
     let mut out = Vec::new();
-    let queues = queues(live, now);
+    book.see(live, now);
+    let queues = queues(book, live, now);
     book.told.retain(|t| {
         let key = (t.owner.clone(), t.labels.clone());
         let longest = queues.get(&key).and_then(|q| q.jobs.first());
@@ -204,6 +259,21 @@ mod tests {
         }
     }
 
+    /// A look `minutes` after [`now`], with the book as read from the disk.
+    async fn at(
+        minutes: i64,
+        (gh, usual): (&Gh, &Usual),
+        book: &mut Book,
+        live: &[Live],
+    ) -> Vec<MsgSent> {
+        *book = serde_json::from_slice(&serde_json::to_vec(book).unwrap()).unwrap();
+        let bin = gh.0.path().join("gh").display().to_string();
+        let who = |repo: &str| Some(format!("lead of {repo}"));
+        let now = now() + chrono::Duration::minutes(minutes);
+        look(&bin, usual, book, live, &[], now, &who).await
+    }
+
+    /// A look at [`now`], where each job was seen in the queue from its creation on.
     async fn ask(
         gh: &Gh,
         usual: &Usual,
@@ -212,6 +282,14 @@ mod tests {
         unread: &[String],
     ) -> Vec<MsgSent> {
         *book = serde_json::from_slice(&serde_json::to_vec(book).unwrap()).unwrap();
+        for j in live.iter().flat_map(|l| &l.jobs) {
+            let created = text(j, "created_at").parse().unwrap();
+            let sight = Sight {
+                was_held: false,
+                queued: Some(created),
+            };
+            book.seen.insert(j["id"].as_u64().unwrap(), sight);
+        }
         let bin = gh.0.path().join("gh").display().to_string();
         let who = |repo: &str| Some(format!("lead of {repo}"));
         look(&bin, usual, book, live, unread, now(), &who).await
@@ -267,16 +345,57 @@ mod tests {
         assert_eq!(ask(&gh, &usual, &mut book, &jam(12), &[]).await, []);
     }
 
-    /// 31 Dec: main's Linux jobs at 10:42, and the Mac jobs about 08:00.
+    /// 31 Dec: main's Linux jobs at 10:42 waited 7 min, the Mac jobs about 08:00 half an hour.
     #[tokio::test]
-    async fn the_two_waits_of_31_december_are_none() {
+    async fn the_two_waits_of_31_december_are_none_and_one_word() {
         let gh = Gh::new("10:49:00");
-        for (label, usually, waited) in [("ubuntu-latest", 6, 7), (MAC, 690, 30)] {
+        for (label, usually, waited, words) in [("ubuntu-latest", 6, 7, 0), (MAC, 288, 30, 1)] {
             let usual = usual("o/r", "mac-rest", label, 900, usually);
-            let on = [live("o/r", "main", vec![job(1, label, "queued", waited)])];
-            assert_eq!(ask(&gh, &usual, &mut Book::default(), &on, &[]).await, []);
+            let waits = job(1, label, "queued", waited);
+            gh.jobs("jobs", std::slice::from_ref(&waits));
+            let on = [live("o/r", "main", vec![waits])];
+            let sent = ask(&gh, &usual, &mut Book::default(), &on, &[]).await;
+            assert_eq!(sent.len(), words, "{label}");
         }
-        assert_eq!(gh.calls("runs/"), 0);
+    }
+
+    /// Run 52954703209: `mac-unit` stood behind the older one of its group, `pending`, while
+    /// `mac-rest` of the same second had its machine after 20 s. Held 40 min here.
+    #[tokio::test]
+    async fn a_job_held_by_its_group_waits_for_no_machine() {
+        let gh = Gh::new("11:15:51");
+        let usual = usual("o/r", "mac-unit", MAC, 1800, 20);
+        let of = (&gh, &usual);
+        let on = |status: &str| [live("o/r", "main", vec![job(1, MAC, status, 0)])];
+        gh.jobs("jobs", &[job(1, MAC, "queued", 0)]);
+        let mut book = Book::default();
+        for minute in (0..=40).step_by(5) {
+            assert_eq!(at(minute, of, &mut book, &on("pending")).await, []);
+        }
+        // From here on it waits: 20 min and its usual 20 s are not over before minute 66.
+        for minute in (45..=65).step_by(5) {
+            assert_eq!(
+                at(minute, of, &mut book, &on("queued")).await,
+                [],
+                "{minute}"
+            );
+        }
+        let sent = at(70, of, &mut book, &on("queued")).await;
+        assert!(sent[0].text.contains("the longest 25 min"), "{sent:?}");
+
+        // Nobody looked while it was held: its wait begins with the first look.
+        let mut book = Book::default();
+        assert_eq!(at(41, of, &mut book, &on("queued")).await, []);
+        assert_eq!(at(61, of, &mut book, &on("queued")).await, []);
+        assert_eq!(at(62, of, &mut book, &on("queued")).await.len(), 1);
+
+        // Never held, and seen at once: from its creation.
+        let mut book = Book::default();
+        assert_eq!(at(4, of, &mut book, &on("queued")).await, []);
+        assert_eq!(at(20, of, &mut book, &on("queued")).await, []);
+        assert_eq!(at(21, of, &mut book, &on("queued")).await.len(), 1);
+        assert_eq!(at(26, of, &mut book, &[]).await.len(), 1, "its end");
+        assert!(book.seen.is_empty());
     }
 
     #[tokio::test]

@@ -163,12 +163,13 @@ impl Usual {
         (ran.len() >= LEAST).then(|| median(ran))?
     }
 
-    /// How many seconds a job usually waits for a machine with these `labels`: one value for each
-    /// run, or the many jobs of one jam would soon be the usual.
+    /// How many seconds a job usually waits for a machine with these `labels`. One value for each
+    /// run, or the many jobs of one jam would soon be the usual; and the shortest of it, as a job
+    /// that its `concurrency` group held looks in a finished run as if it had waited.
     pub(super) fn waits_for(&self, repo: &str, labels: &BTreeSet<String>) -> Option<i64> {
         let waited = self.of(repo).iter().rev().filter_map(|p| {
             let same = p.jobs.iter().filter(|j| j.labels == *labels);
-            median(same.map(|j| j.waited).collect())
+            same.map(|j| j.waited).min()
         });
         let waited: Vec<i64> = waited.take(RUNS).collect();
         (waited.len() >= LEAST).then(|| median(waited))?
@@ -312,11 +313,10 @@ pub(super) mod tests {
         let mac = BTreeSet::from(["mac".to_string()]);
         let mut list = Vec::new();
         for id in 1..=9 {
-            put(
-                d,
-                id,
-                &[job("test", "Mac", 60 * id as i64, 100 + id as i64)],
-            );
+            // Its group held the other one.
+            let held = job("other", "Mac", 9000, 1);
+            let test = job("test", "Mac", 60 * id as i64, 100 + id as i64);
+            put(d, id, &[held, test]);
             list.push(run(id, "success", 1));
         }
         // Neither is usual: a red one, and one that was started again.
@@ -405,7 +405,8 @@ pub(super) mod tests {
         let ask = || rings((&bin, &cache, &cache), &s, d, &seen, &[], &who);
         std::fs::write(d.join("ci-waits.json"), "{").unwrap();
         assert_eq!(ask().await, []);
-        std::fs::remove_file(d.join("ci-waits.json")).unwrap();
+        let seen = json!({"told": [], "seen": {"1": {"was_held": false, "queued": at(60)}}});
+        std::fs::write(d.join("ci-waits.json"), seen.to_string()).unwrap();
         assert_eq!(ask().await.len(), 1);
         assert_eq!(ask().await, [], "it is written down");
     }

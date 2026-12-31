@@ -162,19 +162,40 @@ pub struct Seen {
     pub(super) at: DateTime<Utc>,
 }
 
+/// Whether GitHub's error is about the one repository that was asked for (gone, or no access), and
+/// not a refusal for the limit, which counts for all, or no answer.
+fn is_of_repo(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    let own = ["http 403", "http 404", "http 410", "http 451"];
+    !error.contains("rate limit") && own.iter().any(|code| error.contains(code))
+}
+
 /// How far GitHub's clock is ahead of this machine's; `None` for no look: few calls are left, or
-/// GitHub did not say.
-async fn clock(gh: &str, repo: &str) -> Option<chrono::Duration> {
-    let (there, left) = forge::clock_and_calls(gh, repo)
-        .await
-        .inspect_err(|e| eprintln!("agent-fleet: tick: no look for lost machines: {e:#}"))
-        .ok()?;
-    let here = Utc::now();
-    if left < FEW {
-        eprintln!("agent-fleet: tick: no look for lost machines: {left} calls left at GitHub");
-        return None;
+/// GitHub did not say. The first of `repos` that can be read answers for all.
+async fn clock(gh: &str, repos: &[(&str, &[OpenPr])]) -> Option<chrono::Duration> {
+    for (repo, _) in repos {
+        let (there, left) = match forge::clock_and_calls(gh, repo).await {
+            Ok(said) => said,
+            Err(e) => {
+                let e = format!("{e:#}");
+                if is_of_repo(&e) {
+                    eprintln!(
+                        "agent-fleet: tick: {repo} cannot be read, so the next is asked: {e}"
+                    );
+                    continue;
+                }
+                eprintln!("agent-fleet: tick: no look for lost machines: {e}");
+                return None;
+            }
+        };
+        let here = Utc::now();
+        if left < FEW {
+            eprintln!("agent-fleet: tick: no look for lost machines: {left} calls left at GitHub");
+            return None;
+        }
+        return Some(there - here);
     }
-    Some(there - here)
+    None
 }
 
 /// The unfinished runs of `repo` that check a listed pull request's head or the default branch.
@@ -323,8 +344,7 @@ pub async fn look(
     cache: &Cache,
     apart: Duration,
 ) -> Option<Seen> {
-    let (repo, _) = repos.first()?;
-    let ahead = clock(gh, repo).await?;
+    let ahead = clock(gh, repos).await?;
     let looks = repos.iter().map(|(repo, prs)| async move {
         let found = first((gh, cache), repo, prs, ahead).await;
         found.unwrap_or_else(|e| {
@@ -455,7 +475,11 @@ jobs:
 cd '{dir}'
 echo "$*" >>log
 case "$*" in
-  "api -i repos/o/r") test ! -e limited && cat clock ;;
+  *repos/o/gone*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  *repos/o/closed*) echo 'gh: Resource not accessible (HTTP 403)' >&2; exit 1 ;;
+  "api -i repos/o/r")
+    test ! -e limited || {{ echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1; }}
+    cat clock ;;
   *rate_limit*) echo '{{"resources":{{"core":{{"remaining":4590}}}}}}' ;;
   *"-X POST"*) test ! -e refuse ;;
   *contents/.agent-fleet/fleet.toml*) cat toml ;;
@@ -638,6 +662,41 @@ esac
         gh.put("limited", "");
         assert_eq!(gh.look().await, [], "refused");
         assert_eq!((gh.calls("actions/"), gh.calls("rate_limit")), (asked, 0));
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_cannot_be_read_keeps_no_other_from_its_look() {
+        let gh = Gh::new("08:10:00");
+        gh.jobs("jobs", &[rest(LINT, "07:54:16")]);
+        let bin = gh.0.path().join("gh").display().to_string();
+        let pr = json!({"number": 3153, "title": "t", "headRefName": "names", "isDraft": true,
+                        "url": "u", "baseRefName": "main", "headRefOid": HEAD});
+        let prs = [serde_json::from_value(pr).unwrap()];
+        let look = async |repos: &[&str]| {
+            let repos: Vec<_> = repos.iter().map(|r| (*r, &prs[..])).collect();
+            look(&bin, &repos, &Cache::default(), Duration::ZERO).await
+        };
+        let seen = look(&["o/gone", "o/closed", "o/r"]).await.unwrap();
+        assert_eq!(seen.lost.len(), 1);
+        assert_eq!(seen.unread, ["o/gone", "o/closed"]);
+        assert!(look(&["o/gone"]).await.is_none());
+        // The limit is one for the account: nobody else is asked.
+        gh.put("limited", "");
+        let asked = gh.calls("api -i");
+        assert!(look(&["o/r", "o/gone"]).await.is_none());
+        assert_eq!(gh.calls("api -i"), asked + 1);
+        for (error, is_its_own) in [
+            (
+                "gh: You have exceeded a secondary rate limit (HTTP 403)",
+                false,
+            ),
+            ("gh: too many requests (HTTP 429)", false),
+            ("gh: Bad gateway (HTTP 502)", false),
+            ("error connecting to api.github.com", false),
+            ("gh: Not Found (HTTP 404)", true),
+        ] {
+            assert_eq!(is_of_repo(error), is_its_own, "{error}");
+        }
     }
 
     #[tokio::test]

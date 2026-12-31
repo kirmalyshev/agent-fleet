@@ -5778,7 +5778,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    limit is not known (with a known one the word is the one above), counted from its start, not from its waiting. One
    `CHECKS` for each run, job and attempt, to the same receivers; the two above then say only a new start.
    `ci-slow.json` has what was told: a job told at three heads that each ended green is quiet for 7 days, which is said
-   once. **Waiting:** the longest waiting job of one owner and one set of labels waits 20 minutes more than usual. One
+   once. **Waiting:** the longest waiting job of one owner and one set of labels waits 20 minutes more than usual.
+   A job held by its `concurrency` group (`pending`) waits for no machine, and its `created_at` stays that of the run: so
+   its wait counts from the first look that saw it `queued`, as does that of a job first seen more than 10 minutes after
+   its creation. Of a finished run the shortest wait for such a machine counts as its wait. One
    `CHECKS` with the reference `<owner>@machines` for all of them, to who hears of slow checks (#2012), after the job
    was asked for once more; and one to the same agent when the longest wait is under half of that. For labels that are
    not GitHub's, with no job at work on such a machine, it says that the machine may be off. `ci-waits.json` has the
