@@ -178,6 +178,35 @@ pub fn memory_pressed() -> bool {
     pressure_is_high(sysctl_u64("kern.memorystatus_vm_pressure_level"))
 }
 
+pub fn memory_word() -> super::MemoryWord {
+    sysctl_u64("kern.memorystatus_vm_pressure_level")
+        .and_then(|l| u32::try_from(l).ok())
+        .map_or(super::MemoryWord::Silent, super::MemoryWord::Level)
+}
+
+/// The footprint, as Activity Monitor shows it: with what is compressed and swapped.
+pub fn memory_held(pid: u32) -> Option<u64> {
+    // SAFETY: the kernel writes one `rusage_info_v0`, plain integers, for this flavor.
+    unsafe {
+        let mut info: libc::rusage_info_v0 = std::mem::zeroed();
+        let at = std::ptr::from_mut(&mut info).cast::<libc::rusage_info_t>();
+        (libc::proc_pid_rusage(i32::try_from(pid).ok()?, libc::RUSAGE_INFO_V0, at) == 0)
+            .then_some(info.ri_phys_footprint)
+    }
+}
+
+/// An app by its own name with all its helpers, any other program by its file's.
+pub fn program_name(pid: u32) -> Option<String> {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the kernel writes at most the given length into `path`.
+    let got = unsafe {
+        let at = path.as_mut_ptr().cast();
+        libc::proc_pidpath(i32::try_from(pid).ok()?, at, path.len() as u32)
+    };
+    let path = path.get(..usize::try_from(got).ok()?)?;
+    super::tools::name_of_path(&String::from_utf8_lossy(path))
+}
+
 // macOS adds swap files as it goes: seen 90% full with a fifth to a third of memory free.
 pub fn full_swap_is_a_shortage() -> bool {
     false
@@ -371,9 +400,12 @@ pub fn services(pids: &[u32]) -> Services {
     units
 }
 
+/// The kernel's own calls: a machine that is short may not start a program. The programs that
+/// say the same stand in where a call fails.
 pub fn memory() -> Memory {
-    let used = output("vm_stat", &[]).and_then(|s| parse_vm_stat(&s));
-    let swap = output("sysctl", &["-n", "vm.swapusage"]).and_then(|s| parse_swapusage(&s));
+    let used = memory_in_use().or_else(|| parse_vm_stat(&output("vm_stat", &[])?));
+    let swap =
+        swap_in_use().or_else(|| parse_swapusage(&output("sysctl", &["-n", "vm.swapusage"])?));
     let (swap_used, swap_total) = swap.unwrap_or((0, 0));
     Memory {
         used: used.unwrap_or(0),
@@ -398,6 +430,43 @@ pub fn booted_at() -> Option<DateTime<Utc>> {
             .then_some(at)?
     };
     DateTime::from_timestamp(at.tv_sec, 0)
+}
+
+/// What `parse_vm_stat` sums: active, wired and what the compressor holds.
+// `libc` points to a crate of its own for the Mach calls; the one here is all that is needed.
+#[allow(deprecated)]
+fn memory_in_use() -> Option<u64> {
+    // A port each call would be one more to give back.
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: the kernel writes at most `count` words into `stats`, plain integers; sysconf only
+    // reads configuration.
+    let (stats, page) = unsafe {
+        let host = *HOST.get_or_init(|| libc::mach_host_self());
+        let mut stats: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let at = std::ptr::from_mut(&mut stats).cast();
+        if libc::host_statistics64(host, libc::HOST_VM_INFO64, at, &mut count) != 0 {
+            return None;
+        }
+        (stats, libc::sysconf(libc::_SC_PAGESIZE))
+    };
+    let pages = u64::from(stats.active_count)
+        + u64::from(stats.wire_count)
+        + u64::from(stats.compressor_page_count);
+    Some(pages * u64::try_from(page).ok()?)
+}
+
+/// Used and total bytes of swap.
+fn swap_in_use() -> Option<(u64, u64)> {
+    // SAFETY: the kernel writes at most `len` bytes into `swap`, plain integers.
+    unsafe {
+        let mut swap: libc::xsw_usage = std::mem::zeroed();
+        let mut len = std::mem::size_of_val(&swap);
+        let at = std::ptr::from_mut(&mut swap).cast();
+        let name = c"vm.swapusage".as_ptr();
+        (libc::sysctlbyname(name, at, &mut len, std::ptr::null_mut(), 0) == 0)
+            .then_some((swap.xsu_used, swap.xsu_total))
+    }
 }
 
 fn sysctl_u64(name: &str) -> Option<u64> {
@@ -568,6 +637,22 @@ pub fn power() -> Option<crate::platform::Power> {
 
 #[cfg(test)]
 mod tests {
+    /// #3161: the calls stand for the programs, so both say the same but for what changes between.
+    #[test]
+    fn the_calls_and_the_programs_give_the_same_memory_and_swap() {
+        use super::*;
+        let total = sysctl_u64("hw.memsize").unwrap();
+        let near = |a: u64, b: u64| a.abs_diff(b) <= total / 10;
+        let called = memory_in_use().unwrap();
+        let said = parse_vm_stat(&output("vm_stat", &[]).unwrap()).unwrap();
+        assert!(near(called, said), "{called} {said} of {total}");
+        let called = swap_in_use().unwrap();
+        let said = parse_swapusage(&output("sysctl", &["-n", "vm.swapusage"]).unwrap()).unwrap();
+        assert!(near(called.0, said.0), "{called:?} {said:?}");
+        assert!(near(called.1, said.1), "{called:?} {said:?}");
+        assert_eq!(program_name(1).as_deref(), Some("launchd"));
+    }
+
     /// A level that cannot be read says nothing, so a name the system refused would go unseen.
     #[test]
     fn this_mac_says_its_memory_pressure_level() {

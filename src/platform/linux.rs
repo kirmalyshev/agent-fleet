@@ -214,6 +214,20 @@ pub fn memory_pressed() -> bool {
     false
 }
 
+pub fn memory_word() -> super::MemoryWord {
+    text("/proc/pressure/memory")
+        .and_then(|s| super::procfs::parse_waiting(&s))
+        .map_or(super::MemoryWord::Silent, super::MemoryWord::Waiting)
+}
+
+pub fn memory_held(pid: u32) -> Option<u64> {
+    Some(super::procfs::parse_held(&of(pid, "status")?))
+}
+
+pub fn program_name(_: u32) -> Option<String> {
+    None
+}
+
 pub fn full_swap_is_a_shortage() -> bool {
     true
 }

@@ -856,6 +856,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let mut unread = false;
     // #3173: the open PRs of each repository, whose running checks are looked at last.
     let mut lists: Vec<(String, Vec<crate::prs::OpenPr>)> = Vec::new();
+    let mut lost_book = None;
     // #2233: for a first baseline, every PR on no live branch, sure or not.
     let mut unheld = tick::Snapshot::default();
     if cfg.prs {
@@ -913,6 +914,27 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         let spooled = tick::spooled_tells(&ctx.paths.spool());
         rings = tick::checks_rings(&state, results, &spooled);
         rings.extend(ci_time::rings(&state, chrono::Utc::now(), &spooled));
+        // #3173: before the red ones are read, so that the lost job of a run that is over runs
+        // again by then.
+        if !*dry_run && !*baseline && replica.is_none() {
+            let book = red_main::silent::again::Book::load(dir.join("ci-lost.json"));
+            let mut book = book.map_err(|e| format!("what it did before is not known: {e:#}"));
+            if let Ok(book) = &mut book {
+                let read = results.iter().chain(&others.results);
+                let read = read.filter_map(|(slug, prs)| Some((&**slug, &**prs.as_ref().ok()?)));
+                let read: Vec<(&str, &[_])> = read.collect();
+                // As it was before this goes on: the lists were read then.
+                let all = read
+                    .iter()
+                    .flat_map(|(r, prs)| prs.iter().map(move |p| (*r, p)));
+                let on = all.filter(|(r, p)| book.is_on(r, p));
+                let on: Vec<String> = on.map(|(r, p)| format!("{r}#{}", p.number)).collect();
+                rings.retain(|ring| !on.contains(&ring.reference));
+                let went = red_main::silent::again::go_on(&gh, &state, &dir, book, &read).await;
+                rings.extend(went);
+            }
+            lost_book = Some(book);
+        }
         // #1433: a red default branch, asked for all repositories at once.
         let jobs_file = dir.join("ci-jobs.json");
         let jobs = red_main::Cache::load(&jobs_file);
@@ -1186,8 +1208,11 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: tick: completion not recorded: {e:#}");
     }
     // #3173: last, as it may wait a minute for its second look: nothing else waits with it.
-    if !lists.is_empty() {
+    if let Some(book) = lost_book.filter(|_| !lists.is_empty()) {
         let silent = lost_machines(&dir, &lists).await;
+        let mut book = book;
+        let book = book.as_mut().map_err(|why| why.as_str());
+        let silent = red_main::silent::again::act(&gh, &state, &dir, book, silent).await;
         let spooled = tick::spooled_tells(&ctx.paths.spool());
         write_rings(
             ctx,
