@@ -871,8 +871,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         dry_run: bool,
         /// The goal the work is for [default: the one goal of your own open tasks]. Set once
-        /// the agent is up, so a queued spawn does not carry it.
-        #[arg(long, conflicts_with = "no_wait")]
+        /// the agent is up, so not with --no-wait; a queued spawn sets it when its turn comes.
+        #[arg(long)]
         goal: Option<String>,
         /// The work belongs to no goal: none is inherited, and a task that hangs on one is
         /// taken off it.
