@@ -460,6 +460,75 @@ struct SweepJob {
     free_before: Vec<(PathBuf, u64, u64)>,
 }
 
+/// What the sweep and the machine watch (#3161) know of each other's word on a full disk: of one
+/// shortage only one of them tells the coordinator.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Freeing {
+    /// Since when this host frees space on the worktrees' disk, without having had room since.
+    pub began: Option<chrono::DateTime<Utc>>,
+    /// When the sweep told that nothing is left to free there.
+    pub said: Option<chrono::DateTime<Utc>>,
+    /// The machine watch told of this shortage.
+    pub rung: bool,
+}
+
+impl Freeing {
+    /// `short`: the worktrees' disk is under the sweep's line, and a sweep begins at `now`.
+    fn sweep(&mut self, short: bool, now: chrono::DateTime<Utc>) {
+        if short {
+            self.began.get_or_insert(now);
+        } else {
+            (self.began, self.said) = (None, None);
+        }
+    }
+}
+
+impl Host {
+    pub(crate) fn freeing(&self) -> Freeing {
+        *self.freeing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn disk_rung(&self, rung: bool) {
+        self.freeing.lock().unwrap_or_else(|e| e.into_inner()).rung = rung;
+    }
+
+    /// The one card of filesystems that are `still` short (#577): the key it was sent under.
+    /// The machine watch (#3161) and this card do not both speak of one shortage.
+    async fn tell_floor(
+        &self,
+        still: &[String],
+        kept: &[(String, u64, crate::sweep::Keep)],
+        told: &HashSet<String>,
+    ) -> Option<String> {
+        let card = crate::sweep::floor_card(still, kept)?;
+        let roots: Vec<&str> = still
+            .iter()
+            .map(|s| s.rsplit_once(": ").map_or(s.as_str(), |(r, _)| r))
+            .collect();
+        let day = Utc::now().format("%Y-%m-%d");
+        let key = format!("floor card {day} {}", roots.join(" "));
+        // The watch rang for this disk already: what was kept stands in `sweep-last.json`.
+        if told.contains(&key) || self.freeing().rung && self.only_watched_disk(&roots) {
+            return None;
+        }
+        let to = crate::event::COORDINATOR.into();
+        if !self.tell(to, "BLOCKED", card).await {
+            return None;
+        }
+        if roots.iter().any(|r| self.only_watched_disk(&[r])) {
+            self.freeing.lock().unwrap_or_else(|e| e.into_inner()).said = Some(Utc::now());
+        }
+        Some(key)
+    }
+
+    /// Whether the filesystems of `roots` are all the one the machine watch looks at.
+    fn only_watched_disk(&self, roots: &[&str]) -> bool {
+        let of = |p: &Path| (self.fs)(p).map(|(device, ..)| device);
+        let watched = of(&self.worktree_volume());
+        watched.is_some() && roots.iter().all(|r| of(Path::new(r)) == watched)
+    }
+}
+
 /// Persist a sent key once and suppress it for the rest of this sweep run too.
 fn remember_told(sent: Vec<String>, done: &mut SweepDone, run_told: &mut HashSet<String>) {
     done.told.extend(sent.iter().cloned());
@@ -887,6 +956,11 @@ impl Host {
                 };
                 host.run_repo_cleans(dirs, w, told, daily, trees).await
             });
+        }
+        let watched_short = crate::sweep::short_here(self.fs, &self.worktree_volume());
+        if !watched_short || why.is_some() {
+            let mut freeing = self.freeing.lock().unwrap_or_else(|e| e.into_inner());
+            freeing.sweep(watched_short, Utc::now());
         }
         if gone.is_empty() && why.is_none() {
             return;
@@ -1464,20 +1538,8 @@ impl Host {
                     crate::sweep::floor_line(),
                     self.fs,
                 );
-                if let Some(card) = crate::sweep::floor_card(&still, &full.kept) {
-                    let roots: Vec<&str> = still
-                        .iter()
-                        .map(|s| s.rsplit_once(": ").map_or(s.as_str(), |(r, _)| r))
-                        .collect();
-                    let day = Utc::now().format("%Y-%m-%d");
-                    let key = format!("floor card {day} {}", roots.join(" "));
-                    if !run_told.contains(&key)
-                        && self
-                            .tell(crate::event::COORDINATOR.into(), "BLOCKED", card)
-                            .await
-                    {
-                        remember_told(vec![key], &mut done, &mut run_told);
-                    }
+                if let Some(key) = self.tell_floor(&still, &full.kept, &run_told).await {
+                    remember_told(vec![key], &mut done, &mut run_told);
                 }
             }
             done.report = Some(full.text(why));
@@ -2344,6 +2406,84 @@ mod tests {
         assert_eq!(named, 200_000_000, "{spool}");
         // The second tell is no notice; the first is detailed once a repository.
         assert_eq!(spool.matches("\"disk.freed\"").count(), 2, "{spool}");
+    }
+
+    /// #3161: with no hub and no coordinator the ring is kept, and the leads of this machine
+    /// have theirs beside it.
+    #[tokio::test]
+    async fn the_machine_watch_rings_while_the_hub_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let state = host.view().unwrap();
+        assert!(crate::machine_watch::ring_for_test(&host, &state.state).await);
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        assert_eq!(
+            spool.matches("MACHINE CRITICAL on h: memory").count(),
+            1,
+            "{spool}"
+        );
+        assert!(
+            spool.contains("HIGH-LOAD") && spool.contains("machine:memory"),
+            "{spool}"
+        );
+        assert!(spool.contains("Biggest programs"), "{spool}");
+    }
+
+    /// #3161, #577: of one full disk the coordinator hears from the machine watch or from the
+    /// sweep, never from both; another disk's card is not held back.
+    #[tokio::test]
+    async fn a_full_disk_is_told_by_the_sweep_or_by_the_machine_watch() {
+        fn two_disks(p: &Path) -> Option<(u64, u64, u64)> {
+            let other = p.starts_with("/elsewhere");
+            Some((1 + u64::from(other), 1_000_000_000, 500_000_000_000))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = crate::host::tests::fake_host_fs(
+            dir.path(),
+            "idle",
+            "claude",
+            ("", false),
+            None,
+            two_disks,
+        )
+        .await;
+        let cards = || {
+            let spool = std::fs::read_to_string(dir.path().join("spool.jsonl"));
+            spool
+                .unwrap_or_default()
+                .matches("DECIDE disk floor")
+                .count()
+        };
+        let (here, there) = (
+            ["/w: 1.0 GB free".into()],
+            ["/elsewhere: 1.0 GB free".into()],
+        );
+        let nothing = HashSet::new();
+
+        host.disk_rung(true);
+        assert_eq!(host.tell_floor(&here, &[], &nothing).await, None);
+        assert_eq!((cards(), host.freeing().said), (0, None), "the watch rang");
+        assert!(host.tell_floor(&there, &[], &nothing).await.is_some());
+        assert_eq!((cards(), host.freeing().said), (1, None), "another disk");
+
+        host.disk_rung(false);
+        let key = host.tell_floor(&here, &[], &nothing).await.unwrap();
+        assert_eq!(cards(), 2);
+        assert!(host.freeing().said.is_some(), "so the watch stays silent");
+        let told = HashSet::from([key]);
+        assert_eq!(host.tell_floor(&here, &[], &told).await, None, "once a day");
+
+        // Room again: the next shortage is a new one.
+        let mut f = host.freeing();
+        f.sweep(true, Utc::now());
+        let began = f.began;
+        f.sweep(true, Utc::now() + chrono::Duration::minutes(30));
+        assert!(
+            began.is_some() && f.began == began,
+            "the first sweep counts"
+        );
+        f.sweep(false, Utc::now());
+        assert_eq!((f.began, f.said), (None, None));
     }
 
     #[tokio::test]

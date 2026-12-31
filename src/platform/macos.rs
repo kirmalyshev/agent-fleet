@@ -178,6 +178,35 @@ pub fn memory_pressed() -> bool {
     pressure_is_high(sysctl_u64("kern.memorystatus_vm_pressure_level"))
 }
 
+pub fn memory_word() -> super::MemoryWord {
+    sysctl_u64("kern.memorystatus_vm_pressure_level")
+        .and_then(|l| u32::try_from(l).ok())
+        .map_or(super::MemoryWord::Silent, super::MemoryWord::Level)
+}
+
+/// The footprint, as Activity Monitor shows it: with what is compressed and swapped.
+pub fn memory_held(pid: u32) -> Option<u64> {
+    // SAFETY: the kernel writes one `rusage_info_v0`, plain integers, for this flavor.
+    unsafe {
+        let mut info: libc::rusage_info_v0 = std::mem::zeroed();
+        let at = std::ptr::from_mut(&mut info).cast::<libc::rusage_info_t>();
+        (libc::proc_pid_rusage(i32::try_from(pid).ok()?, libc::RUSAGE_INFO_V0, at) == 0)
+            .then_some(info.ri_phys_footprint)
+    }
+}
+
+/// An app by its own name with all its helpers, any other program by its file's.
+pub fn program_name(pid: u32) -> Option<String> {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the kernel writes at most the given length into `path`.
+    let got = unsafe {
+        let at = path.as_mut_ptr().cast();
+        libc::proc_pidpath(i32::try_from(pid).ok()?, at, path.len() as u32)
+    };
+    let path = path.get(..usize::try_from(got).ok()?)?;
+    super::tools::name_of_path(&String::from_utf8_lossy(path))
+}
+
 // macOS adds swap files as it goes: seen 90% full with a fifth to a third of memory free.
 pub fn full_swap_is_a_shortage() -> bool {
     false

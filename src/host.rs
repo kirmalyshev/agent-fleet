@@ -34,6 +34,7 @@ mod comeback;
 pub(crate) use comeback::{still_coming, waits as comeback_waits, would_come_back_now};
 mod delivery;
 mod disk;
+pub(crate) use disk::Freeing;
 mod failures;
 mod files;
 mod force;
@@ -338,6 +339,8 @@ pub(crate) struct Host {
     ran: Mutex<ran::Ran>,
     /// The battery as `battery::watch_loop` last read it (#2472).
     pub(crate) power: Mutex<Option<crate::platform::Power>>,
+    /// What the sweep and the machine watch know of each other's word on a full disk (#3161).
+    pub(crate) freeing: Mutex<Freeing>,
     /// Held over each read and write of `mux-up.json` (`comeback.rs`).
     comeback_file: Mutex<()>,
     /// Set while one look of the return is at work.
@@ -783,6 +786,7 @@ impl Host {
             restarts,
             force_said: Default::default(),
             power: Mutex::default(),
+            freeing: Mutex::default(),
             programs_started: Mutex::default(),
             proofs: Default::default(),
             parked: Mutex::default(),
@@ -1418,7 +1422,7 @@ impl Host {
     }
 
     /// The volume whose free space `host.health` reports: the worktrees' own, else the data dir's.
-    fn worktree_volume(&self) -> PathBuf {
+    pub(crate) fn worktree_volume(&self) -> PathBuf {
         crate::scan::herdr_worktrees()
             .and_then(|p| p.ancestors().find(|a| a.exists()).map(Path::to_path_buf))
             .unwrap_or_else(|| self.cfg.data_dir.clone())
