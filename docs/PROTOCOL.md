@@ -6818,7 +6818,10 @@ request: the hub answers `304` without rebuilding the JSON when neither the log 
 ask's picture listing changed, and compresses a changed answer for a client that accepts gzip.
 `/board` is a projection for the page, not another `/state`: it carries the views' current
 agents, worktrees, resources, open doorbells and asks, open plus recently ended tasks, and the
-other fields the page renders, while proof and lifecycle history stays in `/state`. Its default
+other fields the page renders, while proof and lifecycle history stays in `/state`. What no page
+reads is left out of it (#2405): `src/hub/board_fields.txt` lists the keys that go out of the state,
+a task and its phase, an agent, a host, a blocker and a question, and a new key of these goes there
+with its reader, or is left out in `src/hub/board_fields.rs`. `/state` keeps them all. Its default
 task window is open tasks plus tasks ended in the last 7 days; `task_window` counts the window
 and the full set, and the Tasks view's Show-all button reads `/board?all=1` for the full list.
 Its first tab is a

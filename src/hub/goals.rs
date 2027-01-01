@@ -206,7 +206,7 @@ struct GoalName {
 /// repository, the project whose Rules screen answers, for the card's links (#2881).
 #[derive(Serialize)]
 pub(super) struct Shown {
-    #[serde(flatten, serialize_with = "without_second_question")]
+    #[serde(flatten, serialize_with = "without_unread")]
     item: InboxItem,
     #[serde(skip_serializing_if = "Option::is_none")]
     goal: Option<GoalName>,
@@ -214,16 +214,14 @@ pub(super) struct Shown {
     rules: Option<String>,
 }
 
-/// The item without `answer.ask`, a second copy of its `ask` that no reader of `/board` uses
-/// (#3114).
-fn without_second_question<S: serde::Serializer>(
-    item: &InboxItem,
-    s: S,
-) -> Result<S::Ok, S::Error> {
+/// The item without what no reader of `/board` uses: `answer.ask`, a second copy of its `ask`
+/// (#3114), and the unread fields of `ask` itself (#2405).
+fn without_unread<S: serde::Serializer>(item: &InboxItem, s: S) -> Result<S::Ok, S::Error> {
     let mut item = serde_json::to_value(item).map_err(serde::ser::Error::custom)?;
     if let Some(answer) = item["answer"].as_object_mut() {
         answer.remove("ask");
     }
+    super::board_fields::leave_out_of_ask(&mut item["ask"]);
     item.serialize(s)
 }
 
