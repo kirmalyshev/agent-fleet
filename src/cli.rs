@@ -41,7 +41,8 @@ use crate::*;
 pub(crate) struct Cli {
     /// Which fleet: one instance per project or product, each with its own hub, log, token,
     /// spool, replica and fleet.toml [default: in a herdr pane, the instance named after its
-    /// session when that instance has a hub file; else `default`].
+    /// session when this computer has one (its fleet.toml or its hub file); else `default`].
+    /// One other than `default` with no hub yet stops the command.
     #[arg(
         long,
         global = true,
@@ -51,7 +52,8 @@ pub(crate) struct Cli {
     )]
     pub(crate) instance: String,
     /// Hub URL, or a comma-separated list of the same hub's URLs: the first that answers is used
-    /// until it fails [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
+    /// until it fails [default: the one this instance's hub wrote; for the default instance else
+    /// http://127.0.0.1:7710].
     #[arg(long, global = true, env = "AGENT_FLEET_HUB")]
     pub(crate) hub: Option<String>,
     /// Bearer token file [default: <data dir>/token].

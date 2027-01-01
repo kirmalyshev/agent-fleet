@@ -7066,9 +7066,22 @@ session.
 `agent-fleet instances` lists them.
 
 With neither `--instance` nor `AGENT_FLEET_INSTANCE`, a command run in a herdr pane (`HERDR_SESSION`
-set) uses the instance named after the session when that instance's directory holds a `hub` file;
-otherwise it uses `default`. So the agents of session `web` talk to instance `web` once it has a
-hub, with nothing set in their environment.
+set) uses the instance named after the session when that instance is known on this computer: its
+config directory holds a `fleet.toml`, or its data directory a `hub` file. Otherwise it uses
+`default`. The data directory alone is no sign, for a command with a mistyped name makes one. So the
+agents of session `web` talk to instance `web`, with nothing set in their environment. One
+exception: while `web` has no `hub` file and the `fleet.toml` of `default` names the session `web`,
+its agents are those of `default` and stay there.
+
+Only the default instance has a default hub address. A command of another one that finds no address
+(no `hub` file, no `--hub`, no `AGENT_FLEET_HUB`) stops, sends nothing and spools nothing, also with
+`AGENT_FLEET_HOME` set (#3016): it says that no hub of the fleet has started yet, or, for a name that
+is not known, which names are. A host stops so too; under a service that restarts it, it tries again
+until its hub has written the file. `hub`, `setup`, `init`, `doctor`, `instances`
+and `api schema` go on without one. Hooks then send, spool and say nothing, and still judge a
+command (`hook bash`). `instances`, `tui --all` and the search for the fleet of a repository
+(`hand-in`) leave an instance with no address out. What asks every other instance whose a worktree is
+reads the replica of such a one; with no replica it cannot be read, and every tree stays.
 
 ## Files
 
