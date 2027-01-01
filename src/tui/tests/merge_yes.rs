@@ -161,9 +161,6 @@ async fn on_a_marked_card_the_marked_option_alone_approves() {
     let to = "to prices-lead?";
     for (keys, asked, answer, approves) in [
         ("⏎1", yes.to_string(), "Yes, merge", true),
-        ("⏎A", yes.into(), "Yes, merge", true),
-        // From the list too.
-        ("A", yes.into(), "Yes, merge", true),
         (
             "⏎2",
             format!("Send “Yes, merge — after the release” {to} y send"),
@@ -220,40 +217,38 @@ async fn on_a_marked_card_the_marked_option_alone_approves() {
 
 #[tokio::test]
 async fn a_card_of_two_merges_names_both_and_its_yes_is_of_both() {
-    for key in ["1", "A"] {
-        let hub = Real::new().await;
-        let question = "Merge acme/shop#7 and acme/shop#8?";
-        let options = ["Merge both", "Only the first", "No"];
-        let both = [(7, HEAD), (8, OTHER)];
-        let ask = hub[0].raise(question, &options, options[0], &both).await;
-        let mut app = opened_on(&hub, &ask).await;
-        typed(&mut app, &hub, "⏎2").await;
-        let shown = screen(&app, &hub, SIZES[0]);
-        assert!(
-            shown.contains("Send “Only the first” to prices-lead? y send"),
-            "{shown}"
-        );
-        assert!(!shown.contains("Approve"), "{shown}");
-        typed(&mut app, &hub, &format!("x{key}")).await;
-        let want = "Approve the merges of acme/shop#7 at 01234567 and acme/shop#8 at abcdef01? \
+    let hub = Real::new().await;
+    let question = "Merge acme/shop#7 and acme/shop#8?";
+    let options = ["Merge both", "Only the first", "No"];
+    let both = [(7, HEAD), (8, OTHER)];
+    let ask = hub[0].raise(question, &options, options[0], &both).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎2").await;
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(
+        shown.contains("Send “Only the first” to prices-lead? y send"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Approve"), "{shown}");
+    typed(&mut app, &hub, "x1").await;
+    let want = "Approve the merges of acme/shop#7 at 01234567 and acme/shop#8 at abcdef01? \
                     y approve any other key";
-        let shown = screen(&app, &hub, SIZES[0]);
-        assert!(shown.contains(want), "{shown}");
-        // Where it is not whole on the screen, y sends nothing.
-        screen(&app, &hub, (30, 3));
-        typed(&mut app, &hub, "y").await;
-        assert!(question::job(&app).is_none());
-        screen(&app, &hub, SIZES[0]);
-        typed(&mut app, &hub, "y").await;
-        sent(&mut app, &hub).await;
-        assert_eq!(hub[0].record(&ask).await, Some(("Merge both".into(), true)));
-        let ended = &app.state.asks[&ask];
-        for (pr, head) in both {
-            let about = app
-                .state
-                .merge_about(ended.ask(), question, "acme/shop", pr);
-            assert_eq!(about, Some(crate::state::MergeAbout::One(head.into())));
-        }
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(shown.contains(want), "{shown}");
+    // Where it is not whole on the screen, y sends nothing.
+    screen(&app, &hub, (30, 3));
+    typed(&mut app, &hub, "y").await;
+    assert!(question::job(&app).is_none());
+    screen(&app, &hub, SIZES[0]);
+    typed(&mut app, &hub, "y").await;
+    sent(&mut app, &hub).await;
+    assert_eq!(hub[0].record(&ask).await, Some(("Merge both".into(), true)));
+    let ended = &app.state.asks[&ask];
+    for (pr, head) in both {
+        let about = app
+            .state
+            .merge_about(ended.ask(), question, "acme/shop", pr);
+        assert_eq!(about, Some(crate::state::MergeAbout::One(head.into())));
     }
 }
 
@@ -266,7 +261,7 @@ async fn a_head_that_moved_is_not_what_is_approved() {
         .raise(question, &OPTIONS, OPTIONS[0], &[(7, HEAD)])
         .await;
     let mut app = opened_on(&hub, &ask).await;
-    typed(&mut app, &hub, "⏎A").await;
+    typed(&mut app, &hub, "⏎1").await;
     let moved = serde_json::json!({"type": "pr.state", "data":
         {"repo": "acme/shop", "pr": 7, "state": "open", "head": OTHER}});
     hub[0].post(serde_json::from_value(moved).unwrap()).await;
@@ -303,7 +298,7 @@ async fn a_card_without_the_mark_is_as_it_was() {
         ),
         (
             "Ayes, go⏎",
-            "Approve, and tell prices-lead “yes, go”? y approve",
+            "Approve the merge, and tell prices-lead “yes, go”? y approve",
             "yes, go",
             true,
         ),
@@ -385,10 +380,7 @@ async fn whatever_is_pressed_the_screen_says_what_the_hub_will_have() {
             }
             let asked = screen(&app, &hub, SIZES[0]);
             let says = asked.contains("y approve");
-            assert_eq!(
-                says,
-                asked.contains("Approve the merge") || asked.contains("Approve, and tell")
-            );
+            assert_eq!(says, asked.contains("Approve the merge"));
             typed(&mut app, &hub, "y").await;
             sent(&mut app, &hub).await;
             let (answer, approves) = hub[0].record(&ask).await.unwrap();

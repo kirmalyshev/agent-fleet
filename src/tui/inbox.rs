@@ -1,13 +1,99 @@
 //! The Inbox: what waits for the person, in the board's order and words.
 
 use super::*;
-use crate::state::{Ask, InboxItem, SENT_BACK, SENT_BACK_FOR};
+use crate::state::{Ask, IN_THE_INBOX, InboxItem, SENT_BACK, SENT_BACK_FOR};
 
 pub(super) const BLOCKS: &str = "Blocks work";
 pub(super) const NOT_URGENT: &str = "Not urgent";
 pub(super) const ANSWERED: &str = "Answered";
 pub(super) const APPROVED: &str = "Approved";
 pub(super) const WHY_YOU: &str = "Why you: ";
+pub(super) const PROPOSED: &str = "Proposed by agents";
+
+/// One proposal of work that nobody has decided on.
+pub(super) struct Suggestion {
+    /// Of the row.
+    id: String,
+    name: String,
+    pub(super) by: String,
+    project: String,
+    pub(super) text: String,
+    gain: Option<String>,
+    cost: Option<String>,
+    at: DateTime<Utc>,
+    /// How many more of its project wait, that the Inbox does not show.
+    more: usize,
+}
+
+pub(super) fn suggestions(s: &State) -> Vec<Suggestion> {
+    let waiting = s.waiting_proposals();
+    let (shown, rest) = waiting.split_at(waiting.len().min(IN_THE_INBOX));
+    let more = |project: &str| rest.iter().filter(|(_, p)| p.project == project).count();
+    (shown.iter())
+        .map(|(name, p)| Suggestion {
+            id: format!("proposal {name}"),
+            name: (*name).clone(),
+            by: p.by.clone(),
+            project: p.project.clone(),
+            text: p.text.clone(),
+            gain: p.gain.clone(),
+            cost: p.cost.clone(),
+            at: p.at,
+            more: more(&p.project),
+        })
+        .collect()
+}
+
+impl Suggestion {
+    fn cells(&self, now: DateTime<Utc>, room: usize) -> Row<'static> {
+        Row::new(vec![
+            Cell::from(cut(&flat(&self.text), room)),
+            Cell::from(cut(short(&self.by), 16)),
+            Cell::from(age(now, self.at)),
+            Cell::from(""),
+        ])
+    }
+
+    /// The whole of it, in the board's words.
+    pub(super) fn reading(&self, now: DateTime<Utc>, width: usize) -> Vec<Line<'static>> {
+        let by = format!(
+            "{}, for {}, {} ago",
+            short(&self.by),
+            self.project,
+            age(now, self.at)
+        );
+        let mut l = vec![
+            Line::styled(flat(&self.text), Style::new().bold()),
+            Line::styled(flat(&by), dim()),
+        ];
+        for (name, said) in [("Gain", &self.gain), ("Cost", &self.cost)] {
+            l.extend(said.iter().map(|said| {
+                Line::from(vec![
+                    Span::styled(format!("{name} "), Style::new().bold()),
+                    Span::raw(flat(said)),
+                ])
+            }));
+        }
+        if self.more > 0 {
+            l.push(Line::raw(""));
+            let more = format!("{} more in {}", self.more, self.project);
+            l.push(Line::raw(flat(&more)));
+        }
+        (l.iter()).flat_map(|line| wrap(line, width, 0)).collect()
+    }
+
+    /// It whole over the screen.
+    pub(super) fn whole(&self, now: DateTime<Utc>) -> Output {
+        let lines = self.reading(now, usize::MAX);
+        let line = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect();
+        let lines: Vec<String> = lines.iter().map(line).collect();
+        Output {
+            title: format!("{PROPOSED}: {}", self.name),
+            text: lines.join("\n"),
+            then: None,
+        }
+    }
+}
 
 /// A command line of an ask (#1641) stands out under the machine it is for, and shows what a
 /// reader would not see; any other line is as the asker wrote it.
@@ -38,6 +124,8 @@ pub(super) fn is_open(i: &InboxItem) -> bool {
 pub(super) enum Entry<'a> {
     Question(Box<InboxItem>),
     Goal(&'a GoalAsk),
+    /// It waits for nobody, and is not counted.
+    Proposal(&'a Suggestion),
 }
 
 impl Entry<'_> {
@@ -45,6 +133,7 @@ impl Entry<'_> {
         match self {
             Entry::Question(i) => &i.id,
             Entry::Goal(g) => &g.id,
+            Entry::Proposal(p) => &p.id,
         }
     }
 
@@ -54,6 +143,7 @@ impl Entry<'_> {
             Entry::Question(i) if is_open(i) => "Questions",
             Entry::Question(_) => ANSWERED,
             Entry::Goal(_) => "Goals",
+            Entry::Proposal(_) => PROPOSED,
         }
     }
 }
@@ -71,7 +161,8 @@ pub(super) fn entries_of<'a>(app: &'a App, of: Option<&str>) -> Vec<Entry<'a>> {
     let question = |i| Entry::Question(Box::new(i));
     let all = (open.into_iter().map(question))
         .chain(app.goals.asks.iter().map(Entry::Goal))
-        .chain(answered.into_iter().map(question));
+        .chain(answered.into_iter().map(question))
+        .chain(app.goals.proposals.iter().map(Entry::Proposal));
     let Some(of) = of else {
         return all.collect();
     };
@@ -80,6 +171,7 @@ pub(super) fn entries_of<'a>(app: &'a App, of: Option<&str>) -> Vec<Entry<'a>> {
             goal_of_task(&app.state, i.ask.task.as_deref()).as_deref() == Some(of)
         }
         Entry::Goal(g) => g.goal == of,
+        Entry::Proposal(_) => false,
     })
     .collect()
 }
@@ -288,7 +380,8 @@ pub(super) fn reading(
 pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let items = entries(app);
     // Answered ones stay on the list for a while: with only those, nothing waits.
-    let heading = match items.iter().all(|e| e.group() == ANSWERED) {
+    let quiet = |e: &Entry| matches!(e.group(), ANSWERED | PROPOSED);
+    let heading = match items.iter().all(quiet) {
         true => nothing(app),
         false => "",
     };
@@ -300,6 +393,7 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             let i = match e {
                 Entry::Question(i) => i,
                 Entry::Goal(g) => return g.cells(now, room),
+                Entry::Proposal(p) => return p.cells(now, room),
             };
             // The name over the answered ones says it.
             let word = Some(word(i)).filter(|w| *w != ANSWERED).unwrap_or("");
@@ -323,6 +417,7 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             Entry::Goal(g) => {
                 return g.reading(width as usize, is_named_above(app, width as usize));
             }
+            Entry::Proposal(p) => return p.reading(now, width as usize),
         };
         let mut l = Vec::new();
         // The row has cut it, so it is whole here.

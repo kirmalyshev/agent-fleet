@@ -70,6 +70,14 @@ fn merges(s: &State, mark: &MergeYes) -> String {
     }
 }
 
+/// Whether `A` stands on the card: a merge card to the person that marks no yes, which nothing
+/// else can approve. It goes once `ask` refuses such a card.
+pub(super) fn takes_approval(ask: &Ask) -> bool {
+    ask.addressee.is_none()
+        && ask.merge_yes.is_none()
+        && crate::state::is_merge_approval(ask.rule.as_deref())
+}
+
 /// Where the answer to the open question is.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Step {
@@ -425,12 +433,9 @@ fn read(app: &mut App, code: KeyCode) {
                 ..Answer::picked(text)
             }));
         }
-        KeyCode::Char('A') if can => {
+        KeyCode::Char('A') if can && takes_approval(&o.item.ask) => {
             o.refused = None;
-            o.go(match &o.item.ask.merge_yes {
-                Some(mark) => Move::Pick(Answer::picked(mark.option.clone())),
-                None => Move::Write(For::Approval),
-            });
+            o.go(Move::Write(For::Approval));
         }
         KeyCode::Char(c @ '1'..='9') if can => {
             let at = c as usize - '1' as usize;
@@ -695,7 +700,7 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
                 Some(_) if a.typed.is_some() => {
                     format!("{on}Send “{said}” to {to}? Your words approve no merge.   ")
                 }
-                _ if approves => format!("{on}Approve, and tell {to} “{said}”?   "),
+                _ if approves => format!("{on}Approve the merge, and tell {to} “{said}”?   "),
                 _ => format!("{on}Send “{said}” to {to}?   "),
             };
             let ask = Span::styled(flat(&ask), waits());
@@ -740,7 +745,8 @@ fn keys_of(app: &App, o: &Open, width: usize) -> Line<'static> {
         Step::Asking(_) | Step::Sending(_) => {}
         _ => {
             let can = is_open(&o.item) && o.step == Step::Reading;
-            keys.extend(can.then_some(("A", "approve")));
+            let approve = can && takes_approval(&o.item.ask);
+            keys.extend(approve.then_some(("A", "approve")));
             let held = o.step == Step::Reading && undoable(o).is_some();
             keys.extend(held.then_some(("u", "undo")));
             keys.extend((o.last.get() > 0).then_some(("↑ ↓", "scroll")));

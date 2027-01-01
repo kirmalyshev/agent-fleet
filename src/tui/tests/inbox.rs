@@ -340,12 +340,13 @@ async fn it_opens_on_what_waits_and_says_how_much() {
             "1  Yearly first · the saving is shown next to the price   recommended",
             "For: Visitors see what a plan costs in a year",
             "Enter open and answer",
-            "A approve",
             "? keys",
             "q quit",
         ] {
             assert!(shown.contains(want), "{w}x{h} lacks {want:?}\n{shown}");
         }
+        // The chosen question is no merge card.
+        assert!(!shown.contains("A approve"), "{shown}");
         assert!(
             !shown.contains("alarm") && !shown.contains("demo"),
             "{shown}"
@@ -636,7 +637,9 @@ async fn only_what_is_typed_after_a_approves() {
     assert!(matches!(step(&app), At::Writing(_)), "nothing to ask back");
     keys(&mut app, &hub, "yes, go⏎").await;
     let shown = drawn(&app, &hub, 80, 24);
-    let want = "Approve, and tell prices-lead “yes, go”?   y approve   any other key do not send";
+    // Wrapped at 80 columns, and whole.
+    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    let want = "Approve the merge, and tell prices-lead “yes, go”? y approve any other key: no";
     assert!(shown.contains(want), "{shown}");
     keys(&mut app, &hub, "n").await;
     assert!(drawn(&app, &hub, 80, 24).contains("Approve: yes, go█"));
@@ -680,7 +683,11 @@ async fn words_are_only_ever_in_the_field_they_were_typed_for() {
             "Other — say what",
             "Something else — say what to change",
         ];
-        let two = [PLAN, BUTTON].map(|q| Known::AskRaised(ask(q, &options)));
+        let merge = |q| AskRaised {
+            rule: Some("merge approval".into()),
+            ..ask(q, &options)
+        };
+        let two = [PLAN, BUTTON].map(|q| Known::AskRaised(merge(q)));
         let events = two.map(|body| event("prices-lead", 5, body, None));
         Hub::new(State::fold(&events))
     };
@@ -761,11 +768,16 @@ async fn under_all_the_instance_is_named_where_an_answer_is_asked_back_and_sent(
             busy: vec![],
         })
         .into();
+    let merge = id_of(&app.state, MERGE);
+    assert!(app.choose(Tab::Inbox, &merge));
     keys(&mut app, &hub, "⏎Ayes").await;
     line(&app, "demo: Approve: yes█");
     keys(&mut app, &hub, "⏎").await;
-    line(&app, "demo: Approve, and tell prices-lead “yes”?");
-    keys(&mut app, &hub, "n⎋1").await;
+    line(&app, "demo: Approve the merge, and tell prices-lead “yes”?");
+    keys(&mut app, &hub, "n⎋⎋").await;
+    let plan = id_of(&app.state, PLAN);
+    assert!(app.choose(Tab::Inbox, &plan));
+    keys(&mut app, &hub, "⏎1").await;
     line(&app, "demo: Send “Yearly first” to prices-lead?");
     keys(&mut app, &hub, "y").await;
     line(&app, "demo: Sending to prices-lead …");
@@ -1885,4 +1897,75 @@ async fn a_lost_reply_is_sent_again_as_the_same_press() {
     send(&mut app, &hub).await;
     let presses = hub[0].presses.lock().unwrap();
     assert_eq!(presses[0].id, presses[1].id);
+}
+
+/// `A` is left only on a merge card that marks no yes: nothing else can approve that one.
+#[tokio::test]
+async fn a_stands_only_on_a_merge_card_without_a_marked_yes() {
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "A").await;
+    assert!(app.open.is_none(), "the plan is no merge card");
+    keys(&mut app, &hub, "⏎A").await;
+    assert_eq!(*step(&app), At::Reading);
+    assert!(!drawn(&app, &hub, 80, 24).contains("A approve"));
+    keys(&mut app, &hub, "⎋").await;
+    let merge = id_of(&app.state, MERGE);
+    assert!(app.choose(Tab::Inbox, &merge));
+    assert!(drawn(&app, &hub, 80, 24).contains("A approve"));
+}
+
+/// The newest three proposals stand last in the Inbox and are not counted.
+#[tokio::test]
+async fn proposed_work_stands_last_and_is_not_counted() {
+    let mut log = events();
+    for (n, text) in [
+        "Oldest idea",
+        "Older idea",
+        "Newer idea",
+        "Cache the pages at the edge",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let made = crate::event::ProposalMade {
+            proposal: format!("idea-{n}"),
+            project: "shop".into(),
+            text: (*text).into(),
+            gain: Some("pages open sooner".into()),
+            cost: Some("two days".into()),
+        };
+        let at = 100 - n as i64;
+        log.push(event("prices-lead", at, Known::ProposalMade(made), None));
+    }
+    let hub = Hub::new(with_agents(State::fold(&log)));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 120, 40);
+    assert!(shown.contains(" 1 Inbox 4 "), "{shown}");
+    assert!(shown.contains("4 wait for you"), "{shown}");
+    assert!(shown.contains("Proposed by agents"), "{shown}");
+    assert!(!shown.contains("Oldest idea"), "{shown}");
+    let last = app.ids(Tab::Inbox).pop().unwrap();
+    assert_eq!(last, "proposal idea-1");
+    assert!(app.choose(Tab::Inbox, "proposal idea-3"));
+    for size in SIZES {
+        let shown = drawn(&app, &hub, size.0, size.1);
+        for want in ["Enter read", "o on the board", "p its pane"] {
+            assert!(shown.contains(want), "{want}\n{shown}");
+        }
+    }
+    keys(&mut app, &hub, "⏎").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    for want in [
+        "Proposed by agents: idea-3",
+        "Cache the pages at the edge",
+        "Gain pages open sooner",
+        "Cost two days",
+        "1 more in shop",
+    ] {
+        assert!(shown.contains(want), "{want}\n{shown}");
+    }
+    keys(&mut app, &hub, "⎋gA").await;
+    assert!(app.open.is_none() && app.tab == Tab::Inbox);
+    assert!(hub[0].got().is_empty());
 }

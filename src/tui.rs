@@ -1027,6 +1027,10 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         KeyCode::Enter if app.tab == Tab::Inbox => match entries(app).into_iter().nth(app.at()) {
             Some(Entry::Question(item)) => question::open(app, *item),
             Some(Entry::Goal(_)) => app.say(ANSWER_THERE),
+            Some(Entry::Proposal(p)) => {
+                let whole = p.whole(Utc::now());
+                app.mode = Mode::Output(whole, 0);
+            }
             None => {}
         },
         KeyCode::Enter if matches!(app.tab, Tab::Agents | Tab::Tasks) => {
@@ -1126,14 +1130,14 @@ fn has_failed(app: &App) -> bool {
 async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
-        // Opens the question with the field of its approval.
+        // Opens the question with the field of its approval, where it has one.
         (Tab::Inbox, 'A') => match entries(app).into_iter().nth(at) {
-            Some(Entry::Question(item)) => {
+            Some(Entry::Question(item)) if question::takes_approval(&item.ask) => {
                 question::open(app, *item);
                 question::key(app, KeyCode::Char('A'));
             }
             Some(Entry::Goal(_)) => app.say(ANSWER_THERE),
-            None => {}
+            Some(Entry::Question(_) | Entry::Proposal(_)) | None => {}
         },
         (Tab::Agents, 'm') => {
             if let Some(agent) = app.chosen() {
