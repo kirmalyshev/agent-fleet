@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn a_keep_holds_the_whole_scratch_folder() {
         use std::os::unix::fs::PermissionsExt as _;
-        let none = std::fs::Permissions::from_mode(0);
+        let none = std::fs::Permissions::from_mode(0o0);
         let (kept, plain) = (
             dir("agent:h/s/keeps").unwrap(),
             dir("agent:h/s/none").unwrap(),
