@@ -89,8 +89,6 @@ pub(super) const CLAUDE: Program = Program {
     }),
 };
 
-/// Its native install keeps `…/claude/versions/<x.y.z>`, one executable each, and links
-/// `claude` to one of them. An npm install runs as `node` and tells nothing.
 /// `claude-opus-5-6` is `Opus 5.6`.
 fn model_words(id: &str) -> Option<String> {
     let (family, version) = id.strip_prefix("claude-")?.split_once('-')?;
@@ -104,6 +102,8 @@ fn model_words(id: &str) -> Option<String> {
     })
 }
 
+/// Its native install keeps `…/claude/versions/<x.y.z>`, one executable each, and links
+/// `claude` to one of them. An npm install runs as `node` and tells nothing.
 fn version_of(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let numbered = name

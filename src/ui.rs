@@ -1648,6 +1648,7 @@ mod tests {
         assert_eq!(line(&s), None);
     }
 
+    /// Run by the test below, in a process of its own: `$BROWSER` and the keys are the process's.
     #[test]
     #[ignore = "a part of the_browser_gets_no_key_typed_here"]
     fn opens_a_page() {
