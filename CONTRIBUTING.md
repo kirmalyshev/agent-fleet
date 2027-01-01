@@ -38,6 +38,11 @@ A full `cargo test` then fails in `this_test_binary_was_built_from_this_tree`; a
 A fleet spawn gets this from `.agent-fleet/ready.sh` (`target-dir = "target"` in the tree's
 `.cargo/config.toml`, which also keeps it small); `CARGO_TARGET_DIR` in the environment still wins.
 
+In a run of the tests git starts no upkeep of its own after a commit, a fetch or a merge: nobody
+waits for it, and it can write into a folder a test takes away (#2306). `GIT_CONFIG_SYSTEM` names
+`tests/no-upkeep.gitconfig` for that, on GitHub, in the merge gate and in a tree `ready.sh` set up; a
+test that wants the upkeep says `git config maintenance.auto true` in its clone.
+
 `scripts/lint-agents.sh [head]` flags the mechanical cases of the AGENTS.md rules in your diff against `origin/main` (a new event field without `serde(default, skip_serializing_if)`, a new `Known` variant without its PROTOCOL row, a new signal or delete call site outside the modules that own the proofs, #902) and refuses an added conflict marker in any text file; CI runs it on both platforms. Silence a false positive with `// lint-allow(wire|event|proof): <reason>` on or above the line.
 
 Try a change against a throwaway fleet, never against one you depend on. `./dev` gives each

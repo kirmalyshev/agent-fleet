@@ -615,6 +615,8 @@ mod tests {
         let to = [origin.to_str().unwrap(), clone.to_str().unwrap()];
         run(command(t.path(), &["clone", "-q", to[0], to[1]]));
         for (key, value) in [
+            // The tests have it off (`tests/no-upkeep.gitconfig`).
+            ("maintenance.auto", "true"),
             ("maintenance.strategy", "geometric"),
             ("maintenance.autoDetach", "false"),
             ("user.name", "t"),
