@@ -118,15 +118,62 @@ async fn no_key(host: &Host, pane: &str, typed: bool) -> Option<Brief> {
     }
 }
 
-/// How long a program started with its brief as its first message has to show a turn: no less
-/// than the typed way waits in all.
-const FIRST_TURN_WAIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 150_000 });
+/// How long a spawn waits for the turn of a first message before it leaves the start open, so
+/// the host's other starts go on. A turn is usually proven within a second.
+const OPEN_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 20_000 });
+
+/// From the start: when whoever asked hears that no turn has been seen yet, and when the start
+/// is given up and its pane closed.
+pub(super) const SAY_AFTER: chrono::Duration = chrono::Duration::seconds(150);
+pub(super) const GIVE_UP_AFTER: chrono::Duration = chrono::Duration::minutes(15);
+
+/// The most starts a host leaves open at once; none is begun while it has this many.
+pub(super) const MAX_OPEN: usize = 4;
+
+/// A start whose program runs and has shown no turn yet. Every state but the first two is the
+/// end: the request is answered on the move into it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum LeftOpen {
+    /// Nothing said yet.
+    Quiet,
+    /// Whoever asked knows that no turn has been seen.
+    Said,
+    Taken,
+    /// The program ended, or stands at the dialog named.
+    Ended(Option<&'static str>),
+    GivenUp,
+}
+
+/// What one look at an open start found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Look {
+    TurnBegan,
+    Gone,
+    Dialog(&'static str),
+    SayTime,
+    TimeUp,
+}
+
+impl LeftOpen {
+    /// The one table of moves. A pair it does not list is refused.
+    pub(super) fn next(self, look: Look) -> Option<Self> {
+        use LeftOpen as S;
+        match (self, look) {
+            (S::Quiet | S::Said, Look::TurnBegan) => Some(S::Taken),
+            (S::Quiet | S::Said, Look::Gone) => Some(S::Ended(None)),
+            (S::Quiet | S::Said, Look::Dialog(cause)) => Some(S::Ended(Some(cause))),
+            (S::Quiet, Look::SayTime) => Some(S::Said),
+            (S::Quiet | S::Said, Look::TimeUp) => Some(S::GivenUp),
+            _ => None,
+        }
+    }
+}
 
 /// Did the turn of `r`'s first message begin (#3290)? Proof is the program's own report of the
 /// prompt, the line in its session file, or the agent seen `working`: `done` and `idle` are
 /// also what a program shows that never started one, and `blocked` what a dialog before any
 /// turn shows.
-async fn turn_began(
+pub(super) async fn turn_began(
     host: &Host,
     r: &SpawnRequested,
     kind: &str,
@@ -152,7 +199,7 @@ pub(super) async fn first_message_taken(
     session: Option<&Watch>,
 ) -> Result<Brief> {
     let sock = &host.cfg.mux;
-    let deadline = tokio::time::Instant::now() + FIRST_TURN_WAIT;
+    let deadline = tokio::time::Instant::now() + OPEN_AFTER;
     let not_taken = loop {
         // Asked at every look: a session file holds the line within a second of the turn's start.
         if turn_began(host, r, kind, since, session).await {

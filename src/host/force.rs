@@ -749,7 +749,15 @@ mod tests {
                 }),
             }
             let state = host.view().unwrap().state.clone();
-            crate::spawn::execute(&host, &id, &sp, &state, busy(&host)).await;
+            crate::spawn::execute(
+                &host,
+                &id,
+                &sp,
+                &state,
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
             let calls = stub.calls();
             assert_eq!(
                 calls.contains(&"agent.start".to_string()),
