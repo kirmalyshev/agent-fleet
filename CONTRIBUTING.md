@@ -616,9 +616,10 @@ what they run: `mac-unit` the program's unit tests, `mac-rest` every test of `te
 check and the Homebrew formula. `build-macos` is their sum, the one name to ask for. Every step
 has its own timeout; a cache step that hits its timeout leaves a cold build, not a failed job. The
 macOS jobs have no separate build step because `cargo test` already compiles what it runs;
-`mac-rest` alone saves their cache. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
-beside the crate's own; the few it names run in `setup-e2e` instead (`ci-test.sh elsewhere`). Both
-runs get an empty `TMPDIR` that must be empty afterwards: a test takes away what
+`mac-rest` alone saves their cache. On Linux the job `test` builds every test binary and runs
+those of the crate's own (`scripts/ci-test.sh bins`); those of `tests/` run in `test-files`
+(`ci-test.sh files`), the few it names in `setup-e2e` (`ci-test.sh elsewhere`), and `web` counts
+both. Each run gets an empty `TMPDIR` that must be empty afterwards: a test takes away what
 it makes, also when it fails. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
 which also downloads the pinned toolchain meanwhile); a pull request restores it. `main` restores
 only a cache of the same `Cargo.toml` and `Cargo.lock`, so that it saves no old results beside new
@@ -640,7 +641,7 @@ the push, or start the Phone app workflow by hand on the branch. So a commit of 
 run of its own. Nothing releases the phone app today. Whatever does one day needs `ios` green on the
 very commit it releases: it starts a run there and waits for it, never taking a neighbour's.
 
-On a pull request the `test` job, and `setup-e2e` for the tests it runs, also fail when a test prints that it has been running for over 60 seconds.
+On a pull request the jobs `test`, `test-files` and `setup-e2e` also fail when a test prints that it has been running for over 60 seconds.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said. A job no machine took is tried once on the other Mac (`macos-15`,

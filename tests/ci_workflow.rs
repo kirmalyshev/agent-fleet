@@ -280,6 +280,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         "web-shard",
         "host-install",
         "setup-e2e",
+        "test-files",
         "binary",
     ];
     let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
@@ -572,7 +573,8 @@ fn the_required_rust_jobs_run_on_every_pr() {
         );
     }
     assert!(job(&text, "clippy").contains("cargo clippy --all-targets -- -D warnings\n"));
-    assert!(job(&text, "test").contains("run: scripts/ci-test.sh\n"));
+    assert!(job(&text, "test").contains("run: scripts/ci-test.sh bins\n"));
+    assert!(job(&text, "test-files").contains("run: scripts/ci-test.sh files\n"));
     assert!(
         job(&text, "test")
             .contains("run: find target/debug -type f -executable -size +50M -delete\n"),
@@ -582,10 +584,10 @@ fn the_required_rust_jobs_run_on_every_pr() {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
             .unwrap();
     for part in [
-        "cargo test --no-fail-fast $tests >\"$log\" 2>&1 &\n",
-        "first=--bins\n",
-        "{ if cargo test --no-fail-fast $first 2>&1; then echo ok >\"$passed\"; fi; } |",
-        "wait \"$others\" || failed=1\n",
+        "run=--bins\n",
+        "for f in tests/*.rs; do\n",
+        "cargo test --no-fail-fast $run >\"$log\" 2>&1 &\n",
+        "wait \"$tests\" || failed=1\n",
         "exit \"$failed\"\n",
     ] {
         assert!(script.contains(part), "ci-test.sh lacks {part}");
@@ -604,13 +606,11 @@ fn the_required_rust_jobs_run_on_every_pr() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
-    // `cargo` says `bins` for the crate's tests and `others` for those of tests/.
     // `chmod` is what the script's `chmod` does; none keeps the machine's.
-    let run_with = |event: &str, bins: &str, others: &str, chmod: Option<&str>, mode: &str| {
+    let run_with = |event: &str, tests: &str, chmod: Option<&str>, mode: &str| {
         let dir = tempfile::tempdir().unwrap();
-        let cargo = format!(
-            "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test \"*) {others} ;;\nesac\n"
-        );
+        // `cargo` runs `tests` where the script runs them, and builds in silence.
+        let cargo = format!("#!/bin/sh\ncase \"$*\" in\n*--no-run) ;;\n*) {tests} ;;\nesac\n");
         // A child writes it: a descriptor held here would be shared by another test's fork.
         let written = Command::new("sh")
             .args([
@@ -631,6 +631,7 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         let out = Command::new("sh")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
             .arg(mode)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
             .env("PATH", format!("{}:{path}", dir.path().display()))
             .env("GITHUB_EVENT_NAME", event)
             .output()
@@ -640,42 +641,37 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
     };
-    let run_on = |event: &str, bins: &str, others: &str| run_with(event, bins, others, None, "");
-    let run = |bins: &str, others: &str| run_on("pull_request", bins, others);
+    let run_on = |event: &str, tests: &str| run_with(event, tests, None, "bins");
+    let run = |tests: &str| run_on("pull_request", tests);
     let fine = "echo 'test a::quick ... ok'";
     let slow = "echo 'test a::waits has been running for over 60 seconds'";
-    assert!(run(fine, fine).0);
+    assert!(run(fine).0);
     // A clean-up that fails, as when a process removes a file just then, is no red run.
-    let failing = run_with("pull_request", fine, fine, Some("/bin/false"), "");
+    let failing = run_with("pull_request", fine, Some("/bin/false"), "bins");
     assert!(failing.0, "{}", failing.1);
-    for (bins, others) in [(slow, fine), (fine, slow)] {
-        let (ok, said) = run(bins, others);
-        assert!(!ok, "{said}");
-        assert!(
-            said.contains("::error::a::waits ran for over 60 s. Find"),
-            "{said}"
-        );
-    }
-    assert!(run_on("push", slow, fine).0, "a push is not red for it");
-    assert!(!run_on("push", "exit 101", fine).0);
-    assert!(!run("exit 101", fine).0);
+    let (ok, said) = run(slow);
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains("::error::a::waits ran for over 60 s. Find"),
+        "{said}"
+    );
+    assert!(run_on("push", slow).0, "a push is not red for it");
+    assert!(!run_on("push", "exit 101").0);
+    assert!(!run("exit 101").0);
     // Killed in the middle of a line, as for want of memory.
-    assert!(!run("printf 'test a::half'; exit 137", fine).0);
-    assert!(!run(fine, "exit 101").0);
-    // #2306: what a test leaves in its TMPDIR is red, from either run, and is named.
+    assert!(!run("printf 'test a::half'; exit 137").0);
+    // #2306: what a test leaves in its TMPDIR is red, and is named.
     let leaves = "mkdir \"$TMPDIR/left-by-a-test\"";
-    for (bins, others) in [(leaves, fine), (fine, leaves)] {
-        let (ok, said) = run(bins, others);
-        assert!(!ok && said.contains("::error::the tests left"), "{said}");
-        assert!(said.contains("left-by-a-test"), "{said}");
-        // Named, and not red: a red `main` holds every merge.
-        let (ok, said) = run_on("push", bins, others);
-        assert!(ok && said.contains("::warning::the tests left"), "{said}");
-        assert!(said.contains("left-by-a-test"), "{said}");
-    }
+    let (ok, said) = run(leaves);
+    assert!(!ok && said.contains("::error::the tests left"), "{said}");
+    assert!(said.contains("left-by-a-test"), "{said}");
+    // Named, and not red: a red `main` holds every merge.
+    let (ok, said) = run_on("push", leaves);
+    assert!(ok && said.contains("::warning::the tests left"), "{said}");
+    assert!(said.contains("left-by-a-test"), "{said}");
     // Each is listed with when it changed and, 3 deep, what it holds: names and sizes.
     let deep = "mkdir -p \"$TMPDIR/a/b/c/d/e\" \"$TMPDIR/z\" && printf secret >\"$TMPDIR/a/b/f\"";
-    let (_, said) = run(deep, fine);
+    let (_, said) = run(deep);
     let listed: Vec<Vec<&str>> = said
         .lines()
         .skip_while(|l| !l.starts_with("::error::the tests left"))
@@ -699,34 +695,34 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
     // A folder full of files hides no other leftover, and the list is bounded.
     let many =
         "mkdir \"$TMPDIR/a\" \"$TMPDIR/z\" && for i in $(seq 100); do : >\"$TMPDIR/a/$i\"; done";
-    let (_, said) = run(many, fine);
+    let (_, said) = run(many);
     assert!(said.lines().any(|l| l.ends_with(" z")), "{said}");
-    // A leftover's line starts with its date and time; a line of the run of tests/ with the time
-    // alone, which also starts with "20" from 20:00 to 20:59.
     let dated = |l: &&str| l.split(' ').next().is_some_and(|t| t.len() == 20);
     assert_eq!(said.lines().filter(dated).count(), 40, "{said}");
-    // A line of the run of tests/ says when it was written, not when it was printed.
-    let two = "echo 'test a::one ... ok'; sleep 2; echo 'test a::two ... ok'";
-    let (_, said) = run("sleep 3", two);
-    let at = |test: &str| {
-        let line = said
-            .lines()
-            .find(|l| l.ends_with(&format!("test {test} ... ok")));
-        let time = line.and_then(|l| l.split(' ').next()).unwrap_or_default();
-        assert!(time.len() == 9 && time.ends_with('Z'), "{said}");
-        time.to_string()
-    };
-    assert_ne!(at("a::one"), at("a::two"), "{said}");
     // A process a test leaves holds no part of the script.
     let from = std::time::Instant::now();
-    assert!(run(fine, "sleep 30 & echo done").0);
+    assert!(run("sleep 30 & echo done").0);
     assert!(from.elapsed().as_secs() < 20, "{:?}", from.elapsed());
-    // What runs in `setup-e2e` is under the same checks.
-    for red in ["exit 101", slow, leaves] {
-        let (ok, said) = run_with("pull_request", fine, red, None, "elsewhere");
-        assert!(!ok, "{said}");
+    // Each part runs its own: `files` every file of tests/ but those of `elsewhere`.
+    let named = "echo \"$*\"";
+    let (_, files) = run_with("pull_request", named, None, "files");
+    let (_, elsewhere) = run_with("pull_request", named, None, "elsewhere");
+    assert!(files.contains("--test ci_workflow") && !files.contains("--bins"));
+    for t in ["dev_clean", "setup_tmux_again"] {
+        let flag = format!("--test {t}");
+        assert!(elsewhere.contains(&flag) && !files.contains(&flag), "{t}");
     }
-    assert!(run_with("pull_request", "exit 101", fine, None, "elsewhere").0);
+    // What runs in the other parts is under the same checks.
+    for mode in ["files", "elsewhere"] {
+        for red in ["exit 101", slow, leaves] {
+            let (ok, said) = run_with("pull_request", red, None, mode);
+            assert!(!ok, "{said}");
+        }
+    }
+    assert!(
+        !run_with("pull_request", fine, None, "").0,
+        "a part is named"
+    );
 }
 
 /// #2916: one part writes the Mac cache, the other only reads it.
@@ -845,22 +841,23 @@ fn a_rust_cache_over_its_limit_is_named_and_main_does_not_save_it_again() {
     assert_eq!(restored("1", "false"), (true, true), "a PR saves nothing");
 }
 
-/// #1563: `web` is a sum as `build` is, of the shards and the job that tests against the hub.
+/// #1563: `web` is a sum as `build` is, of the shards, the jobs that test against the program and
+/// the tests of tests/.
 #[test]
 fn web_passes_only_when_every_part_succeeded() {
     let text = workflow();
     let web = job(&text, "web");
     for line in [
-        "    needs: [web-shard, host-install, setup-e2e]\n",
+        "    needs: [web-shard, host-install, setup-e2e, test-files]\n",
         "    if: ${{ !cancelled() }}\n",
         "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
-        "        [ \"$RESULTS\" = \"success success success\" ]\n",
+        "        [ \"$RESULTS\" = \"success success success success\" ]\n",
     ] {
         assert!(web.contains(line), "{line}");
     }
     // `publish` asks each part itself (the list above), so that it waits for no machine of `web`'s.
     let publish = job(&text, "publish");
-    for part in ["web-shard", "host-install", "setup-e2e"] {
+    for part in ["web-shard", "host-install", "setup-e2e", "test-files"] {
         let asked = format!("      needs.{part}.result == 'success' &&\n");
         assert!(publish.contains(&asked), "{asked}");
     }
@@ -1469,7 +1466,7 @@ fn only_the_jobs_of_the_test_cache_optimise_the_dependencies() {
     assert!(job(&text, "test").contains(
         "uses: ./.github/actions/rust-cache\n      with:\n        config: .github/cargo-test.toml\n"
     ));
-    assert_eq!(text.matches("config: .github/").count(), 2);
+    assert_eq!(text.matches("config: .github/").count(), 3);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = std::fs::read_to_string(root.join(".github/cargo-test.toml")).unwrap();
     assert!(config.contains("[profile.dev.package.\"*\"]\nopt-level = 2\n"));

@@ -86,9 +86,7 @@ jobs:
         # Most tests wait, not compute: 4 at a time (the runner's cores) took 115 s, 32 take
         # 40 (#1563).
         RUST_TEST_THREADS: "32"
-        # `tests/two_hosts.rs` starts six real agents and takes 34 s: on main only (#1643).
-        AGENT_FLEET_SKIP_TWO_HOSTS: ${{ github.event_name == 'pull_request' && '1' || '' }}
-      run: scripts/ci-test.sh
+      run: scripts/ci-test.sh bins
     # The same live tests on a newer tmux than the distribution's: from 3.7 it changes what a
     # paste brings, and 3.8a refuses keys past a read-only client (#1867). Built once, then
     # cached: about 10 s to build, plus the headers.
@@ -120,6 +118,34 @@ jobs:
       if: github.event_name == 'push'
       timeout-minutes: 1
       run: find target/debug -type f -executable -size +50M -delete
+
+  # The tests of tests/, beside `test` on a machine of their own (#1563): they build the program
+  # and not its unit tests. It restores the cache of `test` and saves none. Of the required checks,
+  # `web` is the one that sums up, so it counts this.
+  test-files:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: ./.github/actions/rust-cache
+      with:
+        of: test
+        config: .github/cargo-test.toml
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Install tmux
+      timeout-minutes: 5
+      run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+    - name: Run the tests of tests/
+      timeout-minutes: 20
+      env:
+        AGENT_FLEET_REQUIRE_TMUX: "1"
+        # As in `test`.
+        RUST_TEST_THREADS: "32"
+        # `tests/two_hosts.rs` starts six real agents and takes 34 s: on main only (#1643).
+        AGENT_FLEET_SKIP_TWO_HOSTS: ${{ github.event_name == 'pull_request' && '1' || '' }}
+      run: scripts/ci-test.sh files
 
   # The Mac, in two parts that each build only what they run (#2916): the program with its unit
   # tests here, the program and the tests of tests/ in `mac-rest`. `build-macos` below sums them.
@@ -393,7 +419,7 @@ jobs:
   # One check for the web tests: it passes only when each part did; a skipped job would count as
   # success.
   web:
-    needs: [web-shard, host-install, setup-e2e]
+    needs: [web-shard, host-install, setup-e2e, test-files]
     # Not `always()`: in a run a newer push ended, this waited for a machine all the same, and the
     # new run stood pending without a job until then. A part that failed or was skipped still runs it.
     if: ${{ !cancelled() }}
@@ -406,7 +432,7 @@ jobs:
         RESULTS: ${{ join(needs.*.result, ' ') }}
       run: |
         echo "$RESULTS"
-        [ "$RESULTS" = "success success success" ]
+        [ "$RESULTS" = "success success success success" ]
 
   # `host-install` and `host-launch` for real, with the runner's passwordless sudo (#547): the
   # root path no unit test can run. Linux only; macOS runs its check in `mac-rest`.
@@ -580,8 +606,9 @@ jobs:
       needs.web-shard.result == 'success' &&
       needs.host-install.result == 'success' &&
       needs.setup-e2e.result == 'success' &&
+      needs.test-files.result == 'success' &&
       needs.binary.result == 'success'
-    needs: [clippy, test, web-shard, host-install, setup-e2e, binary]
+    needs: [clippy, test, web-shard, host-install, setup-e2e, test-files, binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -656,8 +683,9 @@ jobs:
       needs.web-shard.result == 'success' &&
       needs.host-install.result == 'success' &&
       needs.setup-e2e.result == 'success' &&
+      needs.test-files.result == 'success' &&
       needs.binary.result == 'success'
-    needs: [clippy, test, build-macos, web-shard, host-install, setup-e2e, binary]
+    needs: [clippy, test, build-macos, web-shard, host-install, setup-e2e, test-files, binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -731,7 +759,7 @@ jobs:
   # fail main. The Mac's cache of this run may still be in the making: the next run counts it.
   prune-caches:
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [clippy, test, host-install]
+    needs: [clippy, test, test-files, host-install]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true

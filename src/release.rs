@@ -14,9 +14,10 @@ const SEEN: &str = "200";
 const MERGED: &str = "500";
 /// The jobs of rust.yml that must have passed, and the Mac ones that must not have failed. A test
 /// reads the file, so that a new job is put here or said to be unjudged.
-const LINUX: [&str; 8] = [
+const LINUX: [&str; 9] = [
     "clippy",
     "test",
+    "test-files",
     "web-shard",
     "web",
     "web-webkit",
