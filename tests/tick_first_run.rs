@@ -25,11 +25,9 @@ fn tick(t: &Path) -> String {
 }
 
 fn tick_with(t: &Path, more: &[&str]) -> String {
-    let out = common::agent_fleet()
+    let out = common::agent_fleet_clear()
         .args(["coordinator", "tick", "--hub", "http://127.0.0.1:1"])
         .args(more)
-        .env_clear()
-        .env("PATH", common::closed_path())
         .env("HOME", t)
         .env("AGENT_FLEET_HOME", t.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))

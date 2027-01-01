@@ -110,9 +110,8 @@ impl Fleet {
 
     /// `agent-fleet` as `host` runs it: nothing of the caller's environment or folder reaches it.
     fn command(&self, host: &str) -> Command {
-        let mut cmd = common::agent_fleet();
-        cmd.env_clear()
-            .envs(self.env(host))
+        let mut cmd = common::agent_fleet_clear();
+        cmd.envs(self.env(host))
             .current_dir(self.dir.path())
             .args(["--instance", &self.instance(host)]);
         cmd

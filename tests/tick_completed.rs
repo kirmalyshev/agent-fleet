@@ -6,11 +6,9 @@ use std::path::Path;
 
 /// A tick against a hub nobody listens on: it reads the local replica, or fails without one.
 fn tick(t: &Path, args: &[&str]) -> bool {
-    common::agent_fleet()
+    common::agent_fleet_clear()
         .args(["coordinator", "tick", "--hub", "http://127.0.0.1:1"])
         .args(args)
-        .env_clear()
-        .env("PATH", common::closed_path())
         .env("HOME", t)
         .env("AGENT_FLEET_HOME", t.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))

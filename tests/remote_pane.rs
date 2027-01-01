@@ -154,9 +154,8 @@ impl Fleet {
     }
 
     fn command(&self, who: &str) -> Command {
-        let mut cmd = common::agent_fleet();
-        cmd.env_clear()
-            .envs(self.env(who))
+        let mut cmd = common::agent_fleet_clear();
+        cmd.envs(self.env(who))
             .current_dir(self.dir.path())
             .args(["--instance", &self.instance(who)]);
         cmd

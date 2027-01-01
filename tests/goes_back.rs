@@ -35,10 +35,8 @@ fn apply_in_a_runner_takes_the_keys_out_and_keeps_the_old_file() {
     std::fs::write(&file, before).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let run = || {
-        let out = common::agent_fleet()
+        let out = common::agent_fleet_clear()
             .args(["prepare-downgrade", "--apply"])
-            .env_clear()
-            .env("PATH", common::closed_path())
             .env("HOME", dir.path())
             .env("AGENT_FLEET_HOME", dir.path().join("data"))
             .env("AGENT_FLEET_CONFIG_DIR", &cfg)

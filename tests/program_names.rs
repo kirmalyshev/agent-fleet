@@ -150,7 +150,7 @@ fn the_built_program_is_started_on_a_closed_path_alone() {
         concat!("var(\"", "PATH\")").into(),
         concat!("\"PATH\", \"", "/usr/bin").into(),
     ];
-    let runs = |text: &str| text.contains(built) || text.contains("common::agent_fleet()");
+    let runs = |text: &str| text.contains(built) || text.contains("common::agent_fleet");
     for (file, text) in &files {
         if !runs(text) || file.starts_with("common") || file == "program_names" {
             continue;
@@ -160,6 +160,16 @@ fn the_built_program_is_started_on_a_closed_path_alone() {
                 !text.contains(way.as_str()),
                 "tests/{file}: `{way}`: start the program by `common::agent_fleet()`, and give a \
                  PATH by `common::path_without_agents` or `common::closed_path`"
+            );
+        }
+        // With no PATH at all the system looks in folders of its own, `/usr/bin` among them.
+        for after in text.split(".env_clear()").skip(1) {
+            let next = after.trim_start();
+            assert!(
+                next.starts_with(".env(\"PATH\", ") || next.starts_with(".envs(self.env("),
+                "tests/{file}: `env_clear()` takes the closed PATH away: start the program by \
+                 `common::agent_fleet_clear()`, or give a PATH right after it. Here stands: {}",
+                next.lines().next().unwrap_or_default()
             );
         }
     }

@@ -41,10 +41,8 @@ struct Fleet {
 }
 
 fn program(home: &Path) -> Command {
-    let mut c = common::agent_fleet();
-    c.env_clear()
-        .env("PATH", common::closed_path())
-        .env("HOME", home)
+    let mut c = common::agent_fleet_clear();
+    c.env("HOME", home)
         .env("AGENT_FLEET_HOME", home.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", home.join("cfg"));
     c

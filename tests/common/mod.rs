@@ -33,6 +33,14 @@ pub fn agent_fleet() -> Command {
     c
 }
 
+/// [`agent_fleet`] with nothing else of the caller's environment.
+#[allow(dead_code)] // Not every test binary runs the program.
+pub fn agent_fleet_clear() -> Command {
+    let mut c = agent_fleet();
+    c.env_clear().env("PATH", closed_path());
+    c
+}
+
 /// The system's tools a test may find. An agent program may be installed beside them, and no
 /// test may start a real one: a stand-in comes before them by [`path_without_agents`].
 const TOOLS: &str = "awk base64 basename bash cargo cat chmod cmp cp curl cut date df diff dirname du echo env \
@@ -58,13 +66,11 @@ pub fn closed_path() -> std::ffi::OsString {
             if link.exists() {
                 continue;
             }
-            // One left by a tool that moved since.
-            let _ = std::fs::remove_file(&link);
-            match std::os::unix::fs::symlink(file, &link) {
-                // Another test binary made it just now.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                made => made.unwrap(),
-            }
+            // Under a name of its own first: the tests of another file may use the folder now, and
+            // the rename leaves no moment without the tool.
+            let own = tools.join(format!("{tool}.{}", std::process::id()));
+            std::os::unix::fs::symlink(file, &own).unwrap();
+            std::fs::rename(&own, &link).unwrap();
         }
         tools.into_os_string()
     });

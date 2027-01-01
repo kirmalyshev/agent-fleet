@@ -227,11 +227,8 @@ impl Fleet {
     }
 
     fn command(&self) -> Command {
-        let mut c = common::agent_fleet();
-        c.env_clear()
-            .env("PATH", common::closed_path())
-            .envs(self.env())
-            .current_dir(self.at());
+        let mut c = common::agent_fleet_clear();
+        c.envs(self.env()).current_dir(self.at());
         c
     }
 

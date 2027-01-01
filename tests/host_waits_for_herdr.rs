@@ -19,10 +19,8 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let at = |p: &str| dir.path().join(p);
     let command = || {
-        let mut c = common::agent_fleet();
-        c.env_clear()
-            .env("PATH", common::closed_path())
-            .env("HOME", at("h"))
+        let mut c = common::agent_fleet_clear();
+        c.env("HOME", at("h"))
             .env("AGENT_FLEET_CONFIG_DIR", at("cfg"))
             .env("AGENT_FLEET_HOME", at("data"))
             .current_dir(dir.path());

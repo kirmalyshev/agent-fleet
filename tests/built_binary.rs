@@ -3241,11 +3241,9 @@ fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
     std::fs::create_dir(&config).unwrap();
     let sock = t.path().join("no-herdr.sock");
     let host = |args: &[&str]| {
-        let mut c = common::agent_fleet();
+        let mut c = common::agent_fleet_clear();
         c.args(["host", "--session", "s"])
             .args(args)
-            .env_clear()
-            .env("PATH", common::closed_path())
             .env("HOME", t.path())
             .env("AGENT_FLEET_HOME", t.path().join("data"))
             .env("AGENT_FLEET_CONFIG_DIR", &config)
@@ -3799,9 +3797,8 @@ fn a_chats_shell_with_a_panes_mark_writes_as_nobody() {
     std::fs::write(home.path().join("taken-chats.json"), chat.to_string()).unwrap();
     std::fs::write(home.path().join("token"), "t\n").unwrap();
     let ask = |thread: &str, named: bool, args: &[&str]| {
-        let mut cmd = common::agent_fleet();
+        let mut cmd = common::agent_fleet_clear();
         cmd.args(args)
-            .env_clear()
             .env("HOME", home.path())
             .env("AGENT_FLEET_HOME", home.path())
             .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
@@ -3842,10 +3839,9 @@ fn in_taken_chat(home: &Path, marked: bool, args: &[&str], stdin: &str) -> Outpu
         "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
     std::fs::write(home.join("taken-chats.json"), chat.to_string()).unwrap();
     std::fs::write(home.join("token"), "t\n").unwrap();
-    let mut cmd = common::agent_fleet();
+    let mut cmd = common::agent_fleet_clear();
     cmd.args(args)
         .current_dir(home)
-        .env_clear()
         .env("HOME", home)
         .env("AGENT_FLEET_HOME", home)
         .env(

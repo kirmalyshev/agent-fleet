@@ -29,11 +29,9 @@ fn doctor_asks_gh_nothing_about_a_onedev_repository() {
     let log = t.join("asked");
     let gh = format!("#!/bin/sh\necho \"$*\" >> '{}'\necho '[]'\n", log.display());
     common::write_script(&t.join("gh"), &gh);
-    let out = common::agent_fleet()
+    let out = common::agent_fleet_clear()
         .args(["doctor", "--apply", "--hub", "http://127.0.0.1:1"])
         .current_dir(t.join("cfg"))
-        .env_clear()
-        .env("PATH", common::closed_path())
         .env("HOME", t)
         .env("AGENT_FLEET_HOME", t.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))

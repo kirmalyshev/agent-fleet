@@ -27,10 +27,8 @@ fn a_refused_tick_by_hand_fails_by_name_and_did_not_complete() {
         std::fs::create_dir(t.join(sub)).unwrap();
     }
     let command = |data: &str| {
-        let mut c = common::agent_fleet();
-        c.env_clear()
-            .env("PATH", common::closed_path())
-            .closed_home(t)
+        let mut c = common::agent_fleet_clear();
+        c.closed_home(t)
             .env("AGENT_FLEET_HOME", t.join(data))
             .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))
             .env("AGENT_FLEET_GH", t.join("gh"))
