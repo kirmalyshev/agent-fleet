@@ -3756,7 +3756,7 @@ is back on the pane's own proof (the right program, that session, the fleet's se
 pane), never on the search. A start that typed nothing is held for 5 minutes. After three starts of an agent that each ended before it had run 30 minutes, it is given up; a
 start that typed nothing is none of them. Once up, an agent gets its still unowned open tasks and its open blockers back (one the hub
 refuses is said once and not sent again), and one `BACK` if it has a task it can
-go on with and no unread tell that still rings; the others stand quietly. A `BACK` is a tell of the host
+go on with, whatever unread tells it has; the others stand quietly. A `BACK` is a tell of the host
 that rings at once, unlike its `INFO`, and only once (#2548). Leads get one message a pass naming who
 is not brought back and why, once each. If neither the coordinator nor a lead of those agents is
 up, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and withdraws it once no entry
