@@ -8245,7 +8245,7 @@ mod tests {
         }
         let shut = base.join("sess/locked/shut");
         std::fs::create_dir_all(&shut).unwrap();
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o0)).unwrap();
         let got = floor_candidates(None, Some(&base), &[], &[]);
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
         let got: Vec<_> = got.into_iter().map(|c| c.path).collect();
@@ -8269,7 +8269,7 @@ mod tests {
         }
         std::fs::write(top.join("keep"), "").unwrap();
         std::fs::write(locked.join("claude-1/keep"), "").unwrap();
-        let none = std::fs::Permissions::from_mode(0);
+        let none = std::fs::Permissions::from_mode(0o0);
         std::fs::set_permissions(locked.join("claude-1"), none.clone()).unwrap();
         // Its own locked folders are opened first: one alone holds nothing back.
         std::fs::create_dir(plain.join("shut")).unwrap();

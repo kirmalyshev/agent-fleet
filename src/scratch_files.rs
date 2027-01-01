@@ -110,7 +110,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         put(d.path(), "shut/f");
         let shut = d.path().join("shut");
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o0)).unwrap();
         let read = std::fs::read_dir(&shut).is_ok();
         let (below, itself) = (keep_of(d.path()), keep_of(&shut));
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
