@@ -8458,6 +8458,7 @@ console.log("ok");
                 started: None,
                 by: "agent:h/s/up".into(),
                 since: now,
+                woken: None,
             },
         );
         h.state.asks.insert(

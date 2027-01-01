@@ -7718,6 +7718,7 @@ profile = "devin"
                 started: None,
                 by: "agent:h/s/x".into(),
                 since: Utc::now(),
+                woken: None,
             },
         );
         assert_eq!(check_twice(&host, &s).await.kind, StuckCause::Held);

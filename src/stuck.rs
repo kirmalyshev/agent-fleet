@@ -4855,6 +4855,7 @@ profile = "work"
                 started: None,
                 by: "agent:h/s/x".into(),
                 since: now,
+                woken: None,
             },
         );
         let detected = Some(Cause::simple(StuckCause::Error, "e"));
@@ -5037,6 +5038,7 @@ profile = "work"
                 started: None,
                 by: "agent:h/s/lead".into(),
                 since: now,
+                woken: None,
             },
         );
         let said = |a: &Agent, c: Option<Cause>, at: DateTime<Utc>| {
@@ -5926,6 +5928,7 @@ profile = "work"
                     started: None,
                     by: "agent:h/s/lead".into(),
                     since: now,
+                    woken: None,
                 },
             );
         }

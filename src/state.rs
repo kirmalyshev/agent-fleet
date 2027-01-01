@@ -1813,6 +1813,10 @@ impl State {
     /// A host's `IDLE`/`HELD`/`UNMANAGED`. Refused for an agent that is not up, and an idle
     /// ring also for one that works or has worked since the host decided (`re`: the stretch).
     fn host_ring(&mut self, d: &MsgSent, id: &str, re: Option<&str>, ts: DateTime<Utc>) {
+        // Before the guards below: the `WAKE` was sent, whatever the agent does by now.
+        if d.kind == "WAKE" && !d.text.starts_with(IDLE_WITH) {
+            self.woke(&d.reference, ts);
+        }
         let Some(a) = self.agents.get(&d.reference) else {
             return;
         };
