@@ -63,6 +63,7 @@ pub(super) const PROGRAM: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking {
         levels: &[&["--permission-mode", "auto"]],
         signalled: false,

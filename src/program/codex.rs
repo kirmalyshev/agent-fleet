@@ -73,6 +73,7 @@ pub(super) const CODEX: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: Some(model_words),
     asking: super::Asking {
         levels: &[
             &["--approve-for-me"],
@@ -95,6 +96,19 @@ pub(super) const LINES: Lines = Lines {
     context_full: |l| codex_context_pct(l).is_some_and(|p| p <= 10.0),
     ..USUAL
 };
+
+/// `gpt-6.1-sol` is `GPT-6.1 Sol`.
+fn model_words(id: &str) -> Option<String> {
+    let mut parts = id.strip_prefix("gpt-")?.split('-');
+    let version = parts.next()?;
+    version.starts_with(|c: char| c.is_ascii_digit()).then(|| {
+        parts.fold(format!("GPT-{version}"), |out, word| {
+            let mut chars = word.chars();
+            let first = chars.next().map(|c| c.to_ascii_uppercase());
+            out + " " + &first.into_iter().chain(chars).collect::<String>()
+        })
+    })
+}
 
 /// Its box has no rule around it: it ends at the first blank line.
 fn typed(ansi: &str) -> Option<String> {

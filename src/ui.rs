@@ -250,9 +250,14 @@ pub fn running_on(s: &State) -> BTreeMap<&str, String> {
         .iter()
         .filter_map(|(id, a)| {
             let kind = a.kind.as_deref();
-            let title = kind.map(|k| crate::program::Program::of(k).map_or(k, |p| p.title));
+            let program = kind.and_then(crate::program::Program::of);
+            let title = program.map(|p| p.title).or(kind);
+            let words = |m: &str| {
+                let words = program.and_then(|p| p.model_words).and_then(|f| f(m));
+                words.unwrap_or_else(|| m.to_string())
+            };
             let profile = s.profile_of(id).map(|p| format!("profile {p}"));
-            let rest = model_of(s, id, a).map(model_words).or(profile);
+            let rest = model_of(s, id, a).map(words).or(profile);
             let line = match (title, rest) {
                 (Some(title), Some(rest)) => format!("{title} · {rest}"),
                 (Some(title), None) => title.to_string(),
@@ -287,32 +292,6 @@ fn model_of<'s>(s: &'s State, id: &str, a: &crate::state::Agent) -> Option<&'s s
                 .max_by_key(|(_, out)| *out)
                 .map(|(m, _)| m)
         })
-}
-
-/// A model id in words: `claude-opus-5-6` is `Opus 5.6`, `gpt-6.1-sol` is `GPT-6.1 Sol`. Any
-/// other stays as its program wrote it.
-fn model_words(id: &str) -> String {
-    let capital = |w: &str| {
-        let mut c = w.chars();
-        c.next()
-            .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
-    };
-    let parts: Vec<&str> = id.split('-').collect();
-    let number = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || c == '.');
-    match parts.as_slice() {
-        ["claude", family, version @ ..] => {
-            // A date after the version is the build's, not a name anybody says.
-            let version: Vec<&str> = version.iter().copied().filter(|p| p.len() < 8).collect();
-            if version.is_empty() || !version.iter().all(|p| number(p)) {
-                return id.to_string();
-            }
-            format!("{} {}", capital(family), version.join("."))
-        }
-        ["gpt", version, rest @ ..] if number(version) => rest
-            .iter()
-            .fold(format!("GPT-{version}"), |out, w| out + " " + &capital(w)),
-        _ => id.to_string(),
-    }
 }
 
 /// The fleet's hosts for `ps`: machine load, memory and disk, with the pressure reason when
@@ -1559,17 +1538,28 @@ mod tests {
 
     #[test]
     fn a_model_id_reads_in_words_and_any_other_stays() {
-        for (id, words) in [
-            ("claude-opus-5-6", "Opus 5.6"),
-            ("claude-sonnet-5", "Sonnet 5"),
-            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
-            ("gpt-6.1-sol", "GPT-6.1 Sol"),
-            ("gpt-5.5", "GPT-5.5"),
-            ("claude-next", "claude-next"),
-            ("claude-3-5-haiku", "claude-3-5-haiku"),
-            ("house-model", "house-model"),
+        for (kind, id, words) in [
+            ("claude", "claude-opus-5-6", "Claude Code · Opus 5.6"),
+            ("claude", "claude-sonnet-5", "Claude Code · Sonnet 5"),
+            (
+                "claude",
+                "claude-haiku-4-5-20251001",
+                "Claude Code · Haiku 4.5",
+            ),
+            ("codex", "gpt-6.1-sol", "Codex · GPT-6.1 Sol"),
+            ("codex", "gpt-5.5", "Codex · GPT-5.5"),
+            ("claude", "claude-next", "Claude Code · claude-next"),
+            (
+                "claude",
+                "claude-3-5-haiku",
+                "Claude Code · claude-3-5-haiku",
+            ),
+            ("claude", "house-model", "Claude Code · house-model"),
+            ("cursor", "gpt-5.5", "Cursor · gpt-5.5"),
         ] {
-            assert_eq!(model_words(id), words);
+            let mut s = with_agent(Some(kind));
+            counted(&mut s, "2026-03-02", "h", &[(id, 1)]);
+            assert_eq!(line(&s).as_deref(), Some(words));
         }
     }
 
