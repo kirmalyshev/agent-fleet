@@ -210,8 +210,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             }
             if let Some(proof) = of.and_then(|p| p.start.proof) {
                 // It becomes this process, so it gets what this one has.
-                let has = |v: &&str| (v.to_string(), std::env::var(v).ok());
-                let told = proof.env.iter().map(has).collect();
+                let told = own_variables(proof.env, |v| std::env::var_os(v))?;
                 // What was asked is what starts: the same file, by its full path.
                 let file = found(program, &Default::default(), None);
                 let own = before_prompt(own_args(&argv, false));
@@ -1728,6 +1727,20 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// What a program that takes this process's place gets of `vars`. One that is no text cannot be
+/// put into the question as it is, so nothing is asked and nothing starts.
+fn own_variables(
+    vars: &[&str],
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<crate::program::start::Told> {
+    let has = |v: &&str| {
+        let value = var(v).map(std::ffi::OsString::into_string).transpose();
+        let value = value.map_err(|_| anyhow::anyhow!("{v} is not valid UTF-8: not started"))?;
+        Ok((v.to_string(), value))
+    };
+    vars.iter().map(has).collect()
+}
+
 /// The program's own arguments in `argv`: past its name, or herdr's `agent start … --`.
 fn own_args(argv: &[String], in_pane: bool) -> &[String] {
     let skip = match in_pane {
@@ -1773,6 +1786,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_variable_that_is_no_text_starts_nothing() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = |v: &str| (v == "CODEX_HOME").then(|| std::ffi::OsString::from_vec(vec![0xff]));
+        let why = own_variables(&["HOME", "CODEX_HOME"], odd).unwrap_err();
+        assert!(why.to_string().contains("CODEX_HOME is not valid"), "{why}");
+        let none = own_variables(&["HOME", "CODEX_HOME"], |v| {
+            (v == "HOME").then(|| "".into())
+        });
+        let none = none.unwrap();
+        assert_eq!(
+            (none["HOME"].as_deref(), &none["CODEX_HOME"]),
+            (Some(""), &None)
+        );
+    }
 
     /// Claude's record is what it was before there was a general start: all but the program.
     #[test]

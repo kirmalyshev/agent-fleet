@@ -1970,30 +1970,31 @@ agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
 
 Its first message has it run `agent-fleet role me root-coordinator`. A host's scoped token may not
 declare a root: the hub refuses it with a 403, so run that command once with the shared token (or
-spawn with `--level root-coordinator` from the root). With no connected repository
-it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
+spawn with `--level root-coordinator` from the root). With no connected repository it still starts
+and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
 `--append-system-prompt` and uses its own model settings. The prompt is visible in the process
-arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets
-the same text as its first message, under its own model and permission settings. Codex is told in
-its first message to read the prompt's file, `coordinator-prompt.md` in the config folder. Trust of the folder and what it may do without asking stay your own
-codex settings here. Only
-Claude and Codex support `--pane`, and only Claude `coordinator rotate`.
+arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets the
+same text as its first message, under its own model and permission settings. Codex is told in its
+first message to read the prompt's file, `coordinator-prompt.md` in the config folder. Trust of the
+folder and what it may do without asking stay your own codex settings here. Only Claude and Codex
+support `--pane`, and only Claude `coordinator rotate`.
 
 **Which program may be it.** Every program the fleet knows, by `agent-fleet spawn … --level
 root-coordinator` and by a handoff of the role. A coordinator works in your own folder, and the
 fleet's guard (see [Wire the agents](#wire-the-agents)) reaches only `claude` and `codex` there.
-Any other starts with one warning: nothing checks whether a command of its ends processes that are
-not its own or starts agents outside the fleet. On T3 Code, where the fleet gives a program no
-arguments, that goes for `claude` and `codex` too. A lead without the guard gets the same warning.
-It is in the output of `spawn` and `handoff`; of a handoff the host makes itself the agent's lead
-is told, or the coordinator. A codex that should have the guard and would not run it is refused,
-as in every spawn.
+Grok Build never works in your folder: with `--branch <name>` it works in a worktree of its own, and
+there it has the guard. Any other starts with one warning: nothing checks whether a command of its
+ends processes that are not its own or starts agents outside the fleet. For Devin that holds unless
+you added its hook yourself. On T3 Code, where the fleet gives a program no arguments, that goes for
+`claude` and `codex` too. A lead without the guard gets the same warning. It is in the output of
+`spawn` and `handoff`; of a handoff the host makes itself the agent's lead is told, or the
+coordinator. A codex that should have the guard and would not run it is refused, as in every spawn.
 
 `agent-fleet coordinator <program>` is narrower: it starts `claude` and `codex`, `omp` and `cursor`
 with that warning, and refuses the others until the guard reaches them. Codex is asked about the
 guard before, as in every spawn, and what was asked is what starts: in this terminal by its full
-path, with `--pane` by the pane's own shell and with its settings. To choose the profile and its model, spawn it: `--level root-coordinator
---profile <name>`.
+path, with `--pane` by the pane's own shell and with its settings. To choose the profile and its
+model, spawn it: `--level root-coordinator --profile <name>`.
 
 Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.

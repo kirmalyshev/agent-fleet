@@ -225,8 +225,13 @@ impl Coordinator {
 pub(crate) enum Guard {
     /// Nowhere by the fleet's doing.
     No,
+    /// Nowhere by the fleet's doing, but a person can add its hook to the program's settings
+    /// (GUIDE, "Wire the agents"). The fleet does not read whether one did.
+    ByHand,
     /// In a worktree of the agent's own: it is a file there, and a person's checkout gets none.
     InTree,
+    /// The same, and a spawn refuses it anywhere else, so nobody has to be warned.
+    TreeOnly,
     /// Wherever it works, since it goes with the start. What a start outside a spawn adds for
     /// it; `None` where the program's own start has it (`setup::claude_argv`).
     OnStart(Option<StartArgs>),
@@ -243,8 +248,8 @@ pub(crate) struct Place {
 
 fn reaches(p: &Program, at: Place) -> bool {
     match p.start.guard {
-        Guard::No => false,
-        Guard::InTree => !at.checkout,
+        Guard::No | Guard::ByHand => false,
+        Guard::InTree | Guard::TreeOnly => !at.checkout,
         Guard::OnStart(_) => at.given,
     }
 }
@@ -293,14 +298,25 @@ pub(crate) fn coordinates(kind: &str) -> Fit {
 pub(crate) fn unguarded(kind: &str, level: Option<Level>, at: Place) -> Option<String> {
     let leads = !matches!(level, None | Some(Level::Implementer));
     let p = Program::of(kind)?;
+    if at.checkout && matches!(p.start.guard, Guard::TreeOnly) {
+        return None;
+    }
     ((leads || at.checkout) && !reaches(p, at)).then(|| warning(p))
 }
 
-fn warning(Program { title, kind, .. }: &Program) -> String {
+fn warning(
+    Program {
+        title, kind, start, ..
+    }: &Program,
+) -> String {
+    let unless = match start.guard {
+        Guard::ByHand => ", unless you added its hook yourself (GUIDE, \"Wire the agents\")",
+        _ => "",
+    };
     format!(
-        "{title} (`{kind}`) works without the fleet's guard here: nothing checks whether a command of its \
-         ends processes that are not its own or starts agents outside the fleet. Only its \
-         instructions say so"
+        "{title} (`{kind}`) works without the fleet's guard here{unless}: then nothing checks \
+         whether a command of its ends processes that are not its own or starts agents outside \
+         the fleet. Only its instructions say so"
     )
 }
 
@@ -437,7 +453,8 @@ mod tests {
             ("opencode", "no", "warned", "warned", "warned"),
             ("devin", "no", "warned", "warned", "warned"),
             ("agy", "no", "warned", "yes", "warned"),
-            ("grok", "no", "warned", "yes", "warned"),
+            // A spawn in place is refused (`spawn::grok::admit`).
+            ("grok", "no", "refused", "yes", "refused"),
         ] {
             let by_command = match coordinates(kind) {
                 Fit::Guarded => "yes",
@@ -450,11 +467,14 @@ mod tests {
                     "no"
                 }
             };
-            // A spawn and a handoff refuse none.
-            let by_spawn = |at| match unguarded(kind, root, at) {
+            // A spawn and a handoff refuse no other for want of a guard.
+            let tree_only = matches!(Program::of(kind).unwrap().start.guard, Guard::TreeOnly);
+            let by_spawn = |at: Place| match unguarded(kind, root, at) {
+                None if tree_only && at.checkout => "refused",
                 None => "yes",
                 Some(why) => {
                     assert!(why.contains(kind), "{why}");
+                    assert_eq!(why.contains("its hook yourself"), kind == "devin", "{why}");
                     "warned"
                 }
             };

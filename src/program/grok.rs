@@ -51,7 +51,7 @@ pub(super) const PROGRAM: Program = Program {
         resume_word: "--resume",
         command_env: None,
         coordinator: Coordinator::USUAL,
-        guard: Guard::InTree,
+        guard: Guard::TreeOnly,
         strongest: &[],
         t3code: None,
     },

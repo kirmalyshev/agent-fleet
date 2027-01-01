@@ -573,7 +573,10 @@ async fn run_spawn(
     check_wire_fields(&checkout, r).await?;
     let mut grok_program = None;
     if prof.kind == "grok" {
-        grok::admit(&prof.args, r.in_place).with_context(|| format!("profile {:?}", r.profile))?;
+        // A handoff may name a checkout as its tree and say nothing of it.
+        let named = r.worktree.as_deref().is_some_and(is_checkout);
+        grok::admit(&prof.args, r.in_place || named)
+            .with_context(|| format!("profile {:?}", r.profile))?;
         if !host.cfg.mux.has_shell() {
             bail!("grok needs a pane with a shell, for the agent's own HOME");
         }
@@ -6495,9 +6498,6 @@ profile = "devin"
             let (host, stub) = run(dir.path(), &[("worktree.create", made)]).await;
             let mut r = req(None);
             r.level = Some(level);
-            if level == Level::RootCoordinator {
-                r.profile = "sonnet".into();
-            }
             execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
             assert!(result(&host).unwrap().ok, "{level:?}");
             let calls = stub.calls.lock().unwrap().clone();
@@ -7728,18 +7728,21 @@ profile = "devin"
         (error, calls.iter().any(|(m, _)| m == "agent.start"))
     }
 
-    /// Every program a spawn can start in place may be the coordinator by it; where the guard does
-    /// not reach, who asked is told once: by their own command, or by the host for its handoff.
+    /// Every program but grok may be the coordinator by a spawn in place; where the guard does not
+    /// reach, who asked is told once: by their own command, or by the host for its handoff.
     #[tokio::test]
     async fn a_spawn_takes_every_program_as_the_coordinator_and_says_who_has_no_guard() {
         for (kind, by, told) in [
             ("devin", "host:h", true),
+            ("agy", "host:h", true),
             ("opencode", "host:h", true),
             ("omp", "host:h", true),
             ("omp", "human:me", false),
             ("codex", "host:h", false),
         ] {
             crate::program::codex_stand_in(None);
+            let bin = crate::tmpdir::base().unwrap().join("bin");
+            crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
             let dir = tempfile::tempdir().unwrap();
             let co = checkout(dir.path());
             let toml_path = co.join(".agent-fleet/fleet.toml");
@@ -7772,6 +7775,31 @@ profile = "devin"
                 .collect();
             assert_eq!(said.len(), usize::from(told), "{kind} by {by}: {said:?}");
             assert!(said.iter().all(|m| m.text.contains(kind)), "{said:?}");
+        }
+    }
+
+    /// Its guard is a file in its tree, and a person's checkout gets none: by no way does it work
+    /// there, and nothing is opened or written.
+    #[tokio::test]
+    async fn grok_never_works_in_a_checkout() {
+        for (in_place, handed) in [(true, false), (true, true), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml_path = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml_path).unwrap();
+            let profile = "[profiles.other]\nkind = \"grok\"\nprefix = \"o-\"\n";
+            std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
+            let (host, stub) = run(dir.path(), &[]).await;
+            let mut r = req(handed.then(|| co.display().to_string()));
+            r.profile = "other".into();
+            r.level = Some(Level::RootCoordinator);
+            r.in_place = in_place;
+            r.replaces = handed.then(|| "agent:h/s/dv-7".into());
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            let why = result(&host).unwrap().error.unwrap();
+            assert!(why.contains("grok cannot work in place"), "{why}");
+            assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+            assert!(!co.join(".grok").exists());
         }
     }
 
