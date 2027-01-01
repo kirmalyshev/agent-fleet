@@ -53,7 +53,7 @@ struct Run {
     /// The command that brings the agent back by hand, once something was typed.
     #[serde(default)]
     recover: String,
-    /// The proof of a restart when it is not herdr's word.
+    /// Who named the session it came back in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proof: Option<Named>,
     /// The host's own, to put a bare program right: no request and no result of it (#2215).
@@ -789,18 +789,22 @@ impl Host {
     }
 
     /// The program is back in the pane, under the agent's name, in the same session, at its
-    /// prompt or working. Where herdr named the session before, it is asked first. Of a program it
-    /// hears only after the next turn (`Start::says_late`), so there, after a while, the program's own arguments are the proof, with
-    /// its empty prompt line on the screen.
+    /// prompt or working. Where herdr named the session before, its word is waited for. Of a program
+    /// that tells it only at the next turn (`Start::says_late`) the program's own arguments are the
+    /// proof after a while, with its empty prompt line on the screen.
     async fn pane_proof(&self, agent: &str, pane: &str, plan: &Plan) -> Result<Named, Stop> {
         let deadline = tokio::time::Instant::now() + WAITS.proof;
         let by_herdr = plan.herdr && !says_late(&plan.kind);
         let mut shown = None;
         let name = short(agent);
-        loop {
+        let named = loop {
             let missing = match self.restart_agent(pane).await {
                 Ok(got) => {
                     let session = got["agent_session"]["value"].as_str();
+                    let named = match session {
+                        Some(_) => Named::Herdr,
+                        None => Named::Arguments,
+                    };
                     if session.is_some_and(|s| s != plan.session) {
                         return Err(Stop::Fail(format!(
                             "it came back in another session ({})",
@@ -824,11 +828,11 @@ impl Host {
                             .elapsed()
                             >= WAITS.named
                         {
-                            return Ok(Named::Arguments);
+                            break named;
                         }
                         "with a session herdr reports, or at its prompt (a dialog?)"
                     } else if got["agent_status"] == "working" {
-                        break;
+                        break named;
                     } else {
                         let screen = crate::stuck::screen_of(self, pane).await;
                         let ready = screen.is_some_and(|s| {
@@ -836,7 +840,7 @@ impl Host {
                                 || crate::program::screen::input_box_shows(&plan.kind, &s)
                         });
                         if resting(&got) && ready {
-                            break;
+                            break named;
                         }
                         "at its prompt (a dialog?)"
                     }
@@ -847,11 +851,8 @@ impl Host {
                 return Err(Stop::Fail(format!("it did not come back {missing}")));
             }
             tokio::time::sleep(WAITS.poll).await;
-        }
-        Ok(match plan.herdr {
-            true => Named::Herdr,
-            false => Named::Arguments,
-        })
+        };
+        Ok(named)
     }
 
     /// The program's input line is on the screen with nothing in it, and no dialog is: read as

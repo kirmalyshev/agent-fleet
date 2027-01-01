@@ -3347,6 +3347,9 @@ An agent is back when herdr names its session again. Codex may tell herdr only a
 there its own resume and its empty prompt are enough after 10 seconds, and the answer says that the
 session was read from the program's own arguments.
 
+A Codex can be restarted only where herdr's own hook stands in its settings: without it herdr knows no
+session, nothing is closed, and the answer is "no session id is known".
+
 An agent in a pane herdr has no name for is named by its pane, as `w1:p1`, and herdr starts no
 program under such a name. So it is not restarted (nothing is closed), a bare one is not put
 right, and it does not come back by itself after a crash: its lead gets the commands to resume it
