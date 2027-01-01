@@ -582,9 +582,9 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
 
 ## Goals
 
-A goal is what should be true in the end, and one lead answers for it (#2130). Nothing writes
-these events yet: the hub and every host read them first. A hub refuses to start on a log with an
-event it cannot read, so once one is written the hub cannot go back past this version.
+A goal is what should be true in the end, and one lead answers for it (#2130). `goal add` and
+the board write these events. A hub refuses to start on a log with an event it cannot read, so once
+one is written the hub cannot go back to a version that does not read it.
 
 The fold refuses what the tables do not list, not only the hub: an event carries the version or
 the proposal it stands on, so a late or repeated one changes nothing in any copy of the log. "The
