@@ -442,7 +442,7 @@ pub(crate) enum Cmd {
     /// (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each
     /// connected repository with the project rules to read for it. With `claude`,
     /// `codex`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its
-    /// first message has it take the root-coordinator role. Only `claude` supports `rotate`. `tick` snapshots host pressure, quota, PRs
+    /// first message has it take the root-coordinator role. Only `claude` and `codex` support `--pane`, only `claude` `rotate`. `tick` snapshots host pressure, quota, PRs
     /// and probes and wakes the coordinator only on change.
     #[command(args_conflicts_with_subcommands = true)]
     Coordinator {
