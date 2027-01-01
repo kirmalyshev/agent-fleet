@@ -6206,8 +6206,10 @@ Every step but `stopped` is taken only from the writer of the `started`.
 A `broke` keeps its PR out of every later batch at that head. One with `body` was for the PR's
 body alone (#3225) and holds only while the body reads the same: `body` is the SHA-256, in
 lowercase hex, of the body the gate judged, with every CR removed and the newlines at its end
-cut. One without it (the code, or a cause nobody knows) holds until a new head. Every reader
-takes `body`; no host writes it yet.
+cut. One without it (the code, or a cause nobody knows) holds until a new head. No host writes
+`body` yet: a binary older than this refuses a `broke` that carries it, as event types refuse
+unknown fields, so a writer comes only once the hub and every host read it, and none of them can
+then roll back below that.
 
 `agent-fleet merge --batch <owner/repo> [--only <pr>,<pr>] [--max 4] [--dry-run]` runs one, on the merge host, from
 a checkout the host serves (`[repos]`, or its `--repo` flag, which the host notes in its data
