@@ -114,7 +114,8 @@ mod tests {
     /// line that named its brief is not one of them.
     #[test]
     fn a_running_programs_brief_line_is_no_argument_of_its_next_start() {
-        let line = crate::program::start::brief_line(std::path::Path::new("/s/brief/brief.md"));
+        let line =
+            crate::program::start::brief_line(std::path::Path::new("/s/brief/brief.md"), "w");
         for kind in crate::program::all().iter().map(|p| p.kind) {
             let Some(form) = crate::program::start::first_message(kind) else {
                 continue;

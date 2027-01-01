@@ -216,9 +216,9 @@ pub(crate) enum Coordinator {
 pub(crate) const BRIEF_MARK: &str = "is the brief the fleet gives you";
 
 /// The first message of an agent whose brief is the file `path`.
-pub(crate) fn brief_line(path: &Path) -> String {
+pub(crate) fn brief_line(path: &Path, name: &str) -> String {
     format!(
-        "The file {} {BRIEF_MARK}, this agent: read all of it now and follow it. \
+        "The file {} {BRIEF_MARK}, the agent {name}: read all of it now and follow it. \
          Read it again after your context is compacted.",
         path.display()
     )

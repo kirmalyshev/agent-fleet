@@ -1259,17 +1259,17 @@ impl Host {
         kind.is_some_and(|k| self.prompt_seen(to, k, rung, true, Some(bell)))
     }
 
-    /// Whether `agent`'s program (`kind`) reported a prompt after `since`.
+    /// Whether `agent`'s program (`kind`) reported a prompt since its start at `since`: a
+    /// spawn's own question about its first message. The program may stand as `?` there: the
+    /// hook asks the multiplexer what is in the pane, and it may not know that early (#3290). A
+    /// doorbell's proof (`prompt_seen`) takes the named program only.
     pub(crate) fn reported_prompt(&self, agent: &str, kind: &str, since: DateTime<Utc>) -> bool {
-        self.prompt_seen(agent, kind, since, true, None)
-    }
-
-    /// Whether anything of `agent`'s program's (`kind`) hooks was heard after `since`.
-    pub(crate) fn reported_any(&self, agent: &str, kind: &str, since: DateTime<Utc>) -> bool {
         self.view().is_ok_and(|v| {
             v.events.iter().rev().any(|e| {
                 matches!(&e.body, Body::Known(Known::AgentSignal(d))
-                    if d.agent == agent && d.program == kind && e.ts >= since)
+                    if d.agent == agent && d.signal == "prompt"
+                        && (d.program == kind || d.program == "?"))
+                    && e.ts >= since
             })
         })
     }

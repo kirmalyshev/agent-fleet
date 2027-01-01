@@ -1145,7 +1145,7 @@ async fn run_spawn(
     let named = match crate::program::start::first_message(&prof.kind) {
         Some(form) if shell && !prof.args.iter().any(|a| a == "--") => {
             let file = brief_file(&r.agent, &brief)?;
-            let line = crate::program::start::brief_line(&file);
+            let line = crate::program::start::brief_line(&file, &r.name);
             Some((form, line))
         }
         _ => None,
@@ -1204,16 +1204,33 @@ async fn run_spawn(
             bail!("the pane's shell changed between two starts, so it is not started again");
         }
         again = true;
-        agent_start(host, &r.name, &prof, pane).await?;
+        if let Err(e) = agent_start(host, &r.name, &prof, pane).await {
+            // A second start of a program that ended at once: the multiplexer still holds its
+            // name, which says nothing of what happened (#3290).
+            if tries > 0 && named.is_some() && format!("{e:#}").contains("agent_name_taken") {
+                let screen = screen_tail(&host.cfg.mux, pane).await;
+                bail!(
+                    "{NO_TURN_SEEN}. {LOOK}; the pane's last lines:\n{}",
+                    without_brief(&screen, &brief).trim_end()
+                );
+            }
+            return Err(e);
+        }
         host.program_started(&r.agent);
         // #2237: a command the shell dropped, or a program that ended at once.
         // A role declared since is the agent's own word that it runs: never a second start then.
+        // Nor once it reported a prompt: its brief went with the first start (#3290).
         if shell
             && program_missing(&host.cfg.mux, pane).await
             && !declared_role(host, &r.agent, started).await
+            && !host.reported_prompt(&r.agent, &prof.kind, started)
         {
             if tries > 0 {
-                bail!(not_started(&host.cfg.mux, pane).await);
+                let why = not_started(&host.cfg.mux, pane).await;
+                match named {
+                    Some(_) => bail!("{why}\n{LOOK}."),
+                    None => bail!(why),
+                }
             }
             tries += 1;
             pane_interrupt(&host.cfg.mux, pane, &r.name)
@@ -1232,6 +1249,7 @@ async fn run_spawn(
             && !matches!(sent, Ok(Brief::Taken { .. }))
             && tries == 0
             && !declared_role(host, &r.agent, started).await
+            && !host.reported_prompt(&r.agent, &prof.kind, started)
             && mangled_start(&prof.kind, &screen_tail(&host.cfg.mux, pane).await)
             && shell_alone(&host.cfg.mux, pane).await == Some(true)
         {
@@ -1265,9 +1283,11 @@ async fn run_spawn(
     match sent {
         Ok(stop @ (Brief::Ended { .. } | Brief::Unread { .. })) => {
             // Once it was typed, never word it as if nothing had happened.
-            const LOOK: &str = "Before you give the task out again, look at the lines below, and at \
-                                the worktree if it is still there (one with changes is kept)";
             let why = match stop {
+                // Given with the start, so a turn may have begun unseen.
+                Brief::Ended { typed: false } if named.is_some() => {
+                    format!("{NO_TURN_SEEN}. {LOOK}")
+                }
                 Brief::Ended { typed: false } => {
                     "the program ended before it took the brief".to_string()
                 }
@@ -1310,6 +1330,13 @@ async fn run_spawn(
         branch: other_branch,
     })
 }
+
+/// What is known of a program that ended after a start that carried its brief.
+const NO_TURN_SEEN: &str = "the program ended and no turn of it was seen";
+
+/// What a person does before a task whose brief an agent may have read is given out again.
+const LOOK: &str = "Before you give the task out again, look at the lines below, and at the \
+                    worktree if it is still there (one with changes is kept)";
 
 /// `brief` in a file of `agent`'s scratch that only this user reads, in a folder of its own.
 fn brief_file(agent: &str, brief: &str) -> Result<PathBuf> {
@@ -7725,7 +7752,8 @@ profile = "devin"
                 panic!("{args:?}")
             };
             assert_eq!(dashes, "--");
-            assert!(line.contains("is the brief the fleet gives you"), "{line}");
+            let says = "is the brief the fleet gives you, the agent cx-7:";
+            assert!(line.contains(says), "{line}");
             let file = crate::tmpdir::dir("agent:h/s/cx-7")
                 .unwrap()
                 .join("brief/brief.md");
@@ -7761,7 +7789,7 @@ profile = "devin"
             (
                 // In front at the look after the start, gone by the next.
                 ("pane.process_info", vec![front(7), front(1)]),
-                "ended before it took the brief",
+                "the program ended and no turn of it was seen. Before you give the task out",
             ),
             (("pane.read", vec![pane_read(CLAUDE_TRUST)]), "trust"),
         ] {
@@ -7772,63 +7800,87 @@ profile = "devin"
         }
     }
 
-    /// The program's own report of the prompt is proof, whatever the screen's state says.
-    #[tokio::test]
-    async fn a_reported_prompt_proves_a_first_message() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, stub) = run(dir.path(), &[("agent.wait", vec![err("timeout")])]).await;
-        let mut r = req(None);
-        r.agent = "agent:h/s/cx-7".into();
-        let since = Utc::now();
+    /// A `prompt` of `agent` from `program`, reported at `ts`.
+    fn reported(host: &Host, agent: &str, program: &str, ts: DateTime<Utc>) {
         let actor = Actor {
             kind: ActorKind::Agent,
-            id: r.agent.clone(),
+            id: agent.into(),
         };
         let signal = Known::AgentSignal(AgentSignal {
-            agent: r.agent.clone(),
-            program: "claude".into(),
+            agent: agent.into(),
+            program: program.into(),
             signal: "prompt".into(),
             detail: None,
         });
-        let event = Envelope::new(actor, "p", signal).into_event();
+        let mut event = Envelope::new(actor, "p", signal).into_event();
+        event.ts = ts;
         host.replica.lock().unwrap().append(&event).unwrap();
-        let got = super::pane::first_message_taken(&host, &r, "claude", "w:1", since)
-            .await
-            .unwrap();
-        assert!(matches!(got, super::Brief::Taken { .. }));
-        assert!(!stub.calls().iter().any(|m| m == "agent.wait"));
     }
 
-    /// A program whose hooks spoke reports its prompt too: `working` alone may be its start.
+    /// The program's own report of the prompt is proof, whatever the screen's state says: also
+    /// one sent before the multiplexer could name the program. One older than the start is none.
     #[tokio::test]
-    async fn working_is_no_proof_where_the_programs_hooks_are_heard() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _stub) = run(dir.path(), &[]).await;
-        let mut r = req(None);
-        r.agent = "agent:h/s/cx-7".into();
+    async fn a_reported_prompt_proves_a_first_message() {
         let since = Utc::now();
-        let actor = Actor {
-            kind: ActorKind::Agent,
-            id: r.agent.clone(),
-        };
-        let signal = Known::AgentSignal(AgentSignal {
-            agent: r.agent.clone(),
-            program: "codex".into(),
-            signal: "context_reset".into(),
-            detail: None,
-        });
-        let event = Envelope::new(actor, "p", signal).into_event();
-        host.replica.lock().unwrap().append(&event).unwrap();
-        let got = super::pane::first_message_taken(&host, &r, "codex", "w:1", since)
-            .await
-            .unwrap();
-        assert!(matches!(got, super::Brief::NeverTook));
+        let after = since + chrono::Duration::milliseconds(1);
+        let before = since - chrono::Duration::seconds(1);
+        for (program, ts, taken) in [
+            ("claude", after, true),
+            ("?", after, true),
+            ("?", before, false),
+            ("claude", before, false),
+            ("grok", after, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run(dir.path(), &[("agent.wait", vec![err("timeout")])]).await;
+            let mut r = req(None);
+            r.agent = "agent:h/s/cx-7".into();
+            reported(&host, &r.agent, program, ts);
+            let got = super::pane::first_message_taken(&host, &r, "claude", "w:1", since)
+                .await
+                .unwrap();
+            let got = matches!(got, super::Brief::Taken { .. });
+            assert_eq!(got, taken, "{program} {ts}");
+        }
+    }
+
+    /// #3290: the first start carried the brief, so a program gone at the first look is not
+    /// started again once it reported a prompt.
+    #[tokio::test]
+    async fn no_second_start_once_the_first_message_was_reported() {
+        let gone = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        for (prompted, starts) in [(false, 2), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let wt = co.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let script = [
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("pane.process_info", vec![gone.clone()]),
+            ];
+            let (host, stub) = run(dir.path(), &script).await;
+            let mut r = req(None);
+            r.profile = "sonnet".into();
+            r.name = "s-7".into();
+            r.agent = "agent:h/s/s-7".into();
+            if prompted {
+                let later = Utc::now() + chrono::Duration::hours(1);
+                reported(&host, &r.agent, "?", later);
+            }
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            let started = stub.calls().iter().filter(|m| *m == "agent.start").count();
+            assert_eq!(started, starts, "prompted {prompted}");
+        }
     }
 
     #[tokio::test]
     async fn a_screen_not_read_once_does_not_fail_a_first_message() {
         let dir = tempfile::tempdir().unwrap();
-        let script = [("pane.read", vec![err("busy"), pane_read("")])];
+        let script = [
+            ("pane.read", vec![err("busy"), pane_read("")]),
+            ("agent.wait", vec![err("timeout"), json!({"result": {}})]),
+        ];
         let (host, stub) = run(dir.path(), &script).await;
         let mut r = req(None);
         r.agent = "agent:h/s/cx-7".into();
