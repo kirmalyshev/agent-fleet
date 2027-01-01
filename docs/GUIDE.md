@@ -3217,6 +3217,26 @@ tasks that nobody holds, or a person does, go to their lead, all in one message 
 each whether anybody has begun or who holds it. A yes on a card makes no task yet: the lead that asked makes it in the same turn, with
 `agent-fleet task add <task> --queued --due <time>`.
 
+**When a task waits** (#3241), `task ls`, `ps`, `agent-fleet tui`, the board's Tasks and Kanban
+say for whom in place of plain `working`, and `task show` says it in a whole sentence. It is read
+from what holds the task: an open question, a blocker, or a task before it. Name the party of a
+blocker with `--owner`:
+
+```sh
+agent-fleet block 7-release "a key for the test payments" --owner "Acme support" --until "they send it"
+```
+
+| `--owner` | The task says |
+|---|---|
+| an agent, by its id or short name, or a task | `Waits for <it>` |
+| `human:<name>` or `operator` | `Waits for the operator` (on the board: `Waits for you`) |
+| anything else, in your words | `Waits for <that>, outside the fleet`, with the time of the next look or `no next look set`, and `no agent works on it` when its owner does not work |
+| none | `Waits, for whom is not said` |
+
+A mistyped name of an agent therefore reads as outside the fleet. Of several waits the task says
+one: the operator, else outside, else not said, else inside. The task's state and every ring stay
+as they are.
+
 ## When an agent stops
 
 The host classifies every stop and records it as `agent.stuck` with a cause. A question, a
