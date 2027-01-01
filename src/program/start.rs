@@ -44,6 +44,8 @@ pub(crate) struct Start {
     pub resume: Option<ResumeArgs>,
     /// The word before a session's id that resumes it, in a command shown to a person.
     pub resume_word: &'static str,
+    /// Resumed, it tells herdr its session only at its next turn: seen with the program.
+    pub says_late: bool,
     pub coordinator: Coordinator,
     /// The variable that names a file this program's shell runs before each command, so the
     /// fleet can act on the command alone, not the program (`spawn::pane::goes_first`).
@@ -273,6 +275,10 @@ pub(crate) fn resume_args(kind: &str, session: &str, args: &[String]) -> Option<
 pub(crate) fn resume_command(kind: &str, session: &str) -> String {
     let word = Program::of(kind).map_or("--resume", |p| p.start.resume_word);
     format!("{kind} {word} {session}")
+}
+
+pub(crate) fn says_late(kind: &str) -> bool {
+    Program::of(kind).is_some_and(|p| p.start.says_late)
 }
 
 pub(crate) fn can_resume(kind: &str) -> bool {

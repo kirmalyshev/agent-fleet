@@ -71,6 +71,7 @@ pub(super) const PROGRAM: Program = Program {
         // With `screen.typed`, what `agent-fleet restart` needs.
         resume: None,
         resume_word: "--resume",
+        says_late: false,
         command_env: None,
         // `Args` lets `agent-fleet coordinator <kind>` start it.
         coordinator: Coordinator::No,
@@ -204,6 +205,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         log_flag,
         resume,
         resume_word,
+        says_late,
         command_env,
         coordinator,
         strongest,
@@ -215,7 +217,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(resume.is_none() && resume_args(none, "s", &[]).is_none());
     assert_eq!(resume_command(none, "s"), format!("{none} {resume_word} s"));
     assert!(matches!(coordinator, Coordinator::No));
-    assert!(strongest.is_empty());
+    assert!(strongest.is_empty() && !says_late);
 
     let Account {
         quota,
