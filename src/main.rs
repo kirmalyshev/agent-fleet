@@ -23,6 +23,7 @@ mod cache;
 mod chat_folder;
 mod checkpoint;
 mod chores;
+mod ci_mark;
 mod ci_time;
 mod cleanup_watch;
 mod cleared;
@@ -42,6 +43,7 @@ mod doctor;
 mod ended;
 mod event;
 mod files;
+mod first_turn;
 mod fleet_config;
 mod flow;
 mod follow;
@@ -49,6 +51,7 @@ mod forge;
 mod freed;
 mod git;
 mod goal_stands;
+mod guards;
 mod handoff;
 mod heavy;
 mod held;
@@ -82,6 +85,7 @@ mod merge;
 mod mux;
 mod old_trees;
 mod orphanpr;
+mod ownerless;
 #[cfg(test)]
 mod page_source;
 mod pane;
@@ -128,6 +132,7 @@ mod saved;
 mod scan;
 mod scan_held;
 mod scorecard;
+mod scratch_files;
 mod scratch_host;
 mod seat;
 mod seat_move;
@@ -1606,10 +1611,20 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 .transpose()?
                 .unwrap_or_default();
             // This machine's agents are looked at now; the others are as their hosts sampled them.
-            let looked = behind::look(&state, &ctx.host_name(), &scan::Procs::read());
+            let procs = scan::Procs::read();
+            let looked = behind::look(&state, &ctx.host_name(), &procs);
+            let guards = guards::look(&state, &ctx.host_name(), &ctx.paths.dir, &procs);
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
             f.extend(doctor::behind_findings(&state, &looked));
+            f.extend(guards.into_iter().filter_map(|(agent, seen)| {
+                let detail = seen.words(&agent)?;
+                Some(doctor::Finding {
+                    kind: "guard",
+                    subject: agent,
+                    detail,
+                })
+            }));
             f.extend(
                 starts::unrecorded(&ctx.paths.dir, &state, &ctx.host_name())
                     .into_iter()
@@ -1906,6 +1921,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
             f.extend(doctor::ownerless_findings(&state, &host, &others));
             f.extend(connected::findings(&ctx.cli.instance, &ctx.paths.dir));
+            f.extend(leftovers::findings(&state, &host, &ctx.paths.dir));
             f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,

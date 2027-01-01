@@ -226,6 +226,9 @@ fn queue_said(
     let Some((typed, at)) = read(&paths.dir, transcript, from) else {
         return;
     };
+    let Some((unsent, _)) = unsent(paths, &cursor, read, transcript) else {
+        return;
+    };
     if !typed.is_empty() {
         // A forced handover asks this (#2506).
         let heard = heard_file(&cursor);
@@ -236,7 +239,7 @@ fn queue_said(
         let client =
             crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
         let reply = input["last_assistant_message"].as_str().unwrap_or_default();
-        let typed = typed.iter().map(|t| (Speaker::Person, t.as_str()));
+        let typed = unsent.iter().map(|t| (Speaker::Person, t.as_str()));
         let reply = (!reply.trim().is_empty()).then_some((Speaker::Agent, reply));
         for (speaker, text) in typed.chain(reply) {
             let most = match speaker {
@@ -289,11 +292,94 @@ pub(crate) fn before_send(
     // Only queued here; the signal's own flush sends them.
     queue_shown(paths, project, agent);
     note_still(&paths.dir, agent, signal, input);
+    // For a command of this turn that quotes what was typed (`keep_typed_now`).
+    if let Some(transcript) = input["transcript_path"].as_str()
+        && input.get("agent_id").is_none()
+    {
+        let file = transcript_file(paths, agent);
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, transcript);
+    }
     if signal == "turn_end" {
         let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
         queue_turn_read(paths, project, agent, program, transcript);
         queue_said(paths, project, agent, program, input, var);
     }
+}
+
+/// Where the hooks of `agent` say its session's transcript is.
+fn transcript_file(paths: &Paths, agent: &str) -> std::path::PathBuf {
+    let mut name = paths
+        .dir
+        .join("said")
+        .join(file_part(agent))
+        .into_os_string();
+    name.push(".transcript");
+    name.into()
+}
+
+fn early_file(cursor: &Path) -> std::path::PathBuf {
+    let mut name = cursor.as_os_str().to_owned();
+    name.push(".early");
+    name.into()
+}
+
+/// Sends the hub what a person typed in `agent`'s pane and no turn's end has sent yet, before a
+/// command that quotes them (#3306). The turn's end leaves out what went from here.
+pub(crate) async fn keep_typed_now(
+    paths: &Paths,
+    project: &str,
+    agent: &str,
+    program: &str,
+    client: &crate::client::Client,
+) -> anyhow::Result<()> {
+    let read = crate::program::Program::of(program).and_then(|p| p.typed);
+    let named = std::fs::read_to_string(transcript_file(paths, agent));
+    let (Some(read), Ok(transcript)) = (read, named) else {
+        return Ok(());
+    };
+    let transcript = Path::new(&transcript);
+    let cursor = paths.dir.join("said").join(file_part(agent));
+    let Some((typed, at)) = unsent(paths, &cursor, read, transcript) else {
+        return Ok(());
+    };
+    for line in typed {
+        let text = kept(&line, PROMPT_KEPT);
+        let body = Known::SaidKept(SaidKept {
+            speaker: Speaker::Person,
+            chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+            text: Some(text),
+        });
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: agent.to_string(),
+        };
+        client.write(&Envelope::new(actor, project, body)).await?;
+    }
+    crate::typed::save_read(&early_file(&cursor), transcript, at);
+    Ok(())
+}
+
+/// The lines typed that nothing has sent, and where the read ended: from where the last turn's
+/// end read, else this turn's prompt, and never one a command sent early. The later of the two
+/// starts counts, so a pane whose turns' ends keep nothing sends a line said again.
+fn unsent(
+    paths: &Paths,
+    cursor: &Path,
+    read: crate::typed::Since,
+    transcript: &Path,
+) -> Option<(Vec<String>, u64)> {
+    let from = crate::typed::read_up_to(cursor, transcript);
+    let all = read(&paths.dir, transcript, from)?;
+    let early = crate::typed::read_up_to(&early_file(cursor), transcript);
+    let after = early.and_then(|at| read(&paths.dir, transcript, Some(at)));
+    // Both are the end of the same lines: the shorter one starts later.
+    Some(match after {
+        Some(after) if after.0.len() < all.0.len() => after,
+        _ => all,
+    })
 }
 
 /// Spools the `msg.read` of the tell that started the turn which just ended (#2160): its text
@@ -1014,6 +1100,57 @@ mod tests {
             map(&json!({ "hook_event_name": "PermissionRequest" })),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn words_sent_before_a_command_go_once_and_said_again_they_go_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().into(),
+        };
+        let transcript = dir.path().join("t.jsonl");
+        let named = transcript.to_str().unwrap();
+        std::fs::create_dir_all(dir.path().join("said")).unwrap();
+        std::fs::write(transcript_file(&paths, "agent:h/s/a"), named).unwrap();
+        // No hub answers: each write is spooled.
+        let client = crate::client::Client::new("http://127.0.0.1:1", String::new(), paths.spool());
+        let mut log = String::new();
+        let mut typed = |text: &str| {
+            log.push_str(&crate::typed::tests::prompt(text));
+            std::fs::write(&transcript, &log).unwrap();
+        };
+        let command = async || keep_typed_now(&paths, "p", "agent:h/s/a", "claude", &client).await;
+        let spooled = || -> Vec<String> {
+            let lines = std::fs::read_to_string(paths.spool()).unwrap_or_default();
+            (lines.lines())
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .map(|e| e["data"]["text"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let turn_end = |fleet: bool| {
+            let input = json!({ "transcript_path": named, "last_assistant_message": "Ended." });
+            queue_said(&paths, "p", "agent:h/s/a", "claude", &input, |k| match k {
+                "HERDR_ENV" => Some("1".into()),
+                "AGENT_FLEET_PROJECT" => fleet.then(|| "p".into()),
+                _ => None,
+            });
+        };
+        // A pane the turn's end keeps nothing of: the same words in two turns.
+        typed("close the goal");
+        command().await.unwrap();
+        command().await.unwrap();
+        turn_end(false);
+        typed("close the goal");
+        command().await.unwrap();
+        assert_eq!(spooled(), ["close the goal", "close the goal"]);
+        // Typed twice within one turn, between two commands.
+        typed("close the goal");
+        command().await.unwrap();
+        assert_eq!(spooled().len(), 3);
+        // A kept pane: the turn's end sends the reply once, and no line a command sent.
+        turn_end(true);
+        turn_end(true);
+        assert_eq!(spooled()[3..], ["Ended."]);
     }
 
     #[test]

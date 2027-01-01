@@ -25,6 +25,12 @@ pub fn find(dir: &Path) -> Repos {
     find_with(dir, None)
 }
 
+/// Gives back the rights on every folder of `dir` this user locked, through no link.
+pub fn open_all(dir: &Path) {
+    // SAFETY: no arguments, never fails.
+    let _ = find_with(dir, Some(unsafe { libc::geteuid() }));
+}
+
 /// [`find`]; with `owner`, a folder of that user's that lacks its owner's rights gets them back
 /// before it is looked into (a tool's sandbox leaves such, #2288), and keeps them.
 fn find_with(dir: &Path, owner: Option<u32>) -> Repos {

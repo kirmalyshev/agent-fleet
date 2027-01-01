@@ -65,8 +65,20 @@ impl tui::Fleet for Ctx {
         .await
     }
 
-    async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String> {
-        self.client()?.answer(ask, text, approve).await
+    async fn answer(
+        &self,
+        ask: &str,
+        press: &crate::client::Press,
+    ) -> Result<Option<crate::client::Held>> {
+        self.client()?.answer(ask, press).await
+    }
+
+    async fn undo(&self, ask: &str, held: &str) -> Result<()> {
+        self.client()?.undo(ask, held).await
+    }
+
+    async fn send_back(&self, ask: &str) -> Result<Option<String>> {
+        self.client()?.send_back(ask).await
     }
 
     fn open_page(&self, address: &str) -> Option<std::sync::mpsc::Receiver<bool>> {
@@ -127,6 +139,14 @@ impl tui::Fleet for Ctx {
 
     fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
         crate::connected::list(&self.cli.instance)
+    }
+
+    fn kept(
+        &self,
+        own: &State,
+        others: &worktree::Others,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        crate::ownerless::kept(&self.paths.dir, own, others, &self.host_name())
     }
 
     fn never_had_fleet(&self) -> bool {

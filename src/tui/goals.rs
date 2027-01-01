@@ -87,6 +87,8 @@ pub(super) struct GoalAsk {
 pub(super) struct Goals {
     pub(super) rows: Vec<GoalRow>,
     pub(super) asks: Vec<GoalAsk>,
+    /// The work agents propose, as many as the Inbox shows.
+    pub(super) proposals: Vec<Suggestion>,
     /// The projects the board lists, in its order.
     pub(super) projects: Vec<String>,
     /// The leads that are up.
@@ -182,6 +184,7 @@ pub(super) fn goals_of(s: &State, now: DateTime<Utc>) -> Goals {
         projects,
         rows: rows.into_iter().map(|(_, r)| r).collect(),
         asks,
+        proposals: suggestions(s),
         leads: s.leads_up(now),
         waits: s.waits_for_operator().saturating_sub(pressed.count()),
     }

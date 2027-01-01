@@ -1110,6 +1110,44 @@ async fn reports(new: &Path, head: &str) -> Result<()> {
             said.trim()
         );
     }
+    guards(new).await
+}
+
+/// The time a new build's guard has for one harmless call.
+const GUARD: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+/// Fails unless the guard of the build at `new` lets a harmless command pass: every agent asks it
+/// before each Bash, and one that fails refuses them all. It runs in an empty home and is told of
+/// no hub, token or pane, so nothing of it reaches the fleet.
+async fn guards(new: &Path) -> Result<()> {
+    use std::io::{Seek, Write};
+    let home = tempfile::tempdir().context("a folder for the build's guard")?;
+    let mut call = tempfile::tempfile().context("a call for the build's guard")?;
+    call.write_all(br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#)?;
+    call.rewind()?;
+    let mut c = tokio::process::Command::new(new);
+    c.args(["hook", "bash"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path());
+    for key in [
+        "HOME",
+        "AGENT_FLEET_HOME",
+        "AGENT_FLEET_CONFIG_DIR",
+        "TMPDIR",
+    ] {
+        c.env(key, home.path());
+    }
+    let out = crate::kill::limited_fed(c, call.into(), GUARD)
+        .await
+        .context("the build's guard gave no answer; the old binary is kept")?;
+    if !out.status.success() {
+        bail!(
+            "the build's guard failed on `ls` ({}): {}; the old binary is kept",
+            out.status,
+            tail(&String::from_utf8_lossy(&out.stderr)).trim()
+        );
+    }
     Ok(())
 }
 
@@ -1202,16 +1240,38 @@ pub(crate) fn merge_under_way(s: &State, host: &str, now: chrono::DateTime<Utc>)
         })
 }
 
-/// The tells `Io::unrung` counts.
-fn unrung_on(s: &State, host: &str) -> usize {
+/// The tells `Io::unrung` counts: those due to ring now, on this host. One that rests holds
+/// nothing: a status line, an expired one, one to an agent stopped on its account, a quiet one
+/// that waits for others (`quiet`, `[tells] quiet_to_leads`) and one that waits for the
+/// coordinator's next digest (`window`).
+fn unrung_on(
+    s: &State,
+    host: &str,
+    now: chrono::DateTime<Utc>,
+    quiet: bool,
+    window: chrono::Duration,
+) -> usize {
+    let digest = s.tell_digest(host, now, window, &|_| false);
+    // With a digest to write now, all it holds is due.
+    let resting = match digest.digest {
+        Some(_) => Default::default(),
+        None => digest.held,
+    };
     let here = |to: &str| {
         s.recipient(to)
+            .filter(|to| !s.stopped_on_account(to))
             .and_then(|a| s.agents.get(a))
             .is_some_and(|a| a.host == host)
     };
     s.msgs()
-        .values()
-        .filter(|m| !m.silent() && here(&m.to))
+        .iter()
+        .filter(|(id, m)| {
+            !m.silent()
+                && !m.expired(now)
+                && !resting.contains(*id)
+                && !(quiet && s.held_quiet(id, now))
+                && here(&m.to)
+        })
         .count()
 }
 
@@ -1528,9 +1588,16 @@ impl Io for HostIo {
     }
 
     fn unrung(&self) -> usize {
-        self.0
-            .view()
-            .map_or(0, |v| unrung_on(&v.state, &self.0.cfg.host))
+        let dir = self.0.cfg.config_dir.as_deref();
+        // As the delivery loop reads them.
+        let window = dir
+            .and_then(|d| crate::fleet_config::tell_digest_sec(d).ok())
+            .unwrap_or(crate::fleet_config::DEFAULT_TELL_DIGEST_SEC);
+        let quiet = crate::fleet_config::tells_quiet(dir);
+        let window = chrono::Duration::seconds(window as i64);
+        self.0.view().map_or(0, |v| {
+            unrung_on(&v.state, &self.0.cfg.host, Utc::now(), quiet, window)
+        })
     }
 
     fn last_update(&self) -> Result<Option<chrono::DateTime<Utc>>, String> {
@@ -2937,18 +3004,20 @@ where
     Ok(())
 }
 
+/// Whether `p` is a program as the shell sees it: a file with an execute bit.
+pub(crate) fn runs(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// Every `agent-fleet` file on `path`, in PATH order, each once (a directory listed twice, or a
 /// link to a file already seen, is one).
 pub fn on_path(path: &std::ffi::OsStr) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     std::env::split_paths(path)
         .map(|d| d.join("agent-fleet"))
-        // As the shell sees it: a file without an execute bit is passed over.
-        .filter(|p| {
-            use std::os::unix::fs::PermissionsExt;
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .filter(|p| runs(p))
         .filter(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
         .collect()
 }
@@ -3657,6 +3726,56 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(left.len(), 2, "no build dir, no .prev: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_guard_fails_or_hangs_is_never_installed() {
+        for (guard, said) in [
+            ("echo boom >&2; exit 101", "boom"),
+            ("exit 2", "failed on `ls`"),
+            ("sleep 30", "gave no answer"),
+        ] {
+            let ok = builds(r#""$(git -C "$src" rev-parse HEAD)""#);
+            let asks = format!(
+                "echo 'if [ \"$1\" = hook ]; then {guard}; fi' >> \"$root/bin/agent-fleet\"\n"
+            );
+            let (_t, origin, clone, exe) = fixture_with(&format!("{ok}{asks}"));
+            newer(&origin);
+            let err = format!("{:#}", update(&clone, &exe, None).await.unwrap_err());
+            assert!(err.contains(said) && err.contains("is kept"), "{err}");
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        }
+    }
+
+    /// The guard of a build is asked about `ls`, and told of nothing that leads to the fleet.
+    #[tokio::test]
+    async fn a_builds_guard_is_asked_apart_from_the_fleet() {
+        let d = tempfile::tempdir().unwrap();
+        let (new, seen) = (d.path().join("new"), d.path().join("seen"));
+        let body = format!(
+            "#!/bin/sh\n{{ echo \"$*\"; cat; echo; env; }} > '{}'\n",
+            seen.display()
+        );
+        crate::write_script(&new, &body);
+        guards(&new).await.unwrap();
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        assert!(
+            seen.starts_with("hook bash\n") && seen.contains("\"ls\""),
+            "{seen}"
+        );
+        for key in [
+            "AGENT_FLEET_HUB=",
+            "TOKEN",
+            "HERDR",
+            "TMUX",
+            "AGENT_FLEET_HOST=",
+        ] {
+            assert!(!seen.contains(key), "{key}: {seen}");
+        }
+        let home = seen
+            .lines()
+            .find_map(|l| l.strip_prefix("AGENT_FLEET_HOME="));
+        assert!(!Path::new(home.unwrap()).exists(), "it is gone after it");
     }
 
     #[tokio::test]
@@ -6225,51 +6344,100 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
     }
 
     #[test]
-    fn a_tell_counts_until_it_is_rung_when_it_rings_by_itself_and_its_agent_is_here() {
-        use crate::event::{Actor, ActorKind, Envelope};
-        let mut s = State::default();
-        let mut n = 0;
-        let mut apply = |kind, from: &str, re: Option<&str>, body: serde_json::Value| {
-            n += 1;
-            let actor = Actor {
-                kind,
-                id: from.into(),
+    fn only_a_tell_due_to_ring_now_counts() {
+        use crate::event::Level;
+        use crate::state::{Msg, Role};
+        use crate::tell::Mail;
+        let now = Utc::now();
+        let min = chrono::Duration::minutes;
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        let (imp, there) = ("agent:h/s/imp", "agent:o/s/b");
+        let mut fleet = State::default();
+        for (id, host, level) in [
+            (root, "h", Level::RootCoordinator),
+            (lead, "h", Level::DomainLead),
+            (imp, "h", Level::Implementer),
+            (there, "o", Level::Implementer),
+        ] {
+            let agent = serde_json::json!({"host": host, "state": "idle", "since": now});
+            fleet
+                .agents
+                .insert(id.into(), serde_json::from_value(agent).unwrap());
+            let role = Role {
+                level,
+                lead: None,
+                domain: None,
+                by: root.into(),
+                since: now,
             };
-            let body: Known = serde_json::from_value(body).unwrap();
-            let mut e = Envelope::new(actor, "p", body);
-            e.id = format!("{n:026}");
-            e.re = re.map(String::from);
-            let e = e.into_event();
-            s.apply(&e);
-            (e.id, unrung_on(&s, "h"))
+            fleet.roles.insert(id.into(), role);
+        }
+        // (the case, its tells as (to, from, kind, minutes ago), those that count)
+        type Tells<'a> = &'a [(&'a str, &'a str, &'a str, i64)];
+        let cases: [(&str, Tells, usize); 10] = [
+            ("a tell due to ring", &[(imp, lead, "ASK", 0)], 1),
+            ("one to another host", &[(there, lead, "ASK", 0)], 0),
+            ("a status line", &[(imp, "host:h", "IDLE", 0)], 0),
+            ("an expired one", &[(imp, lead, "ASK", 25 * 60)], 0),
+            ("a quiet one that waits", &[(lead, imp, "INFO", 5)], 0),
+            (
+                "a quiet one whose wait is over",
+                &[(lead, imp, "INFO", 15)],
+                1,
+            ),
+            (
+                "a quiet one goes along with one that rings, which alone counts",
+                &[(lead, imp, "INFO", 5), (lead, imp, "ASK", 0)],
+                1,
+            ),
+            (
+                "two for a digest that is not due",
+                &[(root, imp, "DONE", 2), (root, lead, "DONE", 1)],
+                0,
+            ),
+            (
+                "two for a digest that is due",
+                &[(root, imp, "DONE", 6), (root, lead, "DONE", 1)],
+                2,
+            ),
+            (
+                "one that wakes the coordinator",
+                &[(root, imp, "BLOCKED", 0)],
+                1,
+            ),
+        ];
+        let count = |s: &State, quiet| unrung_on(s, "h", now, quiet, min(5));
+        let with = |tells: Tells| {
+            let mut s = fleet.clone();
+            for (n, (to, from, kind, ago)) in tells.iter().enumerate() {
+                let msg = Msg {
+                    from: (*from).into(),
+                    to: (*to).into(),
+                    kind: (*kind).into(),
+                    reference: "r".into(),
+                    text: "t".into(),
+                    since: now - min(*ago),
+                };
+                s.mail.insert(n.to_string(), Mail::sent(msg));
+            }
+            s
         };
-        let up = |host: &str, id: &str| {
-            serde_json::json!({"type": "agent.up", "data": {"host": host, "agent": id,
-                "pane": "p1", "state": "idle"}})
-        };
-        let tell = |to: &str, kind: &str| {
-            serde_json::json!({"type": "msg.sent", "data": {"to": to, "kind": kind,
-                "ref": "r", "text": "t"}})
-        };
-        let (host, agent) = (ActorKind::Host, ActorKind::Agent);
-        let (here, there) = ("agent:h/s/a", "agent:o/s/b");
-        apply(host, "host:h", None, up("h", here));
-        apply(host, "host:o", None, up("o", there));
-        assert_eq!(
-            apply(agent, here, None, tell(there, "ASK")).1,
-            0,
-            "another host"
-        );
-        assert_eq!(
-            apply(host, "host:h", None, tell(here, "IDLE")).1,
-            0,
-            "a status line"
-        );
-        let (id, count) = apply(agent, there, None, tell(here, "ASK"));
-        assert_eq!(count, 1);
-        let rung = serde_json::json!({"type": "msg.delivered", "data": {"to": here,
-            "observed": "idle", "attempts": 1, "ack": true}});
-        assert_eq!(apply(host, "host:h", Some(&id), rung).1, 0, "rung");
+        for (case, tells, due) in cases {
+            assert_eq!(count(&with(tells), true), due, "{case}");
+        }
+        // With the switch off a quiet kind rings at once.
+        assert_eq!(count(&with(&[(lead, imp, "INFO", 5)]), false), 1);
+        // Stopped on its account, it cannot be rung.
+        let mut stopped = with(&[(imp, lead, "ASK", 0)]);
+        let stop = crate::state::signalled("account", None, "claude", now).unwrap();
+        stopped.episodes.insert(imp.into(), stop);
+        assert_eq!(count(&stopped, true), 0);
+        // Rung, it no longer counts.
+        let mut rung = with(&[(imp, lead, "ASK", 0)]);
+        for (id, mail) in std::mem::take(&mut rung.mail) {
+            rung.mail.insert(id, Mail::delivered(mail.msg, now, 1));
+        }
+        assert_eq!(count(&rung, true), 0);
     }
 
     #[tokio::test]
@@ -6334,7 +6502,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
     }
 
     #[tokio::test]
-    async fn tells_hold_an_update_for_fifteen_minutes_at_most() {
+    async fn tells_hold_an_update_for_three_minutes_at_most() {
         let (_t, origin, clone, exe) = fixture();
         let first = sh(&clone, &["rev-parse", "HEAD"]);
         newer(&origin);
@@ -6349,7 +6517,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             io.tells.set(2);
             let mut t = Timer::default();
             timer(&io, &c, &mut t).await;
-            io.passes(14);
+            io.passes(2);
             timer(&io, &c, &mut t).await;
             assert_eq!(io.asked.get(), 0);
             if rung {

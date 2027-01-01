@@ -62,6 +62,8 @@ The board shows the same things, and it is where you answer.
 - The fleet on this machine: run `agent-fleet ui` in your own terminal.
 - On a server: [The hub on your own server](../README.md#the-hub-on-your-own-server).
 
+A task's name opens its page, with its questions and your answers and a field to write about it;
+**Reply** under a report goes on from that report. Both say who gets your words before you send them.
 A task you type into the board reaches the coordinator as your own words. One that your program
 sends reaches it as a message from an agent.
 

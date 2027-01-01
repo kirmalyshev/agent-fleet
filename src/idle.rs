@@ -1801,6 +1801,7 @@ mod tests {
                     pane: Some("w:1".into()),
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&spawn),

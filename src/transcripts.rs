@@ -20,13 +20,7 @@ fn claudes(profile: &crate::fleet_config::Profile) -> bool {
     sessions_of(&profile.kind) == Sessions::Claude
 }
 
-/// The folder name for `path` under `<config dir>/projects/` and the scratch root: every char
-/// that is not an ASCII letter or digit a `-`.
-pub fn encode(path: &str) -> String {
-    path.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
+pub use crate::program::project_folder as encode;
 
 /// The claude config dir the agent ran with: the profile's own `env`, else the inherited
 /// `CLAUDE_CONFIG_DIR` unless the profile unsets it, else the default `~/.claude`.

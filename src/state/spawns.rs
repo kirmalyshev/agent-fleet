@@ -1237,6 +1237,7 @@ impl State {
             pane,
             worktree: d.worktree.clone(),
             error: None,
+            model: None,
         };
         sp.phase = SpawnPhase::Up {
             answer: SpawnAnswer { result, at: e.ts },
@@ -2013,6 +2014,7 @@ mod tests {
             pane: Some(pane.into()),
             worktree: Some("/w".into()),
             error: None,
+            model: None,
         }
     }
 
@@ -2224,6 +2226,7 @@ mod tests {
             pane: None,
             worktree: None,
             error: Some(SPAWN_EXPIRED.into()),
+            model: None,
         };
         let s = State::fold(&[
             req,
@@ -2247,6 +2250,7 @@ mod tests {
             pane: None,
             worktree: None,
             error: Some("no pane".into()),
+            model: None,
         };
         let t1 = Utc::now();
         let t2 = t1 + chrono::Duration::seconds(5);
@@ -2298,6 +2302,7 @@ mod tests {
                 pane: None,
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&id);
@@ -2338,6 +2343,7 @@ mod tests {
             pane: None,
             worktree: wt.map(str::to_string),
             error: None,
+            model: None,
         };
         let mut s = State::default();
         let now = Utc::now();
@@ -2459,6 +2465,7 @@ mod tests {
                         pane: None,
                         worktree: Some("/checkout/main".into()),
                         error: None,
+                        model: None,
                     }),
                     None,
                 )
@@ -2526,6 +2533,7 @@ mod tests {
             pane: None,
             worktree: Some("/wt/dev".into()),
             error: None,
+            model: None,
         };
         s.spawns.insert(
             "e1".into(),
@@ -2561,6 +2569,7 @@ mod tests {
                         pane: None,
                         worktree: Some(tree.into()),
                         error: None,
+                        model: None,
                     }),
                     None,
                 )
@@ -2711,6 +2720,7 @@ mod tests {
                     pane: None,
                     worktree: Some("/w/spawned".into()),
                     error: None,
+                    model: None,
                 }),
                 None,
             )
@@ -2756,6 +2766,7 @@ mod tests {
                 pane: Some("w:dv-1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2769,6 +2780,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: Some("not this host's answer".into()),
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -3124,6 +3136,7 @@ mod tests {
                         pane: None,
                         worktree: Some(tree.into()),
                         error: None,
+                        model: None,
                     }),
                     None,
                 )
@@ -3667,6 +3680,7 @@ mod tests {
                 pane: None,
                 worktree: Some(tree.into()),
                 error: None,
+                model: None,
             });
             let at = result.is_some().then(Utc::now);
             let sp = Spawn::requested(req, "x".into(), "p".into(), Utc::now())

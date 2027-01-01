@@ -39,6 +39,7 @@ mod failures;
 mod files;
 mod force;
 pub(crate) mod gate_green;
+mod guards;
 pub(crate) mod handover;
 mod late;
 pub(crate) mod orphans;
@@ -288,6 +289,8 @@ pub(crate) struct Host {
     force_said: Mutex<HashSet<(String, &'static str)>>,
     /// The agents a program was started for since the start records were last looked at.
     programs_started: Mutex<std::collections::BTreeSet<String>>,
+    /// The agents whose guard the last scan did not find.
+    guards_gone: Mutex<std::collections::BTreeSet<String>>,
     proofs: starts::Proofs,
     /// Guarded work a restart does not stop (a detached gate being followed, #1412).
     parked: Mutex<std::collections::BTreeSet<String>>,
@@ -796,6 +799,7 @@ impl Host {
             power: Mutex::default(),
             freeing: Mutex::default(),
             programs_started: Mutex::default(),
+            guards_gone: Mutex::default(),
             proofs: Default::default(),
             parked: Mutex::default(),
             typing: Default::default(),
@@ -1764,19 +1768,24 @@ impl Host {
         }
     }
 
-    /// The git lock on every tree an agent here has (`treelock::keep`, #1544).
+    /// The git lock on every tree an agent here has (`treelock::keep`, #1544). It reads a view
+    /// of its own: the scan's is as old as its walk of the trees, and a retire asked since then
+    /// lifts the lock and must find it stay off (#2028).
     async fn lock_trees(
         &self,
-        view: &Arc<View>,
         repos: &[String],
         all: &[(String, bool)],
         owners: &HashMap<String, Vec<String>>,
         ground: &crate::connected::Ground,
     ) {
+        let view = match self.view() {
+            Ok(view) => view,
+            Err(e) => return eprintln!("agent-fleet host: worktree locks: {e:#}"),
+        };
         let host = self.cfg.host.clone();
         let mut trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
         trees.retain(|(_, tree)| ground.may_lock(tree));
-        let (view, repos) = (view.clone(), repos.to_vec());
+        let repos = repos.to_vec();
         let done = tokio::task::spawn_blocking(move || {
             crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
         });
@@ -1879,6 +1888,7 @@ impl Host {
             .scan_agents(&list, &panes, &procs, &before, gap, prev)
             .await;
         self.restart_dry(&procs).await;
+        self.watch_guards(&procs).await;
         // Hogs are judged by ownership, never command names: every descendant of a herdr pane
         // shell is an agent's work; a merge/build gate is the tree of the lock holder. An
         // `agent-fleet` process itself holds the merge gate lock, so its tree is owned too.
@@ -1915,8 +1925,7 @@ impl Host {
         let mut proved = self.host_proofs(&procs).await;
         let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
             self.dead_trees(state, known, mine, &all, &herdr, &unanswered, &ground);
-        self.lock_trees(&view, &repo_list, &all, &owners, &ground)
-            .await;
+        self.lock_trees(&repo_list, &all, &owners, &ground).await;
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
@@ -4170,6 +4179,54 @@ fn programs() -> Vec<HostProgram> {
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::checkpoint::host::{EVENTS_MAX, dedupe_worthy};
+
+    /// #2028: the scan takes its view, walks the trees for minutes and locks after that. A
+    /// retire asked in between lifts the lock, and the scan must not put it back.
+    #[tokio::test]
+    async fn a_scan_that_began_before_a_retire_does_not_lock_its_tree_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("none.sock");
+        let host = crate::spawn::tests::host_at(dir.path(), sock, false);
+        let co = dir.path().canonicalize().unwrap().join("co");
+        std::fs::create_dir(&co).unwrap();
+        let wt = co.with_file_name("wt");
+        let git = |args: &[&str]| {
+            let ran = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(["-c", "commit.gpgsign=false", "-c", "maintenance.auto=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "git {args:?}: {ran:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let tree = wt.to_string_lossy().into_owned();
+        git(&["worktree", "add", "-q", &tree, "-b", "feat"]);
+        let append = |e| host.replica.lock().unwrap().append(&e).unwrap();
+        append(replacement(&host, "w:1"));
+        let repos = [co.to_string_lossy().into_owned()];
+        let owners = HashMap::from([(tree.clone(), vec!["agent:h/s/a".to_string()])]);
+
+        let ground = host.ground(&host.view().unwrap().state);
+        host.lock_trees(&repos, &[], &owners, &ground).await;
+        assert!(crate::treelock::ours(&wt), "control: an up agent's tree");
+
+        let lifted = crate::treelock::lift(&wt);
+        let ask = Known::RetireRequested(crate::event::RetireRequested {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            decide: None,
+            rule: None,
+            replace_lead: None,
+        });
+        append(host.presence(ask).into_event());
+        host.lock_trees(&repos, &[], &owners, &ground).await;
+        assert!(!crate::treelock::ours(&wt), "locked again under the retire");
+        drop(lifted);
+    }
 
     #[test]
     fn a_tree_an_agent_made_itself_is_not_locked_by_its_mark() {

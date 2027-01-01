@@ -190,7 +190,18 @@ fn decide(
 /// Up or held, and no retire of it under way: a retire lifts the lock, and must find it off.
 fn holds(s: &State, agent: &str, now: DateTime<Utc>) -> bool {
     (s.agents.contains_key(agent) || crate::doctor::held(s, agent, now).is_some())
-        && !matches!(s.life(agent, now), Life::Retiring | Life::Retired)
+        && !retire_asked(s, agent, now)
+        && s.life(agent, now) != Life::Retired
+}
+
+/// A retire of `agent` is asked and not answered, also once its pane is closed and it is down.
+/// It counts no longer than any host may still run it (`retire::serve::due`), so that one nobody
+/// answers does not leave the tree unlocked.
+fn retire_asked(s: &State, agent: &str, now: DateTime<Utc>) -> bool {
+    let life = s.agents.get(agent).map(|a| a.life.as_str());
+    s.retires_of(agent).any(|r| {
+        r.open() && !r.newer_life(life) && now - r.since <= crate::state::REQUEST_MAX_AGE * 2
+    })
 }
 
 /// Dead on the proof a retire of its tree needs (`tree::may_retire`); an agent the state has
@@ -324,6 +335,10 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::event::{
+        Actor, ActorKind, AgentDown, BlockerRaised, Envelope, Known, RetireOutcome,
+        RetireRequested, RetireResult,
+    };
 
     const ME: &str = "agent:h/s/a";
 
@@ -389,6 +404,113 @@ mod tests {
         let lifted = lift(Path::new(&wt));
         assert!(sh(&co, &["worktree", "remove", &wt]).0);
         drop(lifted);
+    }
+
+    fn fold(
+        s: &mut State,
+        actor: &str,
+        body: Known,
+        task: Option<&str>,
+        re: Option<&str>,
+    ) -> String {
+        let kind = match actor.starts_with("host:") {
+            true => ActorKind::Host,
+            false => ActorKind::Agent,
+        };
+        let actor = Actor {
+            kind,
+            id: actor.into(),
+        };
+        let mut e = Envelope::new(actor, "p", body).into_event();
+        e.task = task.map(str::to_string);
+        e.re = re.map(str::to_string);
+        s.apply(&e);
+        e.id
+    }
+
+    /// Up, with a wait it declared itself: that holds it also once down, so its tree stays its
+    /// own. A hold on a task would not: a down orphans an implementer's tasks.
+    fn held_up() -> State {
+        let mut s = up();
+        let waits = Known::BlockerRaised(BlockerRaised {
+            agent: None,
+            what: "a review".into(),
+            owner: None,
+            unblocks_when: None,
+            wake_at: None,
+            pid: None,
+            started: None,
+        });
+        fold(&mut s, ME, waits, None, None);
+        s
+    }
+
+    fn ask_retire(s: &mut State) -> String {
+        let ask = Known::RetireRequested(RetireRequested {
+            agent: ME.into(),
+            host: "h".into(),
+            decide: None,
+            rule: None,
+            replace_lead: None,
+        });
+        fold(s, "agent:h/s/lead", ask, None, None)
+    }
+
+    fn close(s: &mut State) {
+        let down = Known::AgentDown(AgentDown {
+            agent: ME.into(),
+            reason: None,
+            session: None,
+        });
+        fold(s, "host:h", down, None, None);
+    }
+
+    /// #2028: a retire closes the pane first and removes the tree after it, so a scan between
+    /// the two sees an agent that is down, held and not yet retired.
+    #[test]
+    fn no_lock_while_a_retire_is_asked_also_once_the_agent_is_down() {
+        let (_d, co, wt) = repo();
+        let mut s = held_up();
+        close(&mut s);
+        scan(&s, &co, &wt, Utc::now());
+        assert!(
+            ours(Path::new(&wt)),
+            "control: a held agent's tree is its own"
+        );
+
+        let mut s = held_up();
+        ask_retire(&mut s);
+        close(&mut s);
+        let lifted = lift(Path::new(&wt));
+        scan(&s, &co, &wt, Utc::now());
+        assert_eq!(read(Path::new(&wt)), None, "locked between lift and remove");
+        assert!(sh(&co, &["worktree", "remove", &wt]).0);
+        drop(lifted);
+    }
+
+    /// A retire that ends without a removal, or that nobody ever answers, gives the lock back.
+    #[test]
+    fn a_retire_that_is_refused_or_never_answered_gives_the_lock_back() {
+        let (_d, co, wt) = repo();
+        let mut s = up();
+        let id = ask_retire(&mut s);
+        scan(&s, &co, &wt, Utc::now());
+        assert_eq!(read(Path::new(&wt)), None);
+        let no = Known::RetireResult(RetireResult::new(
+            ME.into(),
+            RetireOutcome::Refused,
+            "work left".into(),
+        ));
+        fold(&mut s, "host:h", no, None, Some(&id));
+        scan(&s, &co, &wt, Utc::now());
+        assert!(ours(Path::new(&wt)), "refused");
+
+        drop(lift(Path::new(&wt)));
+        assert!(unlock(&co, &wt));
+        ask_retire(&mut s);
+        let past = crate::state::REQUEST_MAX_AGE * 2 + chrono::Duration::minutes(1);
+        scan(&s, &co, &wt, Utc::now() + past);
+        assert!(ours(Path::new(&wt)), "never answered");
     }
 
     #[test]

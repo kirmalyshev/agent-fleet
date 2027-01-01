@@ -550,6 +550,38 @@ impl Store {
         Ok(out)
     }
 
+    /// The newest `limit` records made since `since` that may hold the person's words, the
+    /// newest first: what they sent and answered, and what was said in `pane`, with its text.
+    /// Found by the ids, which are ULIDs: the hub does nothing else while this runs, and by the
+    /// types alone it reads every message of the log (3 s on 1.7 million events, 0.2 s so).
+    pub fn persons_records(
+        &self,
+        pane: &str,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<(Event, Option<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.json, s.text FROM events e INDEXED BY sqlite_autoindex_events_1
+             LEFT JOIN said s ON s.id = e.id
+             WHERE e.id >= ?1 AND e.type IN ('msg.sent', 'ask.answered', 'said.kept')
+             AND (json_extract(e.json, '$.actor.kind') = 'human'
+                  OR e.type = 'said.kept' AND json_extract(e.json, '$.actor.id') = ?2)
+             ORDER BY e.seq DESC LIMIT ?3",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let from = since.timestamp_millis().max(0) as u64;
+        let from = ulid::Ulid::from_parts(from, 0).to_string();
+        let rows = stmt.query_map(params![from, pane, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (json, text) = row?;
+            out.push((serde_json::from_str(&json)?, text));
+        }
+        Ok(out)
+    }
+
     /// Deletes the texts of what `which` picks, and overwrites them in the file; the events
     /// stay. Returns their ids. The pages from before are still in the write-ahead file until
     /// [`Store::clear_wal`] says so, and a copy of the log made before keeps them.

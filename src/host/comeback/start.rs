@@ -724,6 +724,7 @@ impl Host {
                 answer: None,
                 reason: "that return after a crash is over".into(),
                 standing: None,
+                quoted: None,
             });
             self.publish(self.presence(body).re(id)).await;
         }
