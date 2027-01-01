@@ -1,5 +1,6 @@
 // Which column each card of the fleet goes in, ported from the board at `/` (`kanbanCards`).
 import {taskState, TERMINAL, type Task} from './board.ts';
+import type {TaskWait} from './waits.ts';
 
 export type Agent = {state?: string; host?: string; since: string};
 export type KTask = Task & {goal?: {goal: string} | null; title?: string; url?: string | null; since: string; blocked_by?: string[]; lead?: string | null; owner?: string | null; phase?: {owner?: string; last_owner?: string; released_at?: string}};
@@ -19,7 +20,7 @@ export type Fleet = {
 
 export const COLUMNS = [['you', 'Waiting on you'], ['blocked', 'Blocked'], ['review', 'In review'], ['working', 'Working'], ['queued', 'Queued'], ['done', 'Done, 24 h']] as const;
 export type Column = (typeof COLUMNS)[number][0] | 'owner' | 'idle';
-export type KCard = {col: Column; since: string; who?: string | null; reason?: string; id?: string; task?: KTask; agent?: string; ask?: KAsk; askId?: string; spawn?: Spawn};
+export type KCard = {col: Column; since: string; who?: string | null; reason?: string; wait?: TaskWait; id?: string; task?: KTask; agent?: string; ask?: KAsk; askId?: string; spawn?: Spawn};
 
 /** A column draws its first cards; Queued runs to hundreds. */
 export const COLUMN_CAP = 50;
@@ -37,7 +38,7 @@ const short = (id: string) => id.replace(/^task:/, '');
  * finished in the last day. The first rule that matches picks the column. "owner" is not a
  * column: every open task with no live owner is in the "Needs an owner" group (#785).
  */
-export function kanbanCards(s: Fleet, now: number): KCard[] {
+export function kanbanCards(s: Fleet, now: number, waits: Record<string, TaskWait> = {}): KCard[] {
   const cards: KCard[] = [];
   const tasked = new Set<string>();
   const askTask = new Set<string>();
@@ -84,7 +85,7 @@ export function kanbanCards(s: Fleet, now: number): KCard[] {
     if (live) tasked.add(live);
     if (askTask.has(id)) continue;
     const [col, reason, since] = why(live, [id, task]);
-    cards.push({col, id, task, who: owner || previousOwner(task), reason, since});
+    cards.push({col, id, task, who: owner || previousOwner(task), reason, since, wait: waits[id]});
   }
   for (const [id, spawn] of Object.entries(s.queued ?? {})) {
     if (spawn.phase?.phase === 'left') continue;
@@ -108,7 +109,7 @@ export function matching(cards: KCard[], s: Fleet, filter: string, under: Record
   const wanted = filter.trim().toLowerCase();
   if (!wanted) return cards;
   return cards.filter(c =>
-    [c.id, c.task?.title, c.who, c.who ? under[c.who] : undefined, c.task?.lead, c.reason, c.ask?.question, c.spawn?.request.target, c.spawn?.request.host, c.who ? s.agents[c.who]?.host : undefined]
+    [c.id, c.task?.title, c.who, c.who ? under[c.who] : undefined, c.task?.lead, c.reason, c.wait?.who, c.ask?.question, c.spawn?.request.target, c.spawn?.request.host, c.who ? s.agents[c.who]?.host : undefined]
       .join(' ')
       .toLowerCase()
       .includes(wanted),

@@ -5306,7 +5306,7 @@ pub(crate) mod tests {
         fake_host_at(nobody, status, program, screen_echo, config_dir, fs).await
     }
 
-    pub(super) async fn fake_host_at(
+    pub(crate) async fn fake_host_at(
         (dir, hub): (&Path, &str),
         status: &str,
         program: &str,

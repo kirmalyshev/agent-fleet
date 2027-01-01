@@ -10,6 +10,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {ExtLink} from '../ExtLink.tsx';
 import {colorsOf, daysOf, heldDays, partSaid, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
 import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
@@ -136,6 +137,8 @@ function Days({view, days, today, frame}: {view: View; days: string[]; today: st
   );
 }
 
+const OPEN = {display: 'inline-flex', alignItems: 'center', minHeight: 44} as const;
+
 /** The tapped square's name, on a phone. */
 function Panel({mark, group, close}: {mark: Mark; group: string; close: () => void}) {
   return (
@@ -144,7 +147,7 @@ function Panel({mark, group, close}: {mark: Mark; group: string; close: () => vo
         <Text weight="bold" wordBreak="break-word">{mark.title}</Text>
         <Text color="secondary">{`${dayName(mark.day, false)} · ${group}`}</Text>
         <HStack hAlign="between">
-          {mark.url ? <Link hasUnderline style={{display: 'inline-flex', alignItems: 'center', minHeight: 44}} href={mark.url} {...(mark.url.startsWith('#') ? null : {target: '_blank', rel: 'noreferrer'})}>Open</Link> : <span />}
+          {!mark.url ? <span /> : mark.url.startsWith('#') ? <Link hasUnderline style={OPEN} href={mark.url}>Open</Link> : <ExtLink style={OPEN} href={mark.url} rel="noreferrer">Open</ExtLink>}
           <Button label="Close" variant="ghost" size="sm" onClick={close} />
         </HStack>
       </VStack>

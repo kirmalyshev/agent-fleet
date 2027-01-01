@@ -11,6 +11,7 @@ merge/gate_trees 1 asks sweep::before_fleet
 mux/orca 1 carries out what spawn or a retire asks, on a tree the fleet made
 mux/t3code 3 carries out what spawn or a retire asks, on a tree the fleet made; one takes back its own
 mux/tmux 3 carries out what spawn or a retire asks, on a tree the fleet made; one takes back its own
+program/codex/guard 1 the group of the codex it started itself a moment ago to ask it, not reaped yet
 retire 4 an extra tree asks sweep::before_fleet; one named by its path asks retire::needs_yes unless a person said yes, the agent's own is one the fleet made; the host's sweep asks before it plans; the script is worktree's and tui's
 rotate 1 only asks (signal 0)
 scan 1 only asks (signal 0)

@@ -6,7 +6,7 @@ import {Token} from '@astryxdesign/core/Token';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 
 // No state is red here: red is for what is broken now and needs a person.
-const TONES: Record<string, 'success' | 'warning'> = {working: 'success', blocked: 'warning', unknown: 'warning', failed: 'warning', 'input-required': 'warning'};
+const TONES: Record<string, 'success' | 'warning'> = {working: 'success', waits: 'warning', blocked: 'warning', unknown: 'warning', failed: 'warning', 'input-required': 'warning'};
 
 /** A task's state, or a gate's; an agent's is `AgentState`. */
 export function State({state}: {state: string}) {

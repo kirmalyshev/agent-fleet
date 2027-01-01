@@ -9,12 +9,13 @@ import {MultiSelector} from '@astryxdesign/core/MultiSelector';
 import {proportional, Table, useTableSortable, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {readAddress} from '../address.ts';
-import {AgentLink} from '../agentLink.tsx';
+import {AgentLink, useRunsOn} from '../agentLink.tsx';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {ForGoal} from '../ForGoal.tsx';
 import type {KTask} from '../kanban.ts';
 import {Cell, State, Tag} from '../Cells.tsx';
 import {shortId} from '../findings.ts';
+import {waitWords} from '../waits.ts';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
 import {count, offWords, partialWords, priceNote, type Sum} from '../tokens.ts';
@@ -84,6 +85,7 @@ function Goal({id}: {id: string}) {
 const titleOf = (t: Row) => (
   <VStack gap={0.5}>
     {titleLink(t)}
+    {t.wait && <Text type="supporting" display="block" wordBreak="break-word">{waitWords(t.wait)}</Text>}
     <Goal id={t.id} />
   </VStack>
 );
@@ -99,12 +101,18 @@ const blockersOf = (t: Row) =>
     '0'
   );
 
-const owner = (t: Row, more?: string) => (
-  <VStack gap={0.5}>
-    {t.head ? <Text display="block"><AgentLink agent={t.head} /></Text> : <Cell isCode>–</Cell>}
-    <Members id={t.id} agents={t.owner && t.owner !== t.head ? [t.owner] : []} more={more} />
-  </VStack>
-);
+/** Details names the one who works, with its program and model (#3258): also an owner the cell already names, where there is something to say of it. */
+function Owner({t, more}: {t: Row; more?: string}) {
+  const runs = useRunsOn(t.owner);
+  return (
+    <VStack gap={0.5}>
+      {t.head ? <Text display="block"><AgentLink agent={t.head} /></Text> : <Cell isCode>–</Cell>}
+      <Members id={t.id} agents={t.owner && (t.owner !== t.head || runs) ? [t.owner] : []} more={more} withRuns />
+    </VStack>
+  );
+}
+
+const owner = (t: Row, more?: string) => <Owner t={t} more={more} />;
 
 const COLUMNS: TableColumn<Row>[] = [
   {key: 'id', header: 'Task', sortable: true, width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},

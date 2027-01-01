@@ -1053,6 +1053,7 @@ async fn run_spawn(
             level: r.level,
             scratch: scratch.as_deref(),
             args: &prof.args,
+            given: shell,
         })?;
         prof.args.extend(more);
     }
@@ -1073,6 +1074,43 @@ async fn run_spawn(
         }
         _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
+    // Last, with every argument it will have: nothing is typed any more but the start. The file
+    // that answers is the one the pane starts, and it is asked with the variables it starts with.
+    let pane = made.pane.as_deref().unwrap_or_default();
+    let (env, unset) = (&prof.env, &prof.unset_env);
+    let mut program = crate::program::start::found(&prof.kind, env, None);
+    let proof = Program::of(&prof.kind).and_then(|p| Some((p.process, p.start.proof?.env)));
+    let checked = match (&grok_program, proof, &program) {
+        (Some(file), ..) => Some((crate::kill::GROK, file, &[][..])),
+        (None, Some((word, vars)), Some(file)) if shell => Some((word, file, vars)),
+        _ => None,
+    };
+    let checked = match checked {
+        None => None,
+        Some((word, file, vars)) => Some(Checked {
+            word,
+            file: file.clone(),
+            bin: crate::tmpdir::bin(&r.agent)
+                .with_context(|| format!("{word}: no folder for its link"))?,
+            vars,
+        }),
+    };
+    let mut told = None;
+    if let Some(c) = &checked {
+        told = Some(c.first(&host.cfg.mux, pane, &r.name).await?);
+        program = Some(c.link());
+    }
+    let more = crate::program::start::proved(
+        &prof.kind,
+        program,
+        told.clone(),
+        &prof.args,
+        &wt,
+        env,
+        unset,
+    )
+    .await?;
+    prof.args.extend(more);
     let pane = made.pane.as_deref().unwrap_or_default();
     // A coordinator or a lead (#1538), whichever brief file it was rendered from.
     let brief = match r.level {
@@ -1140,7 +1178,16 @@ async fn run_spawn(
     let _briefing = host.briefing(pane);
     let mut tries = 0;
     let started = Utc::now();
+    let mut again = false;
     let sent = loop {
+        // A line was typed since: the shell tells anew what this start meets.
+        if again
+            && let Some(c) = &checked
+            && Some(c.told(&host.cfg.mux, pane, &r.name).await?) != told
+        {
+            bail!("the pane's shell changed between two starts, so it is not started again");
+        }
+        again = true;
         agent_start(host, &r.name, &prof, pane).await?;
         host.program_started(&r.agent);
         // #2237: a command the shell dropped, or a program that ended at once.
@@ -3322,27 +3369,7 @@ async fn grok_prepare(
     )
     .await
     .context("grok HOME export")?;
-    // The pane has a `PATH` of its own: it must start the file that was checked, not the first
-    // `grok` it finds.
-    let bin = scratch.join("bin");
-    let link = bin.join(crate::kill::GROK);
-    std::fs::create_dir_all(&bin).context("grok: make the agent's bin")?;
-    if let Err(e) = std::fs::remove_file(&link)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e).context("grok: replace the link");
-    }
-    std::os::unix::fs::symlink(program, &link).context("grok: link the checked program")?;
-    pane_run_confirmed(
-        &host.cfg.mux,
-        pane,
-        &r.name,
-        "grok PATH export",
-        &path_first_line(&bin),
-        &resolves_guard(crate::kill::GROK, &link),
-    )
-    .await
-    .context("grok PATH export")
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3809,6 +3836,11 @@ pub(crate) mod tests {
         script: Mutex<BTreeMap<String, Vec<Value>>>,
         /// Runs on each call's method before the reply: a test's way to change the log mid-spawn.
         on_call: OnCall,
+        /// The setup lines typed so far, after what the pane's start-up files did: the shell that
+        /// tells what a start meets has run them.
+        shell: Mutex<Vec<String>>,
+        /// What the pane's shell runs at each prompt.
+        at_prompt: Mutex<String>,
     }
 
     type OnCall = Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>;
@@ -3830,6 +3862,9 @@ pub(crate) mod tests {
                         .push((m.clone(), req["params"].clone()));
                     if let Some(f) = f.on_call.lock().unwrap().as_ref() {
                         f(&m);
+                    }
+                    if let Some(text) = req["params"]["text"].as_str() {
+                        f.typed(text);
                     }
                     let reply = {
                         let mut sc = f.script.lock().unwrap();
@@ -3872,6 +3907,25 @@ pub(crate) mod tests {
                 });
             }
         }
+        fn typed(&self, text: &str) {
+            let mut shell = self.shell.lock().unwrap();
+            if ["export ", "unset ", "set +x"]
+                .iter()
+                .any(|s| text.starts_with(s))
+            {
+                shell.push(text.into());
+            }
+            if !text.contains("-told") {
+                return;
+            }
+            let late = self.at_prompt.lock().unwrap();
+            let lines = format!("{}\n{late}\n{text}\n", shell.join("\n"));
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", &lines]).env_remove("CODEX_HOME");
+            sh.env("HOME", crate::tmpdir::base().unwrap());
+            sh.output().unwrap();
+        }
+
         pub(crate) fn on(&self, f: impl Fn(&str) + Send + Sync + 'static) {
             *self.on_call.lock().unwrap() = Some(Box::new(f));
         }
@@ -6895,28 +6949,6 @@ profile = "devin"
         );
     }
 
-    /// The pane's line and its proof, run by a shell: another `grok` in front fails the guard.
-    #[test]
-    fn the_pane_is_proven_to_start_the_checked_grok() {
-        let d = tempfile::tempdir().unwrap();
-        let (bin, other) = (d.path().join("a bin"), d.path().join("other"));
-        for dir in [&bin, &other] {
-            std::fs::create_dir_all(dir).unwrap();
-            crate::write_script(&dir.join("grok"), "#!/bin/sh\n");
-        }
-        let run = |setup: String| {
-            let guard = resolves_guard("grok", &bin.join("grok"));
-            let out = std::process::Command::new("/bin/sh")
-                .args(["-c", &format!("{setup}; echo $((0{guard}))")])
-                .env("PATH", format!("{}:/usr/bin:/bin", other.display()))
-                .output()
-                .unwrap();
-            out.status.success()
-        };
-        assert!(run(path_first_line(&bin)));
-        assert!(!run(":".to_string()), "the other program is still first");
-    }
-
     /// The signed-out screen of Grok Build 2.0.25 (`tmux capture-pane`), art left out.
     #[tokio::test]
     async fn a_guarded_grok_starts_asking_and_a_signed_out_one_gets_no_key() {
@@ -7443,6 +7475,9 @@ profile = "devin"
             std::fs::create_dir_all(&bin).unwrap();
             crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
         }
+        if kind == "codex" {
+            crate::program::codex_stand_in(None);
+        }
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         // Only claude needs its browser tools left on here (its browser-off args read a config
@@ -7614,16 +7649,151 @@ profile = "devin"
         }
     }
 
+    /// A spawn of codex in a worktree that holds `config` as the repository's, under `more` of
+    /// its profile: how it ended, and whether the program was started.
+    async fn guarded_codex(config: &str, more: &str) -> (Option<String>, bool) {
+        codex_after("", "", config, more).await
+    }
+
+    /// The same in a pane whose start-up files ran `startup` and which runs `at_prompt` at each
+    /// prompt.
+    async fn codex_after(
+        startup: &str,
+        at_prompt: &str,
+        config: &str,
+        more: &str,
+    ) -> (Option<String>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml_path = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml_path).unwrap();
+        let codex = "[profiles.codex]\nkind = \"codex\"\nprefix = \"cx-\"\n";
+        std::fs::write(&toml_path, format!("{body}\n{codex}{more}\n")).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir_all(wt.join(".codex")).unwrap();
+        std::fs::write(wt.join(".codex/config.toml"), config).unwrap();
+        let made = [("worktree.create", vec![created(wt.to_str().unwrap())])];
+        let (host, stub) = run(dir.path(), &made).await;
+        stub.shell.lock().unwrap().push(startup.into());
+        *stub.at_prompt.lock().unwrap() = at_prompt.into();
+        let mut r = req(None);
+        r.profile = "codex".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let error = result(&host).unwrap().error;
+        let calls = stub.calls.lock().unwrap();
+        (error, calls.iter().any(|(m, _)| m == "agent.start"))
+    }
+
+    /// It would skip the guard and run on: it is not started, and the spawn says why.
+    #[tokio::test]
+    async fn a_codex_that_would_skip_the_guard_is_not_started() {
+        let no = "does not run the fleet's guard";
+        crate::program::codex_stand_in(None);
+        assert_eq!(guarded_codex("", "").await, (None, true));
+        // The folder is trusted for the run, so the repository's own config counts.
+        let (e, started) = guarded_codex("[features]\nhooks = false\n", "").await;
+        assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
+        // The codex on the profile's PATH is the one that starts, so it is the one asked.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let old = "#!/bin/sh\n[ $1 = --help ] && echo ' --no-daemon' && exit\nread a; read b; read c\n\
+                   echo '{\"id\":2,\"result\":{\"data\":[]}}'\n";
+        crate::write_script(&elsewhere.path().join("codex"), old);
+        let path = format!("env = {{ PATH = {:?} }}", elsewhere.path());
+        let (e, started) = guarded_codex("", &path).await;
+        assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
+        let none = "#!/bin/sh\n[ $1 = --version ] && echo codex-cli 0.155.0\n";
+        crate::write_script(&elsewhere.path().join("codex"), none);
+        let (e, started) = guarded_codex("", &path).await;
+        assert!(!started && e.as_ref().unwrap().contains("0.155.0"), "{e:?}");
+        let (e, started) = guarded_codex("", "args = [\"--profile\", \"work\"]").await;
+        assert!(
+            !started && e.as_ref().unwrap().contains("--profile"),
+            "{e:?}"
+        );
+    }
+
+    fn key_file(file: &Path, value: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(file, value).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// The config that is asked is the one that starts: the pane's shell says which, not the host.
+    #[tokio::test]
+    async fn codex_is_asked_with_the_config_of_its_panes_shell() {
+        crate::program::codex_stand_in(None);
+        let d = tempfile::tempdir().unwrap();
+        let (off, on) = (d.path().join("off"), d.path().join("o n"));
+        for (home, hooks) in [(&off, false), (&on, true)] {
+            std::fs::create_dir(home).unwrap();
+            let config = format!("[features]\nhooks = {hooks}\n");
+            std::fs::write(home.join("config.toml"), config).unwrap();
+        }
+        let no = "does not run the fleet's guard";
+        for (home, starts) in [(&off, false), (&on, true)] {
+            let home = home.display().to_string();
+            let set = format!("export CODEX_HOME='{home}'");
+            let key = d.path().join("key");
+            key_file(&key, &home);
+            let by_file = format!("env_file = {{ CODEX_HOME = {key:?} }}");
+            let by_profile = format!("env = {{ CODEX_HOME = {home:?} }}");
+            for (startup, more) in [(&*set, ""), ("", &*by_file), ("", &*by_profile)] {
+                let (e, started) = codex_after(startup, "", "", more).await;
+                assert_eq!(started, starts, "{startup}{more}: {e:?}");
+                assert!(
+                    starts || e.as_ref().is_some_and(|e| e.contains(no)),
+                    "{more}: {e:?}"
+                );
+            }
+        }
+        // Set, but no program gets it.
+        let here = format!("CODEX_HOME='{}'", off.display());
+        assert_eq!(codex_after(&here, "", "", "").await, (None, true));
+    }
+
+    /// What the shell sets or takes out at each prompt stands above what the profile sets.
+    #[tokio::test]
+    async fn a_config_picked_at_each_prompt_is_asked_whatever_the_profile_says() {
+        crate::program::codex_stand_in(None);
+        let d = tempfile::tempdir().unwrap();
+        let usual = crate::tmpdir::base().unwrap().join(".codex");
+        let (off, on) = (d.path().join("off"), d.path().join("on"));
+        for (home, hooks) in [(&off, false), (&on, true), (&usual, false)] {
+            std::fs::create_dir_all(home).unwrap();
+            let config = format!("[features]\nhooks = {hooks}\n");
+            std::fs::write(home.join("config.toml"), config).unwrap();
+        }
+        let set = |home: &Path| format!("export CODEX_HOME='{}'", home.display());
+        let key = d.path().join("key");
+        for (late, profiles, starts) in [
+            (set(&off), &on, false),
+            (set(&on), &off, true),
+            ("unset CODEX_HOME".into(), &on, false),
+        ] {
+            key_file(&key, &profiles.display().to_string());
+            for more in [
+                format!("env = {{ CODEX_HOME = {profiles:?} }}"),
+                format!("env_file = {{ CODEX_HOME = {key:?} }}"),
+            ] {
+                let (e, started) = codex_after("", &late, "", &more).await;
+                assert_eq!(started, starts, "{late} {more}: {e:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_codex_start_trusts_its_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
+        crate::program::codex_stand_in(None);
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         std::fs::write(
             &toml_path,
             format!(
-                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--x\"]\nprefix = \"cx-\"\n"
+                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--search\"]\nprefix = \"cx-\"\n"
             ),
         )
         .unwrap();
@@ -7655,7 +7825,7 @@ profile = "devin"
             .clone();
         assert_eq!(start["kind"], "codex");
         let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
-        assert_eq!(args[..2], ["--x", "-c"]);
+        assert_eq!(args[..2], ["--search", "-c"]);
         let v: toml::Table = toml::from_str(&args[2]).unwrap();
         // As given and as codex's cwd sees it: a symlinked path (macOS /var, /tmp) is keyed by both.
         let real = std::fs::canonicalize(&real_dir).unwrap();
@@ -7669,6 +7839,10 @@ profile = "devin"
         }
         // An outdated codex asks to update before its prompt: the brief would wait on it.
         assert_eq!(args[3..5], ["-c", "check_for_update_on_startup=false"]);
+        // The fleet's guard, for this run only.
+        for (i, start) in crate::program::CODEX_GUARD.iter().enumerate() {
+            assert!(args[6 + 2 * i].starts_with(start), "{args:?}");
+        }
     }
 
     #[tokio::test]
@@ -12989,14 +13163,16 @@ env = { API_KEY = "sk-made-up-env" }"#,
             args.windows(2).any(|w| w == ["--name", "coordinator"]),
             "{args:?}"
         );
+        crate::program::codex_stand_in(None);
         let more = |kind: &str, level, args: &[String]| {
             let at = crate::program::start::At {
                 tree: "/w/a",
-                real: "/w/a".into(),
+                real: "/".into(),
                 home: None,
                 level,
                 scratch: None,
                 args,
+                given: true,
             };
             Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()
         };

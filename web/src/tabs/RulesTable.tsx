@@ -30,7 +30,7 @@ const MERGE = {ask: 'You, each one', visible: 'You, for what a user sees', leads
 function Holds({now, next, waits}: {now: string; /** What the Save asked for. */ next?: string; waits?: Waits}) {
   const words = (w: string) => <Text weight={w.startsWith('You') ? 'semibold' : 'normal'}>{w}</Text>;
   if (!waits) return words(now);
-  const pr = <ExtLink href={waits.url} hasUnderline>{`#${waits.number}`}</ExtLink>;
+  const pr = <ExtLink href={waits.url}>{`#${waits.number}`}</ExtLink>;
   const line = (before: ReactNode, after: string) => <Text display="block" wordBreak="break-word">{before}{pr}{after}</Text>;
   if (waits.is === 'open' && !waits.holds) return waits.mine ? line(`${next} once you merge `, '') : line(`${next} once `, ' merges');
   const said =
@@ -219,7 +219,7 @@ function Models({projects, token}: {projects: Project[]; token: string}) {
       {all.flatMap(m => (m.repo ? [
         <Text key={`${m.project} ${m.role}`} display="block" wordBreak="break-word">
           {`${m.project} sets ${m.role} itself: ${m.model}, in `}
-          {m.repo.link ? <ExtLink href={m.repo.link} hasUnderline>{m.repo.file}</ExtLink> : m.repo.file}
+          {m.repo.link ? <ExtLink href={m.repo.link}>{m.repo.file}</ExtLink> : m.repo.file}
           {'.'}
         </Text>,
       ] : []))}

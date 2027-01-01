@@ -1470,7 +1470,8 @@ hub address in the unit (the host never reads it from a data directory its agent
 writes `/etc/systemd/system/agent-fleet-host.service`. At each start the launcher puts the token in a new session
 keyring as a possessor-only key, drops to your user and starts your `agent-fleet host`; the host takes
 the key once, revokes it and turns non-dumpable, so a same-uid process can neither read the key nor the
-host's memory. Then stop and disable the host's user unit, delete the host token file you passed (only
+host's memory. The `coordinator tick` the host starts gets no token either: it hands what it writes
+to the host, which posts only what a tick writes. Then stop and disable the host's user unit, delete the host token file you passed (only
 that one), and `systemctl daemon-reload && systemctl enable --now agent-fleet-host`. To pick up a new
 launcher, run `host-install` again. Install it only after every host runs a binary that has
 `host-install`. Limit: the host binary the launcher starts is the user's, which self-update
@@ -1896,6 +1897,23 @@ show each tell twice.
   holes hold there, and with no question asked they weigh more: a hook over its 30 s lets the call
   pass (#2941), the agent can edit the plugin (#2948), and `agy`'s own tools that write or delete
   files are not asked about.
+- Codex gets `hook bash` from the fleet at each spawn, in a worktree and in place, on its command
+  line and for that run only: nothing is written into the checkout or into `~/.codex`. The
+  fleet confirms exactly this one hook in your place, and no other: a hook of anybody else still
+  waits for your review, and the ones you trusted run beside it. While one waits, a spawn stops at
+  codex's question about it: review it once in codex, or remove it. The guard sees what codex runs in
+  its shell tool, not its other tools. The host asks codex
+  before each start whether it runs the guard, and starts it only on a yes. Codex says no when its
+  config, or the repository's, switches hooks off. An agent also needs a codex that knows
+  `--no-daemon`, 0.156 or newer: an older one may work in a server in the background that has no
+  guard, so it is refused (`codex update`; one before 0.126 has no such command, install it anew).
+  A codex agent that runs while you update the fleet goes on, and meets this at its next start. A
+  restart asks again before it closes anything. The codex that is asked is the one that starts, with
+  the `CODEX_HOME` and `HOME` of the agent's own shell: if a
+  start-up file of the host's shell makes `codex` an alias, a function or another program, the
+  spawn is refused and says which of them it is, never what an alias or a function holds. In the
+  `args` of a codex profile use `-c key=value` in place of `--profile`, which cannot be asked about. On
+  [T3 Code](#run-on-t3-code) the fleet hands codex no arguments, so it runs without the guard there.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
   The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every
@@ -2133,7 +2151,9 @@ A named instance adds `--instance <name>` after `tick` (in the plist, one more `
 
 `agent-fleet doctor`, run on the host where the root coordinator is up, shows a `tick` finding
 when no tick ever completed there, or the last one did more than 30 minutes ago: the host is not
-running, or the command fails. A `--dry-run` or a failed tick does not count.
+running, or the command fails. A `--dry-run` or a failed tick does not count, and neither does one
+whose tell or `pr.state` was refused or could not be kept (a 409 is no such refusal: the fleet moved on
+meanwhile). The host's log has the reason.
 Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
@@ -2472,6 +2492,20 @@ phone the pane opens as **Read**, the last 200 lines brought up to date about ev
 page is in sight; **Screen** is the exact terminal, and dragging up there reads back all 2000. An
 Orca pane has no read-back.
 
+**A pane with nothing to read back.** A program that draws on the terminal's alternate screen keeps
+its earlier text to itself, so the multiplexer holds only the screen and History cannot show more.
+Claude Code's [fullscreen renderer](https://code.claude.com/docs/en/fullscreen) draws so; its
+classic renderer does not. This holds for every pane, spawned, adopted or the coordinator's. History
+says that nothing is kept above the screen where the multiplexer tells: tmux says when a program is
+on the alternate screen, and History then leaves out the lines from before the program took it;
+herdr says only that no row is above, which is also so for a pane that has printed no more than a
+screen. Scroll such a program in its own terminal.
+
+Which renderer a Claude Code uses follows its own rules: its environment variables, its `tui`
+setting, and else its own default, which depends on your setup. A spawned claude and the
+coordinator do not read your user settings, so your `tui` setting there does not reach them; it
+reaches one you started yourself and then adopted.
+
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
 
@@ -2537,6 +2571,11 @@ shapes as in Panes and in the Agents and Tree tables: a spinner while it works, 
 waits for a person, a check when done, a ring when idle, a triangle when stuck. A name whose agent
 has a terminal in Panes is a link to it; Alt+O on the card in focus goes to the lead's when the card
 names one and else the asker's. A Kanban card has **Open pane** for its agent.
+Under an agent's name on the Agents tab a line says what it runs on, and so do a task's
+**Details** on Tasks and its Kanban card, of the agent that works on it: `Claude Code · Opus 5.6`.
+The model is the one it wrote most with on the newest day its host counted [tokens](#tokens) for
+it, so an agent whose helpers wrote more than it did shows theirs. With no count, the profile stands
+in its place: `Cursor · profile fast`.
 On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
 with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
 not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
@@ -2864,10 +2903,17 @@ the key file, `key@<path>`, shared by every profile that names it. For an OpenRo
 host that has the file asks OpenRouter every 5 minutes what the key may still spend; the quota
 list and the board say `$12.34 left`, or `no limit set` for a key without a cap. With nothing
 left, or when claude reports `API Error: 402`, the profile takes no spawn and a stopped agent
-moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. The
+moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. An
+agent refused like this with nobody above it and no `on_quota` to move to, as a coordinator, is a card in your Inbox with the
+refusal's own words; it goes once a turn of the agent ends. The
 balance of the OpenRouter account itself is not readable with an ordinary key: a capped key on
 an empty account shows money left until a request is refused. For another provider the account
 is separate, and no balance is read.
+
+A key with money left can still be refused, when what is left is less than a request may cost
+(`you requested up to N tokens, but can only afford M`). The fleet sees that at the refusal, not
+before it. The key of a coordinator started by `agent-fleet coordinator claude` is read by no
+host: only a profile's `env_file` names a key to the fleet.
 
 ### Run on Orca
 
@@ -3226,6 +3272,28 @@ could not be written, the command ends with an error and prints the one that wri
 tasks that nobody holds, or a person does, go to their lead, all in one message a day, which says of
 each whether anybody has begun or who holds it. A yes on a card makes no task yet: the lead that asked makes it in the same turn, with
 `agent-fleet task add <task> --queued --due <time>`.
+
+**When a task waits** (#3241), `task ls`, `ps`, `agent-fleet tui`, the board's Tasks and Kanban
+say for whom, and `task show` says it in a whole sentence. The state reads `waits` in place of plain
+`working`, but for an open question while its agent works: a question stops no agent. It is read
+from what holds the task: an open question, a blocker, or a task before it. Name the party of a
+blocker with `--owner`:
+
+```sh
+agent-fleet block 7-release "a key for the test payments" --owner "Acme support" --until "they send it"
+```
+
+| `--owner` | The task says |
+|---|---|
+| an agent, by its id or short name, or a task | `Waits for <it>` |
+| `human:<name>` or `operator` | `Waits for the operator` (on the board: `Waits for you`) |
+| anything else, in your words | `Waits for <that>, outside the fleet`, with the time of the next look or `no next look set`, and `no agent works on it` when its owner does not work |
+| none | `Waits, for whom is not said` |
+
+A mistyped name of an agent therefore reads as outside the fleet. Of several waits the task says
+one: the operator, else outside, else not said, else inside. `ps` lists the ones an agent holds;
+queued ones are in `task ls`. The task's state and every ring stay
+as they are.
 
 ## When an agent stops
 

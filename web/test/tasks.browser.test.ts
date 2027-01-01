@@ -11,6 +11,7 @@ const amy = 'agent:studio/acme/amy';
 const zoe = 'agent:studio/acme/zoe';
 const board: Board = {
   ...TABLES,
+  running_on: {[amy]: 'Claude Code · Opus 5.6'},
   state: {
     ...BOARD.state,
     agents: {[amy]: {state: 'working', host: 'studio', since: ago(1)}},
@@ -23,6 +24,8 @@ const board: Board = {
   task_window: {total: 3, shipped: 3},
 };
 const {open} = fakeHub(path => (path.startsWith('/board') ? board : undefined));
+const held = {'task:shop/1': {kind: 'outside', who: 'Acme support', what: 'a key', timed: true, idle: true, holds: true}};
+const {open: openWaiting} = fakeHub(path => (path.startsWith('/board') ? {...board, waits: held} : undefined));
 
 /** The titles as the table has them, top to bottom. */
 const titles = async (tab: Page) => (await tab.getByRole('table').getByRole('row').locator('td:nth-child(2)').allInnerTexts()).join(' ');
@@ -174,5 +177,37 @@ test('Enter pressed as soon as a result is on the screen takes it', async () => 
     });
     await field.fill('amy');
     await tab.getByRole('heading', {level: 1, name: 'Agents'}).waitFor({timeout: 10_000});
+  });
+});
+
+test('a task in work that waits says for whom under its title, and reads waits', async () => {
+  await openWaiting('#tab=tasks&token=good', wide, async tab => {
+    await tab.getByText('Waits for Acme support, outside the fleet · no next look set · no agent works on it').waitFor();
+    await tab.getByRole('row').getByText('waits', {exact: true}).waitFor();
+  });
+});
+
+// #3258. The hub says the line; the page shows it wherever the agent is named, and none it was not given.
+test('an agent\'s program and model stand under its name, on Agents and under a task, on a phone too and in light', async () => {
+  for (const [hash, viewport, colorScheme] of [['agents', wide.viewport, 'dark'], ['agents', {width: 390, height: 800}, 'light'], ['tasks', wide.viewport, 'light']] as const) {
+    await open(`#tab=${hash}&token=good`, {viewport, colorScheme}, async tab => {
+      await tab.getByRole('table').first().waitFor();
+      if (hash === 'tasks') {
+        // Not in the row itself: Details says it of the agent that works.
+        assert.equal(await tab.getByText(/Claude Code ·/).filter({visible: true}).count(), 0);
+        await tab.getByText('Details', {exact: true}).first().click();
+      }
+      await tab.getByText(/Claude Code · Opus 5\.6/).filter({visible: true}).first().waitFor();
+      assert.equal(await tab.getByText(/Claude Code ·/).filter({visible: true}).count(), 1);
+    });
+  }
+});
+
+test('a hub from before sends no line, and the page draws the names without one', async () => {
+  delete board.running_on;
+  await open('#tab=agents&token=good', wide, async tab => {
+    await tab.getByRole('table').waitFor();
+    await tab.getByRole('table').getByText('amy', {exact: true}).first().waitFor();
+    assert.equal(await tab.getByText(/Claude Code/).count(), 0);
   });
 });

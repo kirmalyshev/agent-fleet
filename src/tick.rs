@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub mod handed;
 pub mod scheduled;
 
 /// The `ref` and kind of the tell a tick injects. The exact ref is the pending-wake dedupe, so

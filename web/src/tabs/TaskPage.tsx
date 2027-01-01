@@ -89,7 +89,7 @@ export function TaskPage({id, board, token, skew}: {id: string; board: Board; to
         <Heading level={1} wordBreak="break-word">{task.title || id.replace(/^task:/, '')}</Heading>
         {isMobile && !(webUrl(task.url) && refLabel(task.url!) === id.replace(/^task:/, '')) && <Text type="code" color="secondary" wordBreak="break-word">{id.replace(/^task:/, '')}</Text>}
         {/* Kanban and Tasks led straight to it before: here it stands by the title. */}
-        {webUrl(task.url) && <Text display="block" wordBreak="break-word"><ExtLink href={task.url!} hasUnderline tooltip={task.url!} style={isMobile ? TALL : undefined}>{`Open ${refLabel(task.url!)}`}</ExtLink></Text>}
+        {webUrl(task.url) && <Text display="block" wordBreak="break-word"><ExtLink href={task.url!} tooltip={task.url!} style={isMobile ? TALL : undefined}>{`Open ${refLabel(task.url!)}`}</ExtLink></Text>}
         <ForGoal task={task} board={board} />
         <Card padding={isMobile ? 3 : 4}>
           <VStack gap={2}>
