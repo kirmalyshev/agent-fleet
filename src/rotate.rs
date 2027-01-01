@@ -1168,8 +1168,9 @@ pub(crate) struct Prepared {
 }
 
 /// The fresh session of `agent` for `pane`: its prompt with `handover` in it, written to a file
-/// of its own, and its command, from the machine's config as it is now.
-pub(crate) fn prepare(
+/// of its own, and its command, from the machine's config as it is now. Refused, with nothing
+/// written, while the fleet's guard cannot be found.
+pub(crate) async fn prepare(
     cfg_dir: &Path,
     agent: &str,
     pane: &str,
@@ -1177,6 +1178,7 @@ pub(crate) fn prepare(
     at: Option<&Path>,
 ) -> Result<Prepared> {
     use crate::setup;
+    crate::lean::guard::admitted(None).await?;
     let folder = coordinator_folder(cfg_dir)?;
     let dir = std::path::absolute(cfg_dir)?;
     let name = name_of(agent, pane)?.to_string();
