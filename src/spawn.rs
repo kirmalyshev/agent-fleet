@@ -7799,6 +7799,46 @@ profile = "devin"
         assert!(!stub.calls().iter().any(|m| m == "agent.wait"));
     }
 
+    /// A program whose hooks spoke reports its prompt too: `working` alone may be its start.
+    #[tokio::test]
+    async fn working_is_no_proof_where_the_programs_hooks_are_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut r = req(None);
+        r.agent = "agent:h/s/cx-7".into();
+        let since = Utc::now();
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: r.agent.clone(),
+        };
+        let signal = Known::AgentSignal(AgentSignal {
+            agent: r.agent.clone(),
+            program: "codex".into(),
+            signal: "context_reset".into(),
+            detail: None,
+        });
+        let event = Envelope::new(actor, "p", signal).into_event();
+        host.replica.lock().unwrap().append(&event).unwrap();
+        let got = super::pane::first_message_taken(&host, &r, "codex", "w:1", since)
+            .await
+            .unwrap();
+        assert!(matches!(got, super::Brief::NeverTook));
+    }
+
+    #[tokio::test]
+    async fn a_screen_not_read_once_does_not_fail_a_first_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = [("pane.read", vec![err("busy"), pane_read("")])];
+        let (host, stub) = run(dir.path(), &script).await;
+        let mut r = req(None);
+        r.agent = "agent:h/s/cx-7".into();
+        let got = super::pane::first_message_taken(&host, &r, "codex", "w:1", Utc::now())
+            .await
+            .unwrap();
+        assert!(matches!(got, super::Brief::Taken { .. }));
+        assert!(stub.calls().iter().filter(|m| *m == "pane.read").count() > 1);
+    }
+
     #[tokio::test]
     async fn a_codex_resting_at_done_gets_its_brief() {
         let _typed = crate::program::start::TypedOnly::here();

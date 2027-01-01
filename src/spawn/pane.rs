@@ -118,11 +118,16 @@ async fn no_key(host: &Host, pane: &str, typed: bool) -> Option<Brief> {
 }
 
 /// How long a program started with its brief as its first message has to show a turn.
-const FIRST_TURN_WAIT: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 60_000 });
+const FIRST_TURN_WAIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 60_000 });
 
-/// Whether the turn of a first message began (#3290), with nothing typed. Proof is the
-/// program's own report of a prompt, or the agent seen `working`: `done` and `idle` are also
-/// what a program shows that never started one.
+/// How long of that the program's own report is waited for before `working` may stand for it.
+const REPORT_WAIT: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 20_000 });
+
+/// Whether the turn of a first message began (#3290), with nothing typed. The proof is the
+/// program's own report of the prompt. `working` stands for it only where no report can come,
+/// told by this: nothing of the program's hooks was heard since the start, and the report had
+/// its time. A program whose hooks spoke reports its prompt too, and `working` alone may be
+/// its start, before any turn. `done` and `idle` are never proof.
 pub(super) async fn first_message_taken(
     host: &Host,
     r: &SpawnRequested,
@@ -131,25 +136,32 @@ pub(super) async fn first_message_taken(
     since: chrono::DateTime<chrono::Utc>,
 ) -> Result<Brief> {
     let sock = &host.cfg.mux;
-    let deadline = tokio::time::Instant::now() + FIRST_TURN_WAIT;
+    let start = tokio::time::Instant::now();
     loop {
         if host.reported_prompt(&r.agent, kind, since) {
             return Ok(Brief::Taken { n: 1 });
         }
-        let working = json!({ "target": r.name, "until": ["working"], "timeout_ms": 1_000 });
-        if herdr_call(sock, "agent.wait", working).await.is_ok() {
-            return Ok(Brief::Taken { n: 1 });
-        }
-        let screen = screen_text(sock, pane)
-            .await
-            .context("cannot read the screen after the start")?;
-        if let Some(cause) = blocking_screen(Some(kind), &screen) {
+        // A screen that cannot be read is read again: the agent may be at work behind it.
+        let screen = screen_text(sock, pane).await;
+        if let Ok(screen) = &screen
+            && let Some(cause) = blocking_screen(Some(kind), screen)
+        {
             return Ok(Brief::Blocked { cause });
         }
         if at_bare_shell(sock, pane).await == Some(true) {
             return Ok(Brief::Ended { typed: false });
         }
-        if tokio::time::Instant::now() >= deadline {
+        if screen.is_ok()
+            && start.elapsed() >= REPORT_WAIT
+            && !host.reported_any(&r.agent, kind, since)
+        {
+            let working = json!({ "target": r.name, "until": ["working"], "timeout_ms": 1_000 });
+            if herdr_call(sock, "agent.wait", working).await.is_ok() {
+                return Ok(Brief::Taken { n: 1 });
+            }
+        }
+        if start.elapsed() >= FIRST_TURN_WAIT {
+            screen.context("cannot read the screen after the start")?;
             return Ok(Brief::NeverTook);
         }
         tokio::time::sleep(crate::pane_shell::INPUT_SETTLE).await;

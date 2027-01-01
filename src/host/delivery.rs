@@ -1264,6 +1264,16 @@ impl Host {
         self.prompt_seen(agent, kind, since, true, None)
     }
 
+    /// Whether anything of `agent`'s program's (`kind`) hooks was heard after `since`.
+    pub(crate) fn reported_any(&self, agent: &str, kind: &str, since: DateTime<Utc>) -> bool {
+        self.view().is_ok_and(|v| {
+            v.events.iter().rev().any(|e| {
+                matches!(&e.body, Body::Known(Known::AgentSignal(d))
+                    if d.agent == agent && d.program == kind && e.ts >= since)
+            })
+        })
+    }
+
     /// After a ring at `rung`: whether `to`'s program (`kind`) reported the turn it started
     /// (`prompt`), waiting up to `PROMPT_WAIT`. Only an agent whose program has reported a
     /// `prompt` under that name before is asked — a pane's name outlives a program swapped in

@@ -5591,8 +5591,10 @@ arguments end with `--` and one line: that the file is the brief the fleet gives
 read and followed, and read again after a compaction. Nothing of the brief is typed. Claude Code
 may read that folder without asking. The file lives and goes with the scratch. The line is in no
 start record, and a restart or a hand-off that copies a running agent's arguments leaves it out.
-The brief counts as taken when the program reports the prompt, or the agent is seen `working`,
-within 60 s; `done` and `idle` prove nothing. Else the spawn fails (`the agent was started with
+The brief counts as taken when the program reports the prompt within 60 s. The agent seen
+`working` stands for that report only where none can come: nothing of the program's hooks was
+heard since the start, 20 s on. `done` and `idle` prove nothing, and a screen that cannot be
+read is read again until the time is up. Else the spawn fails (`the agent was started with
 its brief as its first message and no turn of it was seen`, a blocking screen's cause, or `the
 program ended before it took the brief`), and nothing is typed in its place. A profile whose
 arguments hold `--` of its own, T3 Code and every other program are given the brief as below.
