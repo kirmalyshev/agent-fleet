@@ -583,7 +583,7 @@ fn would_start<'a>(
 
 /// Whether nobody has been started on `work`.
 fn unstarted(work: &GivenWork) -> bool {
-    work.chat.is_some() && work.phase.is_open() && work.agents.is_empty()
+    work.chat.is_some() && matches!(work.phase, GivenPhase::Open) && work.agents.is_empty()
 }
 
 /// What `follow` prints as it ends; `None` while it waits on. `at_once`: `--now`; `limit`: the
