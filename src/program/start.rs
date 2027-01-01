@@ -2,12 +2,16 @@
 //! share, and the questions the fleet asks by `kind`; an unknown kind gets the answer that stands
 //! here.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
 use super::Program;
 use crate::event::Level;
+
+/// The seconds after which `hook bash` refuses, for a program that passes a call whose hook runs
+/// over its limit. A variable, not a flag: an older binary after a roll back reads past it.
+pub(crate) const HOOK_SECS: &str = "AGENT_FLEET_HOOK_SECS";
 
 /// The mark of an agent that asks nothing, for its guard (`kill::wide`): the fleet's own start
 /// puts it where only the hook reads it, or where a command the agent runs cannot change it.
@@ -28,6 +32,10 @@ pub(crate) struct Start {
     /// it needs is done: mostly the answer to "do you trust this folder?", which would hold the
     /// brief.
     pub args: Option<StartArgs>,
+    /// What must be true of a start before the program runs, asked of its final arguments: at a
+    /// spawn and at every resume. It gives the arguments this version needs beside them; an `Err`
+    /// keeps it from starting.
+    pub proof: Option<Proof>,
     /// The flag that names its log file, for a program that writes a failure only there: the
     /// host gives each agent a file it can watch, and a profile may not choose one.
     pub log_flag: Option<&'static str>,
@@ -63,6 +71,103 @@ pub(crate) struct At<'a> {
     pub scratch: Option<&'a Path>,
     /// The profile's arguments.
     pub args: &'a [String],
+    /// Whether the program gets these arguments: T3 Code starts it itself, with a model alone.
+    pub given: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Proof {
+    /// The variables that pick the program's config: the pane's shell tells them (`Told`).
+    pub env: &'static [&'static str],
+    pub ask: fn(&Final) -> Result<Vec<String>>,
+}
+
+/// What a program is given of some variables, by the shell that starts it. `None`: unset, or not
+/// exported.
+pub(crate) type Told = std::collections::BTreeMap<String, Option<String>>;
+
+/// A start as it will be: what `Start::proof` may look at.
+pub(crate) struct Final {
+    /// Every argument, in its order.
+    pub args: Vec<String>,
+    pub folder: String,
+    /// What is set and taken out on top of this process's environment.
+    pub env: std::collections::BTreeMap<String, String>,
+    pub unset: Vec<String>,
+    /// What the program gets whatever `env`, `unset` and this process say. `None`: nobody knows,
+    /// so a question may be to another config than the start's.
+    pub told: Option<Told>,
+    /// The very file that will start. `None`: none was found.
+    pub program: Option<PathBuf>,
+}
+
+/// `path`'s `name`, the one a shell would start.
+pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// The file a shell with `env` on top of this process's environment starts for `kind`. Where
+/// `bin`, the agent's own folder of links, is on that `PATH`, it is the link in it, also when a
+/// wrapper that runs by now put another folder before it.
+pub(crate) fn found(kind: &str, env: &Env, bin: Option<&Path>) -> Option<PathBuf> {
+    let word = Program::of(kind)?.process;
+    let (own, home) = machine();
+    let path = full(env, home.as_deref()).remove("PATH").map(Into::into);
+    let path: std::ffi::OsString = path.or(own)?;
+    match bin.filter(|b| std::env::split_paths(&path).any(|d| d == *b)) {
+        Some(bin) => Some(bin.join(word)),
+        None => on(&path, word),
+    }
+}
+
+type Env = std::collections::BTreeMap<String, String>;
+
+/// This process's `PATH` and the home folder. A test's start finds its own stand-in, never the
+/// machine's program.
+fn machine() -> (Option<std::ffi::OsString>, Option<PathBuf>) {
+    if cfg!(test) {
+        let base = crate::tmpdir::base();
+        (base.as_ref().map(|b| b.join("bin").into()), base)
+    } else {
+        (std::env::var_os("PATH"), crate::tmpdir::home())
+    }
+}
+
+/// `env` with each `~/` at the start of a value written out.
+fn full(env: &Env, home: Option<&Path>) -> Env {
+    let full = |v: &String| match (v.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+        _ => v.clone(),
+    };
+    env.iter().map(|(k, v)| (k.clone(), full(v))).collect()
+}
+
+/// Runs the program's `proof` of `program`, the file that will start, on a thread of its own: it
+/// may wait for the program's answer. What it returns goes behind `args`.
+pub(crate) async fn proved(
+    kind: &str,
+    program: Option<PathBuf>,
+    told: Option<Told>,
+    args: &[String],
+    folder: &str,
+    env: &Env,
+    unset: &[String],
+) -> Result<Vec<String>> {
+    let Some(proof) = Program::of(kind).and_then(|p| p.start.proof) else {
+        return Ok(Vec::new());
+    };
+    let start = Final {
+        args: args.to_vec(),
+        folder: folder.into(),
+        told,
+        program,
+        env: full(env, machine().1.as_deref()),
+        unset: unset.to_vec(),
+    };
+    tokio::task::spawn_blocking(move || (proof.ask)(&start)).await?
 }
 
 /// Whose settings the fleet can read and replace for one run (`lean.rs`): a format, so another

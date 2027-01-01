@@ -27,7 +27,17 @@ pub async fn limited(
     limit: std::time::Duration,
 ) -> Result<std::process::Output> {
     cmd.process_group(0);
-    run(cmd, limit, true).await
+    run(cmd, std::process::Stdio::null(), limit, true).await
+}
+
+/// `limited`, with `stdin` as the child's.
+pub async fn limited_fed(
+    mut cmd: tokio::process::Command,
+    stdin: std::process::Stdio,
+    limit: std::time::Duration,
+) -> Result<std::process::Output> {
+    cmd.process_group(0);
+    run(cmd, stdin, limit, true).await
 }
 
 /// `limited` for a sync caller (a `spawn_blocking` job, a CLI path): `cmd` in its own process
@@ -204,7 +214,7 @@ pub async fn limited_in_group(
     cmd: tokio::process::Command,
     limit: std::time::Duration,
 ) -> Result<std::process::Output> {
-    run(cmd, limit, false).await
+    run(cmd, std::process::Stdio::null(), limit, false).await
 }
 
 /// The bounds of the search for a hook's tree (#2433). The time is long beside one read of the
@@ -362,10 +372,11 @@ fn kill_descendants(
 
 async fn run(
     mut cmd: tokio::process::Command,
+    stdin: std::process::Stdio,
     limit: std::time::Duration,
     grouped: bool,
 ) -> Result<std::process::Output> {
-    cmd.stdin(std::process::Stdio::null())
+    cmd.stdin(stdin)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);

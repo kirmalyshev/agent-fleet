@@ -44,6 +44,7 @@ pub(super) const DEVIN: Program = Program {
         home: None,
         before_brief: BeforeBrief::Nothing,
         args: None,
+        proof: None,
         log_flag: None,
         resume: None,
         resume_word: "--resume",
@@ -73,6 +74,7 @@ pub(super) const DEVIN: Program = Program {
         sessions: Sessions::Devin,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking {
         levels: &[
             &["--permission-mode", "accept-edits"],

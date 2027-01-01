@@ -180,6 +180,8 @@ fn gate_output(
         .env_remove("AGENT_FLEET_MERGE_STACK")
         .env("FAKE_CARGO_LOG", t.join("cargo.log"))
         .env("FAKE_LIST", t.join("list"))
+        // The outer gate's git settings for its test runs would pass for this one's own (#2306).
+        .env_remove("GIT_CONFIG_SYSTEM")
         .envs(env.iter().copied())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -476,6 +478,7 @@ fn the_gate_tests_a_stack_as_it_is_and_says_its_tree() {
         .env("AGENT_FLEET_MERGE_PR", "o/r#8")
         .env("AGENT_FLEET_MERGE_BASE", &base)
         .env("FAKE_CARGO_LOG", t.path().join("cargo.log"))
+        .env_remove("GIT_CONFIG_SYSTEM")
         .envs(env)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -1401,6 +1404,7 @@ fn side_gate(leads: bool, env: &[(&str, &str)]) -> Sided {
         .env_remove("GIT_WORK_TREE")
         .env("FAKE_CARGO_LOG", t.path().join("cargo.log"))
         .env("FAKE_LIST", t.path().join("list"))
+        .env_remove("GIT_CONFIG_SYSTEM")
         .envs(env.iter().copied())
         .output()
         .unwrap();
