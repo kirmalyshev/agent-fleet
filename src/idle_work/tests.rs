@@ -372,7 +372,7 @@ fn a_word_that_an_agent_rests_comes_after_what_it_has_to_answer() {
     ));
     assert_eq!(why(&s, 599), held);
     assert_eq!(why(&s, 600), Why::Free, "offered again");
-    let until = at(600).format("%Y-%m-%dT%H:%MZ");
+    let until = at(600).format("%-d %b %H:%MZ");
     let said = page::said(&s, &w, at(599)).unwrap();
     assert_eq!(
         said,

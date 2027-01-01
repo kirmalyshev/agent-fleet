@@ -114,6 +114,7 @@ mod release_wait;
 mod remote_pane;
 mod replay;
 mod repo_scripts;
+mod rest;
 mod restart;
 mod retire;
 mod retire_state;

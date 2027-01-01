@@ -874,6 +874,7 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
     let Cmd::Wait {
         reason,
         until,
+        of,
         clear,
     } = &ctx.cli.cmd
     else {
@@ -884,6 +885,10 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
         (None, true) => None,
         _ => bail!("give a reason, or --clear"),
     };
+    if let Some(of) = of {
+        let (why, until) = (reason.map(String::as_str), until.as_deref());
+        return super::rest::wait_of(ctx, of, why, until, Utc::now()).await;
+    }
     let me = ctx.me().await?;
     let s = ctx.client()?.state().await?;
     for (id, b) in &s.blockers {

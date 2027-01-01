@@ -314,7 +314,8 @@ fn words(s: &State, id: &str, why: &Why, now: DateTime<Utc>) -> Option<String> {
         Why::Held(_)
             if let Some(AgentHold::Kept { b, .. }) = crate::doctor::holds_of(s, id, now).next() =>
         {
-            format!("kept at rest until {}: {}", b.rests_until(), b.what)
+            let until = b.quiet_until().format("%-d %b %H:%MZ");
+            format!("kept at rest until {until}: {}", b.what)
         }
         Why::Held(what) => {
             let what = what.strip_prefix("held: ").unwrap_or(what);

@@ -10,6 +10,11 @@ use crate::*;
 /// The due time `text` says: RFC 3339 with its zone, the seconds left out if wanted, and ahead
 /// of `now`. A past one is a typo, or would ring at once.
 pub(crate) fn due_at(text: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    ahead(text, now, "a due time lies ahead")
+}
+
+/// `due_at` for a time of another use; `rule` says of it that it lies ahead.
+pub(super) fn ahead(text: &str, now: DateTime<Utc>, rule: &str) -> Result<DateTime<Utc>> {
     let zoned = match text.strip_suffix(['Z', 'z']) {
         Some(local) => format!("{local}+00:00"),
         None => text.to_string(),
@@ -23,7 +28,7 @@ pub(crate) fn due_at(text: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
         })?
         .with_timezone(&Utc);
     if at <= now {
-        bail!("{text} is past: a due time lies ahead");
+        bail!("{text} is past: {rule}");
     }
     Ok(at)
 }

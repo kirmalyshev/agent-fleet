@@ -3554,7 +3554,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `hook` | Hooks for agent harnesses |
 | `resource` | Capacity rules for the resources hosts report |
 | `unblock` | Resolve a blocker by its id |
-| `wait` | Declare this agent's own wait, with no task (`wait <reason> [--until <text>]`, `wait --clear`): ps shows it held and its lead is rung HELD, not IDLE |
+| `wait` | Declare this agent's own wait, with no task (`wait <reason> [--until <text>]`, `wait --clear`): ps shows it held and its lead is rung HELD, not IDLE. `wait --of <agent> <reason> --until <time>`: a lead keeps an agent below it at rest on purpose, for at most 7 days; no IDLE about it and no cleanup of it before that time, and at it its lead is told once. A task given to it ends the rest, and so does `wait --of <agent> --clear` |
 | `hand-in` | From a chat outside the fleet: give the coordinator a task, in the person's own words (#2192). Prints its id and how to hear of it with `follow` |
 | `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
 | `ask` | Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it |

@@ -23,6 +23,7 @@ pub(crate) mod phones;
 pub(crate) mod priority;
 pub(crate) mod prs;
 pub(crate) mod remote_board;
+pub(crate) mod rest;
 pub(crate) mod rules;
 pub(crate) mod said;
 pub(crate) mod spawns;
@@ -524,14 +525,19 @@ pub(crate) enum Cmd {
         pid: Option<u32>,
     },
     /// Declare that this agent waits on something outside its tasks (its lead rings it HELD, not
-    /// IDLE). Replaces its earlier wait; it lapses once the agent works again.
+    /// IDLE). Replaces its earlier wait; it lapses once the agent works again. With `--of`, a lead
+    /// says that an agent below it rests on purpose until a time: no IDLE about it before then.
     Wait {
         /// What it waits for. Omit with --clear.
         reason: Option<String>,
-        /// The condition or time that ends it.
+        /// The condition or time that ends it. With --of a time with its zone
+        /// (2026-03-02T03:00Z), at most 7 days from now.
         #[arg(long)]
         until: Option<String>,
-        /// End its declared wait.
+        /// The agent below you that rests on purpose; a task given to it ends the rest.
+        #[arg(long, value_name = "AGENT")]
+        of: Option<String>,
+        /// End its declared wait, or with --of the rest of that agent.
         #[arg(long, conflicts_with_all = ["reason", "until"])]
         clear: bool,
     },
