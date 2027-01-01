@@ -1437,7 +1437,6 @@ const NO_TURN_SEEN: &str = "the program ended and no turn of it was seen";
 const LOOK: &str = "Before you give the task out again, look at the lines below, and at the \
                     worktree if it is still there (one with changes is kept)";
 
-/// `brief` in a file of `agent`'s scratch that only this user reads, in a folder of its own.
 /// Where the session files of `prof`'s program say that the brief in `file` began a turn.
 fn session_watch(
     prof: &Profile,
@@ -1467,6 +1466,7 @@ fn session_watch(
     })
 }
 
+/// `brief` in a file of `agent`'s scratch that only this user reads, in a folder of its own.
 fn brief_file(agent: &str, brief: &str) -> Result<PathBuf> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -2665,18 +2665,23 @@ async fn open_look(host: &Host, o: &OpenStart, now: DateTime<Utc>) -> Option<pan
         return Some(Look::TurnBegan);
     }
     let sock = &host.cfg.mux;
-    let gone = at_bare_shell(sock, &p.pane).await == Some(true)
-        || herdr_call(sock, "pane.process_info", json!({ "pane_id": p.pane }))
-            .await
-            .is_err_and(|e| crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]));
-    let end = if gone {
-        Some(Look::Gone)
-    } else if let Some(cause) = blocking_screen(Some(&p.kind), &screen_tail(sock, &p.pane).await) {
-        Some(Look::Dialog(cause))
-    } else if now - p.since >= pane::GIVE_UP_AFTER {
-        Some(Look::TimeUp)
-    } else {
-        None
+    let bare = at_bare_shell(sock, &p.pane).await == Some(true);
+    let info = herdr_call(sock, "pane.process_info", json!({ "pane_id": p.pane })).await;
+    let gone = bare
+        || info
+            .as_ref()
+            .is_err_and(|e| crate::mux::mux_gone(e, &["pane_not_found", "terminal_not_found"]));
+    let screen = crate::pane_shell::screen_text(sock, &p.pane).await;
+    let over = now - p.since >= pane::GIVE_UP_AFTER;
+    let end = match &screen {
+        _ if gone => Some(Look::Gone),
+        // A pane that cannot be asked about is not closed.
+        Err(_) if over => return Some(unanswered(host, o).await),
+        Ok(_) if over && info.is_err() => return Some(unanswered(host, o).await),
+        Ok(screen) => blocking_screen(Some(&p.kind), screen)
+            .map(Look::Dialog)
+            .or(over.then_some(Look::TimeUp)),
+        Err(_) => None,
     };
     match end {
         // What follows closes the pane: asked once more.
@@ -2684,6 +2689,20 @@ async fn open_look(host: &Host, o: &OpenStart, now: DateTime<Utc>) -> Option<pan
         Some(end) => Some(end),
         None => (o.state == pane::LeftOpen::Quiet && now - p.since >= pane::SAY_AFTER)
             .then_some(Look::SayTime),
+    }
+}
+
+/// The last word on a start whose time is up and whose pane cannot be asked about: the proofs
+/// that need no multiplexer.
+async fn unanswered(host: &Host, o: &OpenStart) -> pane::Look {
+    let (r, p) = (&o.sp.request, &o.proving);
+    let proven = declared_role(host, &r.agent, p.since).await
+        || host.reported_prompt(&r.agent, &p.kind, p.since)
+        || p.session.as_ref().is_some_and(|s| s.shows(p.since));
+    if proven {
+        pane::Look::TurnBegan
+    } else {
+        pane::Look::NoAnswer
     }
 }
 
@@ -2704,8 +2723,15 @@ async fn look_at_open(
         waits
     });
     let looks = futures_util::future::join_all(open.iter().map(|(id, o)| async move {
-        let look = tokio::time::timeout(OPEN_LOOK_CAP, open_look(host, o, now)).await;
-        (id.clone(), look.ok().flatten())
+        let look = match tokio::time::timeout(OPEN_LOOK_CAP, open_look(host, o, now)).await {
+            Ok(look) => look,
+            // Before the time is up a look that did not end says nothing.
+            Err(_) if now - o.proving.since >= pane::GIVE_UP_AFTER => {
+                Some(unanswered(host, o).await)
+            }
+            Err(_) => None,
+        };
+        (id.clone(), look)
     }))
     .await;
     for (id, look) in looks {
@@ -2719,6 +2745,11 @@ async fn look_at_open(
             }
             continue;
         }
+        // An end is never retried, so a drain waits for it (as in `adopt_started`). Where one has
+        // begun the start is left as it is: the next process adopts it.
+        let Some(_busy) = host.busy_guard(format!("open start {id}")) else {
+            continue;
+        };
         let Some(o) = open.remove(&id) else { continue };
         host.release_briefing(&o.proving.pane);
         end_open(host, &id, o, next, state).await;
@@ -2737,6 +2768,12 @@ async fn end_open(host: &Host, id: &str, o: OpenStart, end: pane::LeftOpen, stat
             "no turn of it was seen in {} minutes and its pane was closed. {LOOK}",
             pane::GIVE_UP_AFTER.num_minutes()
         ),
+        // Nothing is closed or undone for a pane nobody could look at.
+        LeftOpen::Unseen => {
+            let why = "no turn of it was seen and its pane could not be looked at, so nothing was \
+                       closed. Look at the pane, and close it, before you give the task out again.";
+            return reject(host, id, &o.sp, why, state).await;
+        }
         LeftOpen::Quiet | LeftOpen::Said => return,
     };
     let screen = screen_tail(&host.cfg.mux, &o.proving.pane).await;
@@ -8447,6 +8484,22 @@ profile = "devin"
         }
     }
 
+    /// A multiplexer that cannot be asked closes nothing: the start stays until its time is up,
+    /// then is answered failed.
+    #[tokio::test]
+    async fn an_open_start_whose_pane_cannot_be_looked_at_is_answered_and_nothing_closed() {
+        let mut left = left_open("claude").await;
+        left.script("pane.process_info", err("busy"));
+        left.script("pane.read", err("busy"));
+        left.look(chrono::Duration::seconds(30)).await;
+        assert_eq!(left.open.len(), 1);
+        left.look(pane::GIVE_UP_AFTER).await;
+        let error = result(&left.host).unwrap().error.unwrap();
+        assert!(error.contains("could not be looked at"), "{error}");
+        assert!(left.open.is_empty());
+        assert_eq!(left.called("pane.close"), 0);
+    }
+
     /// A request answered meanwhile is dropped from the open ones and nothing of it is touched.
     #[tokio::test]
     async fn an_open_start_answered_elsewhere_is_left_alone() {
@@ -12887,6 +12940,122 @@ profile = "devin"
         assert!(!adopt_started(&host, "req1", &old, &state, &[]).await);
         let got = result(&host).unwrap();
         assert!(!got.ok, "{got:?}");
+    }
+
+    /// A self-update that began waits for no end it did not see begin: the next process adopts
+    /// the start.
+    #[tokio::test]
+    async fn a_draining_host_leaves_an_open_start_as_it_is() {
+        let mut left = left_open("claude").await;
+        reported(&left.host, "agent:h/s/cx-7", "claude", Utc::now());
+        left.host.drain("test".into(), tokio::time::Instant::now());
+        left.look(chrono::Duration::seconds(30)).await;
+        assert_eq!(left.open.len(), 1);
+        assert!(result(&left.host).is_none());
+        assert_eq!(left.called("pane.close"), 0);
+    }
+
+    struct Restarted {
+        dir: tempfile::TempDir,
+        host: Arc<Host>,
+        stub: Arc<Stub>,
+        state: State,
+        sp: Spawn,
+    }
+
+    /// A claude start an earlier run made `ago` minutes back and never answered: its agent is up
+    /// and was never seen working.
+    async fn restarted(ago: i64) -> Restarted {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        let config = dir.path().join("claude");
+        std::fs::write(
+            &toml,
+            format!(
+                "{body}\n[profiles.cc]\nkind = \"claude\"\nenv = {{ CLAUDE_CONFIG_DIR = {config:?} }}\n"
+            ),
+        )
+        .unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let got = json!({ "result": { "agent": {
+            "agent": "claude", "name": "cx-7", "pane_id": "w:9", "workspace_id": "ws9"
+        } } });
+        let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let mut r = req(Some(wt.to_string_lossy().into_owned()));
+        r.profile = "cc".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        let mut state = State::default();
+        let mut up = live_agent();
+        up.pane = Some("w:9".into());
+        state.agents.insert(r.agent.clone(), up);
+        let (sp, _) = started_and_worked(r, ago);
+        Restarted {
+            dir,
+            host,
+            stub,
+            state,
+            sp,
+        }
+    }
+
+    impl Restarted {
+        async fn adopt(&self) -> bool {
+            adopt_started(&self.host, "req1", &self.sp, &self.state, &[]).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_host_adopts_a_first_message_by_the_programs_report() {
+        let after = restarted(1).await;
+        reported(&after.host, &after.sp.request.agent, "claude", Utc::now());
+        assert!(after.adopt().await);
+        assert!(result(&after.host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_host_adopts_a_first_message_by_the_session_file() {
+        let after = restarted(1).await;
+        let r = &after.sp.request;
+        let tree = crate::scan::real(r.worktree.as_deref().unwrap());
+        let file = crate::tmpdir::dir(&r.agent)
+            .unwrap()
+            .join(crate::lean::BRIEF_DIR)
+            .join("brief.md");
+        let line = crate::program::start::brief_line(&file, &r.name);
+        let said = json!({
+            "type": "user",
+            "timestamp": Utc::now().to_rfc3339(),
+            "message": { "role": "user", "content": line },
+        });
+        let folder = after
+            .dir
+            .path()
+            .join("claude/projects")
+            .join(crate::program::project_folder(&tree));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("s.jsonl"), format!("{said}\n")).unwrap();
+        assert!(after.adopt().await);
+        assert!(result(&after.host).unwrap().ok);
+    }
+
+    /// No proof after a restart says nothing of the agent: its pane is not closed for it.
+    #[tokio::test]
+    async fn a_restarted_host_with_no_proof_closes_no_pane() {
+        for (ago, answered) in [(1, false), (60, true)] {
+            let after = restarted(ago).await;
+            assert!(!after.adopt().await);
+            assert_eq!(
+                result(&after.host).is_some_and(|r| !r.ok),
+                answered,
+                "{ago}"
+            );
+            let calls = after.stub.calls();
+            assert!(!calls.iter().any(|m| m == "pane.close"), "{calls:?}");
+        }
     }
 
     #[tokio::test]

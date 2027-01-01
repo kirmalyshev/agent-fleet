@@ -5618,20 +5618,22 @@ arguments end with `--` and one line: that the file is the brief the fleet gives
 read and followed, and read again after a compaction. Nothing of the brief is typed. Claude Code
 may read that folder without asking. The file lives and goes with the scratch. The line is in no
 start record, and a restart or a hand-off that copies a running agent's arguments leaves it out.
-The brief counts as taken when the program reports the prompt, its session file holds that line
-as a user's message written since the start (`projects/<tree>/` under the Claude config dir,
+The brief counts as taken when the program reports the prompt, its session file holds that line as
+a user's message written since the start (`projects/<tree>/` under the Claude config dir,
 `sessions/<day>/` under `CODEX_HOME`; the first 1 MiB of a file), or the agent is seen `working`,
-when asked; `done` and `idle` prove nothing, and a screen that cannot be read is read again. A report made before the multiplexer could name the program (`?`) counts
-here, and no report older than the start. Once a prompt was reported the program is not started
-a second time. A start with none of these after 20 s, whose program runs and shows no blocking screen, is left
-open: the request stays unanswered, and the host looks again on each pass, its other starts going
-on. It keeps at most 4 open and begins none meanwhile. At 150 s from the start the requester (else
-the agent's lead) is told `not known yet`. The request is answered ok on a proof; failed when the
-pane is back at a shell or gone (`the program ended and no turn of it was seen`), on a blocking
-screen (its cause), or after 15 min, the proof asked once more and the pane closed. Nothing is
-typed in the line's place. A restarted host proves by the report or the session file alone, under
-the folder the profile or the home names, and closes no pane for want of it. A profile whose
-arguments hold `--` of its own, T3 Code and every other program are given the brief as below.
+when asked; `done` and `idle` prove nothing, and a screen that cannot be read is read again. A
+report made before the multiplexer could name the program (`?`) counts here, and no report older
+than the start. Once a prompt was reported the program is not started a second time. A start with
+none of these after 20 s, whose program runs and shows no blocking screen, is left open: the
+request stays unanswered, and the host looks again on each pass, its other starts going on. It
+keeps at most 4 open and begins none meanwhile. At 150 s from the start the requester (else the
+agent's lead) is told `not known yet`. The request is answered ok on a proof; failed when the pane
+is back at a shell or gone (`the program ended and no turn of it was seen`), on a blocking screen
+(its cause), or after 15 min, the proof asked once more and the pane closed; where the pane cannot
+be asked about then, failed with nothing closed. Nothing is typed in the line's place. A restarted
+host proves by the report or the session file alone, under the folder the profile or the home
+names, and closes no pane for want of it. A profile whose arguments hold `--` of its own, T3 Code
+and every other program are given the brief as below.
 
 To a program that takes none, the brief goes out the way that
 works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as

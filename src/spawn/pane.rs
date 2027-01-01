@@ -142,6 +142,8 @@ pub(super) enum LeftOpen {
     /// The program ended, or stands at the dialog named.
     Ended(Option<&'static str>),
     GivenUp,
+    /// Given up with a pane nobody could look at: nothing of it is closed.
+    Unseen,
 }
 
 /// What one look at an open start found.
@@ -152,6 +154,8 @@ pub(super) enum Look {
     Dialog(&'static str),
     SayTime,
     TimeUp,
+    /// The time is up, no proof, and the multiplexer did not answer about the pane.
+    NoAnswer,
 }
 
 impl LeftOpen {
@@ -164,6 +168,7 @@ impl LeftOpen {
             (S::Quiet | S::Said, Look::Dialog(cause)) => Some(S::Ended(Some(cause))),
             (S::Quiet, Look::SayTime) => Some(S::Said),
             (S::Quiet | S::Said, Look::TimeUp) => Some(S::GivenUp),
+            (S::Quiet | S::Said, Look::NoAnswer) => Some(S::Unseen),
             _ => None,
         }
     }
@@ -410,6 +415,7 @@ mod tests {
             S::Ended(None),
             S::Ended(Some("trust")),
             S::GivenUp,
+            S::Unseen,
         ];
         let looks = [
             L::TurnBegan,
@@ -417,6 +423,7 @@ mod tests {
             L::Dialog("trust"),
             L::SayTime,
             L::TimeUp,
+            L::NoAnswer,
         ];
         let mut legal = vec![(S::Quiet, L::SayTime, S::Said)];
         for from in [S::Quiet, S::Said] {
@@ -425,6 +432,7 @@ mod tests {
                 (from, L::Gone, S::Ended(None)),
                 (from, L::Dialog("trust"), S::Ended(Some("trust"))),
                 (from, L::TimeUp, S::GivenUp),
+                (from, L::NoAnswer, S::Unseen),
             ]);
         }
         for from in states {
