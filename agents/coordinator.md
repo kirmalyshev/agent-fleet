@@ -94,7 +94,8 @@ A goal is what should be true in the end, in the person's words, not a task list
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
   One task that one agent ends is no goal: `--no-goal`, one agent, as before.
 - A clear instruction of the person ends a goal: `goal end <goal> --reached|--given-up --said
-  "<their words>"`. A question or a "maybe" is no such word.
+  "<their words>"`. A question or a "maybe" is no such word. Run it in the same turn as the order
+  came; in a later one ask them with a card.
 - A new goal gets a lead of its own, also where a lead of that area runs: `spawn <owner/repo>
   --title "<name> lead" --level domain-lead --goal <name> --scope "interview first"`, `goal give`,
   `tell ... GO <ref> "interview first: agent-fleet rules --show goal-lead"`. The lead asks the
