@@ -11,7 +11,7 @@ import {X} from 'lucide-react';
 import {AgentLink} from './agentLink.tsx';
 import {SentFiles} from './Attach.tsx';
 import {plain} from './attach.ts';
-import {age, type ChatTask, type Given, type Started} from './board.ts';
+import {age, type ReportCard, type ChatTask, type Given, type Started} from './board.ts';
 import {agentSays, startedTree, taskSays, type Says} from './started.ts';
 
 export type Line = {
@@ -27,13 +27,15 @@ export type Line = {
   agents: Started[];
   /** The coordinator's words on it. */
   report?: string;
+  /** The card the report speaks of (#3251). */
+  card?: ReportCard;
   /** Why it could not be cleared, or why it is not delivered. */
   note?: string;
   /** The board's own task of this line; a chat's has none. */
   given?: Given;
 };
 
-export const ofGiven = (g: Given): Line => ({id: g.id, state: g.state, says: taskSays(g), text: g.text, since: g.since, from: [], agents: g.agents ?? [], report: g.answer ?? undefined, given: g});
+export const ofGiven = (g: Given): Line => ({id: g.id, state: g.state, says: taskSays(g), text: g.text, since: g.since, from: [], agents: g.agents ?? [], report: g.answer ?? undefined, card: g.card, given: g});
 
 export const ofChat = (t: ChatTask): Line => ({
   id: t.id,
@@ -44,6 +46,7 @@ export const ofChat = (t: ChatTask): Line => ({
   from: ['from a chat', t.repo],
   agents: t.agents,
   report: t.report ?? undefined,
+  card: t.card,
 });
 
 /**
@@ -108,7 +111,7 @@ function AgentRow({agent, depth}: {agent: Started; depth: number}) {
 }
 
 /** `hasHosts`: the fleet has more than one machine, so the line names the agent's. */
-export function TaskRow({line, skew, hasHosts, onClear, under}: {line: Line; skew: number; hasHosts: boolean; onClear?: (button: HTMLElement, isKeys: boolean) => void; under?: ReactNode}) {
+export function TaskRow({line, skew, hasHosts, onClear, end, under}: {line: Line; /** Under its report. */ end?: ReactNode; skew: number; hasHosts: boolean; onClear?: (button: HTMLElement, isKeys: boolean) => void; under?: ReactNode}) {
   const {says, text, agents} = line;
   // The agent that does the work: the last of its tree; '+N' opens the task's others.
   const tree = startedTree(agents);
@@ -156,6 +159,7 @@ export function TaskRow({line, skew, hasHosts, onClear, under}: {line: Line; ske
             </Text>
           )}
           {line.report && <Report text={line.report} />}
+          {line.report && end}
         </div>
       )}
       {under}

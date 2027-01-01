@@ -989,7 +989,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       {onGoals.suggested}
       {board.given && (
         <div style={{width: '100%', maxWidth: isEmpty && hasNone ? 680 : 'none', marginInline: 'auto'}}>
-          <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />
+          <SentTasks given={board.given} token={token} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />
         </div>
       )}
     </VStack>

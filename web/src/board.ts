@@ -36,7 +36,7 @@ export type Board = {
   /** The goals (#2130), empty or not; a hub older than goals sends none. */
   goals?: GoalsBoard;
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
-  given?: {/** Goals are asked about here (#3035): Start new offers to skip it. */ stages?: boolean; coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
+  given?: {/** The hub takes words about a task and under a report (#3251); an older one sends none. */ says?: boolean; /** Goals are asked about here (#3035): Start new offers to skip it. */ stages?: boolean; coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
   /** `[hub] pane_message_field`: a computer has a message field under a pane's terminal (#2093). */
   pane_message_field?: boolean;
   images?: Record<string, string[]>;
@@ -66,15 +66,20 @@ export type Given = {
   outcome?: 'unlinked' | 'working' | 'done' | 'failed' | 'answered' | null;
   /** The coordinator's words on a task that needed no work (#1902). */
   answer?: string | null;
+  /** The card its report speaks of (#3251). */
+  card?: ReportCard;
   agents?: Started[];
   /** The goal it came to (#2130). */
   goal?: GivenGoal;
 };
 
+/** A question a report names or came with. With no `answer` it is open, where `open` says so; else it was withdrawn. */
+export type ReportCard = {id: string; question: string; answer?: string; at?: string; open?: boolean};
+
 /** Work handed in from a chat (#2192); absent from an older hub. `tasks`: open ones first. */
 export type Chats = {tasks: ChatTask[]; answered: ChatAnswer[]};
 /** `words`: the first line of the person's. `report`: what the coordinator said of the end. */
-export type ChatTask = {id: string; words: string; repo: string; since: string; state: Given['state']; outcome: NonNullable<Given['outcome']>; report: string | null; agents: Started[]};
+export type ChatTask = {id: string; words: string; repo: string; since: string; state: Given['state']; outcome: NonNullable<Given['outcome']>; report: string | null; card?: ReportCard; agents: Started[]};
 /** A question a chat closed with the person's words, listed for a day. */
 export type ChatAnswer = {ask: string; question: string; answer: string; chat: string; again: boolean};
 
