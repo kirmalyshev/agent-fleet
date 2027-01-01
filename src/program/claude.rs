@@ -58,6 +58,7 @@ pub(super) const CLAUDE: Program = Program {
         log_flag: None,
         resume: Some(resume),
         resume_word: "--resume",
+        says_late: false,
         command_env: Some("CLAUDE_ENV_FILE"),
         coordinator: Coordinator::PromptFile,
         guard: Guard::OnStart(None),

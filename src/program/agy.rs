@@ -50,6 +50,7 @@ pub(super) const AGY: Program = Program {
         log_flag: Some("--log-file"),
         resume: None,
         resume_word: "--resume",
+        says_late: false,
         command_env: None,
         coordinator: Coordinator::USUAL,
         guard: Guard::InTree,
