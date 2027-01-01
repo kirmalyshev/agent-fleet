@@ -157,15 +157,21 @@ const NAMED: usize = 3;
 const PATHS: usize = 200;
 
 /// The tracked files and links among `paths` of `at` (`HEAD`, a commit; `""`: the index), each as
-/// `<mode> <oid>`. One git for [`PATHS`] of them.
-fn entries(tree: &Path, at: &str, paths: &[&str]) -> Result<BTreeMap<String, String>, String> {
+/// `<mode> <oid>`, whether or not what it names is in this repository. One git for [`PATHS`] of
+/// them.
+fn entries(
+    tree: &Path,
+    at: &str,
+    paths: &[&str],
+    by: By,
+) -> Result<BTreeMap<String, String>, String> {
     let mut got = BTreeMap::new();
     for paths in paths.chunks(PATHS) {
         let what = match at {
             "" => &["--literal-pathspecs", "ls-files", "-s", "-z", "--"][..],
             _ => &["--literal-pathspecs", "ls-tree", "-z", at, "--"],
         };
-        let out = git(tree, &[what, paths].concat(), b"")?;
+        let out = here_only(tree, &[what, paths].concat(), b"", by)?;
         let out = String::from_utf8(out).map_err(|_| holds_work(tree))?;
         for line in out.split('\0').filter(|l| !l.is_empty()) {
             // `<mode> <oid> <stage>` and `<mode> blob <oid>`, then a tab.
@@ -183,18 +189,23 @@ fn entries(tree: &Path, at: &str, paths: &[&str]) -> Result<BTreeMap<String, Str
 /// How many commits holding a file's bytes are asked for its mode: past them, doubt keeps it.
 const MODES: usize = 8;
 
-/// `cat-file --batch-check` over `names`, one answer each. `By::Nobody` is asked each hour, of
-/// many commits: what a partial clone left at the remote is not fetched for it, and counts as
-/// not there.
+/// [`git`]; `By::Nobody` is asked each hour, of many commits: what a partial clone left at the
+/// remote is not fetched for it.
+fn here_only(tree: &Path, args: &[&str], input: &[u8], by: By) -> Result<Vec<u8>, String> {
+    let mut cmd = crate::git::untrusted(tree, args);
+    if by == By::Nobody {
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+    }
+    fed(cmd, args, input)
+}
+
+/// `cat-file --batch-check` over `names`, one answer each. `missing` says only that the object is
+/// not here: whether a commit has the path is for [`entries`] to say.
 fn batch(tree: &Path, names: &[String], by: By) -> Result<Vec<String>, String> {
     let mut input = names.join("\n");
     input.push('\n');
     let args = ["cat-file", "--batch-check"];
-    let mut cmd = crate::git::untrusted(tree, &args);
-    if by == By::Nobody {
-        cmd.env("GIT_NO_LAZY_FETCH", "1");
-    }
-    let out = fed(cmd, &args, input.as_bytes())?;
+    let out = here_only(tree, &args, input.as_bytes(), by)?;
     let out = String::from_utf8_lossy(&out);
     Ok(out.lines().map(str::to_string).collect())
 }
@@ -263,7 +274,7 @@ fn on_the_remote(
         return Ok(got);
     }
     let of: Vec<&str> = open.iter().map(|(n, ..)| paths[*n]).collect();
-    let (index, head) = (entries(tree, "", &of)?, entries(tree, "HEAD", &of)?);
+    let (index, head) = (entries(tree, "", &of, by)?, entries(tree, "HEAD", &of, by)?);
     for turn in 0..MODES {
         let mut by_commit: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (k, (n, _, fits)) in open.iter().enumerate() {
@@ -273,7 +284,7 @@ fn on_the_remote(
         }
         for (at, files) in by_commit {
             let of: Vec<&str> = files.iter().map(|k| paths[open[*k].0]).collect();
-            let there = entries(tree, &landed[at], &of)?;
+            let there = entries(tree, &landed[at], &of, by)?;
             for k in files {
                 let (n, entry_here, _) = &open[k];
                 if there.get(paths[*n]) == Some(entry_here) {
@@ -291,21 +302,14 @@ fn on_the_remote(
     Ok(got)
 }
 
-/// Those of `paths` that `at` has, as a file or as anything else.
+/// Those of `paths` that `at` has, as a file or as anything else, by its own list: a submodule's
+/// commit, or a file a partial clone did not fetch, is there and not in this repository.
 fn there(tree: &Path, at: &str, paths: &[String], by: By) -> Result<Vec<String>, String> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let names: Vec<String> = paths.iter().map(|p| format!("{at}:{p}")).collect();
-    let answers = batch(tree, &names, by)?;
-    // A name with a line break is two questions, and no answer to either.
-    if answers.len() != names.len() {
-        return Err(holds_work(tree));
-    }
-    let gone = |(name, answer): &(&String, &String)| **answer == format!("{name} missing");
-    Ok((paths.iter().zip(names.iter().zip(&answers)))
-        .filter(|(_, asked)| !gone(asked))
-        .map(|(p, _)| p.clone())
+    let names: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let has = entries(tree, at, &names, by)?;
+    Ok((paths.iter())
+        .filter(|p| has.contains_key(*p))
+        .cloned()
         .collect())
 }
 
@@ -1414,6 +1418,61 @@ pub(crate) mod tests {
         );
         let why = landed(&tree).unwrap_err();
         assert!(why.contains("sub"), "{why}");
+    }
+
+    /// A submodule whose folder was deleted, which the branch still has: its commit is in no
+    /// repository of this one.
+    #[test]
+    fn a_deleted_submodule_the_branch_has_keeps_a_tree_nobody_spoke_for() {
+        let (_d, co, tree) = tree_at("t", ago(7200));
+        let sub = co.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        git_at(&sub, ago(7200), &["init", "-q"]);
+        let empty = ["commit", "-q", "--allow-empty", "-m", "s"];
+        git_at(&sub, ago(7200), &empty);
+        publish(&co);
+        git_at(&tree, ago(7200), &["checkout", "-q", "origin/main"]);
+        assert!(landed(&tree).unwrap().clean(), "before");
+        std::fs::remove_dir(tree.join("sub")).unwrap();
+        let why = landed(&tree).unwrap_err();
+        assert_eq!(what_differs(&why).as_deref(), Some("sub"), "{why}");
+    }
+
+    /// A deleted file whose newer version on the branch a partial clone did not fetch.
+    #[test]
+    fn a_deleted_file_the_branch_has_in_a_version_that_is_not_here_keeps_the_tree() {
+        let (d, co, tree) = tree_at("t", ago(7200));
+        write(&co, "app/b", "newer\n");
+        publish(&co);
+        let root = d.path().canonicalize().unwrap();
+        git_at(&root, ago(0), &["clone", "-q", "--bare", "co", "far.git"]);
+        let far = root.join("far.git");
+        let filter = ["config", "uploadpack.allowFilter", "true"];
+        git_at(&far, ago(0), &filter);
+        let from = format!("file://{}", far.display());
+        let partial = [
+            "clone",
+            "-q",
+            "--no-local",
+            "--no-checkout",
+            "--filter=blob:none",
+            from.as_str(),
+            "part",
+        ];
+        git_at(&root, ago(0), &partial);
+        let (part, old) = (root.join("part"), root.join("old"));
+        let base = text(&tree, &["rev-parse", "HEAD"]).unwrap();
+        let add = ["worktree", "add", "-q", "--detach", "../old", base.as_str()];
+        git_at(&part, ago(7200), &add);
+        assert!(landed(&old).unwrap().clean(), "before");
+        std::fs::remove_file(old.join("app/b")).unwrap();
+        let newer = ["cat-file", "-e", "origin/main:app/b"];
+        assert!(
+            here_only(&old, &newer, b"", By::Nobody).is_err(),
+            "not here"
+        );
+        let why = landed(&old).unwrap_err();
+        assert_eq!(what_differs(&why).as_deref(), Some("app/b"), "{why}");
     }
 
     /// The commits are read from the branch as it is now: a rewritten one takes them back, and a
