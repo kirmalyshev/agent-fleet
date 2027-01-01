@@ -117,7 +117,7 @@ agent program there yourself.
 | Program | Installs the fleet for you | The fleet starts it as a worker | Can be the coordinator | Hooks and kill guard | Usage limits seen |
 |---|---|---|---|---|---|
 | Claude Code (`claude`) | yes | yes | yes | yes, the fleet sets them | yes |
-| Codex (`codex`) | not tried to the end | yes | yes by the code, not tried | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
+| Codex (`codex`) | not tried to the end | yes | yes, with [full access](GUIDE.md#wire-the-agents); tried with a stand-in model | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
 | Devin (`devin`) | not tried | yes | by `spawn`: not tried, has the guard only where you added it | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
 | Antigravity (`agy`) | not tried | yes | by `spawn`: not tried, runs without the guard | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
 | Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
@@ -137,7 +137,8 @@ agent program there yourself.
   the kill guard only to `claude` and `codex` there: each start of another warns that it runs without
   the guard. Devin has it where you added its hook yourself. Grok Build never works in
   your folder: with `--branch <name>` it works in a worktree of its own and has the guard. `agent-fleet coordinator <program>` starts `claude`, `codex`, `omp` and `cursor`, and the
-  others once the guard reaches them. Only `claude` can hand the role to a fresh session when
+  others once the guard reaches them. Codex takes the role only with full access: with its default
+  rights its commands do not reach the fleet. Only `claude` can hand the role to a fresh session when
   its context is full.
 - **Kill guard**: a hook that stops an agent from killing processes that are not its own. Without
   it, only the agent's instructions say so.

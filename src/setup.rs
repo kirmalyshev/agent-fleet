@@ -1048,8 +1048,8 @@ const ARG_STRLEN_MAX: usize = 128 * 1024;
 /// How `program` is told of a prompt it cannot take as an argument.
 fn read_first(file: &Path) -> String {
     format!(
-        "Your standing instructions are in the file `{}`: read it whole now and follow it, and read \
-         it again after each compaction of your context.",
+        "Your standing instructions are in the file `{}`: read it whole now, in parts if one read \
+         is cut off, and follow it. Read it again after each compaction of your context.",
         file.display()
     )
 }
@@ -2267,6 +2267,14 @@ digest_sec = 0
             "{last:?}"
         );
         assert!(last[1].ends_with(COORDINATOR_OPENING), "{last:?}");
+        for said in [
+            "in parts if one read is cut off",
+            "do not go on",
+            "sandbox_mode = \"danger-full-access\"",
+            "approval_policy = \"never\"",
+        ] {
+            assert!(last[1].contains(said), "{said}: {last:?}");
+        }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "P\nQ\n\nRULES");
         for other in ["codex", "omp", "cursor"] {
             let pane = Some(("p1", "coordinator"));

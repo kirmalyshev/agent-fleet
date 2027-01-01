@@ -1976,9 +1976,22 @@ and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
 `--append-system-prompt` and uses its own model settings. The prompt is visible in the process
 arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets the
 same text as its first message, under its own model and permission settings. Codex is told in its
-first message to read the prompt's file, `coordinator-prompt.md` in the config folder. Trust of the
-folder and what it may do without asking stay your own codex settings here. Only Claude and Codex
-support `--pane`, and only Claude `coordinator rotate`.
+first message to read the prompt's file, `coordinator-prompt.md` in the config folder. Only Claude
+and Codex support `--pane`, and only Claude `coordinator rotate`.
+
+**Codex needs full access for it.** Trust of the folder and what codex may do stay your own codex
+settings here. The coordinator runs `agent-fleet` commands that reach herdr and the hub. With codex's
+default rights (no `sandbox_mode` set: read-only) it started and did not get the role. It had the
+role with this in codex's `config.toml`:
+
+```toml
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+```
+
+That is what it says: codex then asks you about nothing, here and wherever you start it with these
+settings, and the fleet's guard is what is left. Without them its first message has it stop and tell
+you so.
 
 **Which program may be it.** Every program the fleet knows, by `agent-fleet spawn … --level
 root-coordinator` and by a handoff of the role. A coordinator works in your own folder, and the
@@ -3350,6 +3363,12 @@ It then resumes them one after the other, the coordinator first, then leads, the
 work, in the folder and with the arguments they had. It waits while the machine is short of memory
 or too loaded, and it does not start an agent whose session may still run somewhere. Those it
 does not bring back are named to their leads, and on a card if no lead is up.
+
+Only Claude Code is brought back today. A Codex is held and named like that: start a fresh one in its
+place with `agent-fleet handoff <agent>`, which takes its issue, branch and worktree. When the
+coordinator was a Codex, nobody takes the seat by itself. After 5 minutes a card says that there is no
+coordinator. The command on it is `agent-fleet coordinator claude`; `agent-fleet coordinator codex`
+works as well.
 
 Before a rollback to a build older than the one that reads `[comeback]`, remove the section: an
 older build refuses a fleet.toml with a key it does not know.
