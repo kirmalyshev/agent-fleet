@@ -188,11 +188,14 @@ pub(super) async fn brief_send(
                 state = Brief::Prompted { n: 1 };
             }
             Brief::Prompted { n } => {
+                // A program that has ended shows no box either. That first look decides: with
+                // no box seen, no later one may let a key through (#487).
                 if needs_box && let Err(e) = input_box_wait(sock, pane, kind).await {
-                    // A program that has ended shows no box either.
                     if at_bare_shell(sock, pane).await != Some(true) {
                         return Err(e);
                     }
+                    state = Brief::Ended;
+                    continue;
                 }
                 if let Some(stop) = no_key(host, pane).await {
                     state = stop;
@@ -208,10 +211,12 @@ pub(super) async fn brief_send(
                 // The Enter is a key like the brief: a dialog that came up after the stalled
                 // send would take it as an answer, so the screen is read before it too (#489).
                 if needs_box {
-                    if let Err(e) = input_box_wait(sock, pane, kind).await
-                        && at_bare_shell(sock, pane).await != Some(true)
-                    {
-                        return Err(e);
+                    if let Err(e) = input_box_wait(sock, pane, kind).await {
+                        if at_bare_shell(sock, pane).await != Some(true) {
+                            return Err(e);
+                        }
+                        state = Brief::Ended;
+                        continue;
                     }
                 } else {
                     let screen = screen_text(sock, pane)

@@ -6713,6 +6713,46 @@ profile = "devin"
         }
     }
 
+    /// #3290, #487: no input box and a bare shell ends it there. A program seen in front by
+    /// a later look gets no key: its box was never seen.
+    #[tokio::test]
+    async fn no_box_and_a_bare_shell_types_nothing_whatever_is_seen_later() {
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        let (on, gone) = (front(7), front(1));
+        let (with_box, none) = (pane_read(READY_BOX), pane_read("$ "));
+        // The first look is the one after the start.
+        for (looks, reads, sends) in [
+            (
+                vec![on.clone(), gone.clone(), on.clone()],
+                vec![none.clone()],
+                0,
+            ),
+            (
+                vec![on.clone(), on.clone(), gone, on.clone()],
+                vec![with_box, none],
+                1,
+            ),
+        ] {
+            let (calls, r) = program_spawn(
+                "claude",
+                &[
+                    ("pane.process_info", looks),
+                    ("pane.read", reads),
+                    ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ],
+            )
+            .await;
+            let count = |m: &str| calls.iter().filter(|(c, _)| c == m).count();
+            assert_eq!(count("agent.prompt"), sends, "{calls:?}");
+            assert_eq!(count("agent.send_keys"), 0, "{calls:?}");
+            let error = r.error.unwrap();
+            assert!(error.contains("ended before it took the brief"), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn a_stalled_prompt_gets_one_enter_and_no_resend() {
         let dir = tempfile::tempdir().unwrap();
