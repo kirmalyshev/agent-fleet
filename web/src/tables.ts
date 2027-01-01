@@ -1,6 +1,6 @@
 // What the Tasks and Agents tabs list, ported from the board at `/` (`tasksTab`, `gatesPanel`,
 // `agentsTab`, `findingBadges`).
-import type {TaskWait} from './waits.ts';
+import {taskReads, type TaskWait} from './waits.ts';
 import {seatOf} from './team.ts';
 import {restWord} from './atRest.ts';
 import {taskState, TERMINAL, type Board, type Finding} from './board.ts';
@@ -123,10 +123,7 @@ function everyTask(board: Board): TaskRow[] {
   for (const b of Object.values(s.blockers ?? {})) if (b.task) (blockers[b.task] ??= []).push(b.what);
   return Object.entries(s.tasks as Record<string, KTask>).map(([id, t]) => {
     const owner = ownerOrFinisher(t) ?? '';
-    // A task in work that waits is shown, filtered and sorted as `waits`; what is stored stays `working`.
-    const wait = board.waits?.[id];
-    const stored = taskState(t) ?? '';
-    return {id, state: wait?.holds && stored === 'working' ? 'waits' : stored, owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url, wait};
+    return {id, ...taskReads(id, t, board.waits), owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url};
   });
 }
 
