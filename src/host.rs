@@ -4171,6 +4171,57 @@ fn programs() -> Vec<HostProgram> {
 pub(crate) mod tests {
     use crate::checkpoint::host::{EVENTS_MAX, dedupe_worthy};
 
+    /// #2028: the scan takes its view, walks the trees for minutes and locks after that. A
+    /// retire asked in between lifts the lock, and the scan must not put it back.
+    #[tokio::test]
+    async fn a_scan_that_began_before_a_retire_does_not_lock_its_tree_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("none.sock");
+        let host = crate::spawn::tests::host_at(dir.path(), sock, false);
+        let co = dir.path().canonicalize().unwrap().join("co");
+        std::fs::create_dir(&co).unwrap();
+        let wt = co.with_file_name("wt");
+        let git = |args: &[&str]| {
+            let ran = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(["-c", "commit.gpgsign=false", "-c", "maintenance.auto=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "git {args:?}: {ran:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let tree = wt.to_string_lossy().into_owned();
+        git(&["worktree", "add", "-q", &tree, "-b", "feat"]);
+        let append = |e| host.replica.lock().unwrap().append(&e).unwrap();
+        append(replacement(&host, "w:1"));
+        let repos = [co.to_string_lossy().into_owned()];
+        let owners = HashMap::from([(tree.clone(), vec!["agent:h/s/a".to_string()])]);
+
+        let before = host.view().unwrap();
+        let ground = host.ground(&before.state);
+        host.lock_trees(&before, &repos, &[], &owners, &ground)
+            .await;
+        assert!(crate::treelock::ours(&wt), "control: an up agent's tree");
+
+        let lifted = crate::treelock::lift(&wt);
+        let ask = Known::RetireRequested(crate::event::RetireRequested {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            decide: None,
+            rule: None,
+            replace_lead: None,
+        });
+        append(host.presence(ask).into_event());
+        host.lock_trees(&before, &repos, &[], &owners, &ground)
+            .await;
+        assert!(!crate::treelock::ours(&wt), "locked again under the retire");
+        drop(lifted);
+    }
+
     #[test]
     fn a_tree_an_agent_made_itself_is_not_locked_by_its_mark() {
         let tmp = tempfile::tempdir().unwrap();
