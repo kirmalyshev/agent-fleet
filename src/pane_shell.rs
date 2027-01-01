@@ -125,6 +125,67 @@ pub(crate) async fn shell_alone(sock: &Mux, pane: &str) -> Option<bool> {
     Some(info["foreground_process_group_id"].as_u64()? == shell)
 }
 
+/// Whether the pane's shell is in front of it, so that a key would reach the shell (#3290).
+/// As `shell_alone`, and where the multiplexer names the shell alone (tmux, Orca) the system
+/// says what is in front of its terminal; a shell pid that is gone counts as bare. `None`: it
+/// cannot be told. Asked again twice before that answer.
+pub(crate) async fn at_bare_shell(sock: &Mux, pane: &str) -> Option<bool> {
+    for look in 0..3 {
+        if look > 0 {
+            tokio::time::sleep(INPUT_RETRY_WAIT).await;
+        }
+        let Ok(got) = herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await
+        else {
+            continue;
+        };
+        let info = &got["process_info"];
+        let Some(shell) = info["shell_pid"].as_u64() else {
+            continue;
+        };
+        if let Some(front) = info["foreground_process_group_id"].as_u64() {
+            return Some(front == shell);
+        }
+        let Ok(pid) = u32::try_from(shell) else {
+            continue;
+        };
+        if let Some(front) = crate::platform::terminal_front(pid) {
+            return Some(u64::from(front) == shell);
+        }
+        if !crate::scan::alive(pid) {
+            return Some(true);
+        }
+    }
+    None
+}
+
+/// `screen` without every line that holds text of `brief`: the whole line, a wrapped or cut
+/// piece of it, or a line of the brief behind a prompt or a border. Only letters and digits
+/// are compared.
+pub(crate) fn without_brief(screen: &str, brief: &str) -> String {
+    const PIECE: usize = 12;
+    let plain = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let whole = plain(brief);
+    let lines: Vec<String> = brief.lines().map(plain).filter(|l| l.len() >= 4).collect();
+    screen
+        .lines()
+        .filter(|l| {
+            let l = plain(l);
+            let chars: Vec<char> = l.chars().collect();
+            l.is_empty()
+                || !(whole.contains(&l)
+                    || lines.iter().any(|b| l.contains(b.as_str()))
+                    || chars
+                        .windows(PIECE)
+                        .any(|w| whole.contains(&w.iter().collect::<String>())))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// True when a program just typed into the pane's shell is not there: the shell is alone at
 /// once, and again in two more looks in a row. Never read off the screen. A program seen, or
 /// processes that cannot be told, is false: it may be running.
@@ -339,6 +400,10 @@ mod interrupt_tests {
             let req: Value = serde_json::from_str(&line).unwrap();
             let mut reply = json!({ "id": "fleet", "result": {} });
             match req["method"].as_str().unwrap() {
+                "pane.process_info" => {
+                    let pid = shell.lock().unwrap().child.id();
+                    reply["result"] = json!({ "process_info": { "shell_pid": pid } });
+                }
                 "pane.send_keys" => shell.lock().unwrap().held = true,
                 "pane.send_input" => {
                     let text = req["params"]["text"].as_str().unwrap();
@@ -366,6 +431,45 @@ mod interrupt_tests {
         said.split(['\r', '\n'])
             .filter(|l| l.trim_start_matches("$ ") == what)
             .count()
+    }
+
+    /// #3290, where the multiplexer names the shell alone (tmux, Orca): the system says what is
+    /// in front. A script that stays, with the program it runs, is a program.
+    #[tokio::test]
+    async fn the_shell_is_seen_bare_only_when_no_program_is_in_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        let shell = Arc::new(Mutex::new(Shell::start()));
+        tokio::spawn(serve(shell.clone(), UnixListener::bind(&path).unwrap()));
+        let (sock, said) = (Mux::herdr(&path), shell.lock().unwrap().said.clone());
+        let run = |line: &str| shell.lock().unwrap().type_line(line);
+        let bare = |want: bool| {
+            let sock = &sock;
+            async move {
+                for _ in 0..600 {
+                    if at_bare_shell(sock, "p").await == Some(want) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                false
+            }
+        };
+        assert!(bare(true).await, "the shell at its prompt");
+        run("/bin/sh -c 'sleep 600; true'");
+        assert!(bare(false).await, "a script that stays");
+        shell.lock().unwrap().pty.type_in("\u{3}");
+        assert!(bare(true).await, "and gone again");
+        run("echo $((1+50000))");
+        assert!(Shell::says(&said, "50001", Duration::from_secs(60)).await);
+    }
+
+    #[test]
+    fn no_line_of_the_brief_is_quoted() {
+        let brief = "Fix the parser of the config.\nRun: the tests\nok";
+        let screen = "> Fix the parser of\n> the config.\n│ Run: the tests │\nok\n\
+                      sh: 1: Fix the parser of the config.: not found\nsh: bye\n$ ";
+        assert_eq!(without_brief(screen, brief), "sh: bye\n$ ");
     }
 
     #[tokio::test]

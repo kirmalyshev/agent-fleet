@@ -21,7 +21,8 @@ pub(super) use crate::pane_setup::{env_file_guard, env_file_line};
 #[cfg(test)]
 pub(super) use crate::pane_shell::arithmetic_confirmation;
 pub(super) use crate::pane_shell::{
-    not_started, pane_interrupt, program_missing, screen_tail, screen_text, shell_alone,
+    at_bare_shell, not_started, pane_interrupt, program_missing, screen_tail, screen_text,
+    shell_alone, without_brief,
 };
 use crate::program::start::{BeforeBrief, before_brief};
 
@@ -71,7 +72,7 @@ pub(super) async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &
 }
 
 /// #649's `Brief`: the delivery state of the spawn brief, the one value that says where
-/// in the send it sits. Terminal states are `Taken`, `Blocked`, `NeverTook`, `RunFailed` — `Waiting`,
+/// in the send it sits. Terminal states are `Taken`, `Blocked`, `NeverTook`, `RunFailed`, `Ended`, `Unread` — `Waiting`,
 /// `Prompted`, `Nudged` only pass through. The table:
 ///   Waiting  → the agent rests at its prompt → Prompted{1}
 ///   Prompted → prompt answered working|blocked|done → Taken ; stalled → Nudged ;
@@ -79,7 +80,10 @@ pub(super) async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &
 ///   Nudged   → Enter shipped a paste sitting in the box; working|blocked in 15 s → Taken ;
 ///              else → Prompted{n+1}, but only while the composer still shows
 ///   any      → a blocking startup screen → Blocked
-/// Refused: a third prompt; a prompt or a key while a blocking screen shows.
+///   Prompted, Nudged → right before the key the pane is at its bare shell → Ended ;
+///              that cannot be told → Unread
+/// Refused: a third prompt; a prompt or a key while a blocking screen shows, or unless the pane
+/// is seen not to be at its bare shell (#3290).
 #[derive(Debug, PartialEq)]
 pub(super) enum Brief {
     /// Sitting for the agent's prompt before the first send.
@@ -96,6 +100,20 @@ pub(super) enum Brief {
     NeverTook,
     /// The brief was sent and the run it started failed: the multiplexer's own reason.
     RunFailed { why: String },
+    /// The program left the pane's shell alone before a send or the Enter.
+    Ended,
+    /// The pane's processes could not be read before a send or the Enter.
+    Unread,
+}
+
+/// Why the next key must not be typed, asked of the pane's processes: `None` with a program
+/// in front of the shell.
+async fn no_key(host: &Host, pane: &str) -> Option<Brief> {
+    match at_bare_shell(&host.cfg.mux, pane).await {
+        Some(false) => None,
+        Some(true) => Some(Brief::Ended),
+        None => Some(Brief::Unread),
+    }
 }
 
 /// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
@@ -170,10 +188,15 @@ pub(super) async fn brief_send(
                 state = Brief::Prompted { n: 1 };
             }
             Brief::Prompted { n } => {
-                if needs_box {
-                    input_box_wait(sock, pane, kind).await?;
+                if needs_box && let Err(e) = input_box_wait(sock, pane, kind).await {
+                    // A program that has ended shows no box either.
+                    if at_bare_shell(sock, pane).await != Some(true) {
+                        return Err(e);
+                    }
                 }
-                if prompt(30_000).await.is_ok() {
+                if let Some(stop) = no_key(host, pane).await {
+                    state = stop;
+                } else if prompt(30_000).await.is_ok() {
                     state = Brief::Taken { n };
                 } else if n == 1 {
                     state = Brief::Nudged { n };
@@ -185,7 +208,11 @@ pub(super) async fn brief_send(
                 // The Enter is a key like the brief: a dialog that came up after the stalled
                 // send would take it as an answer, so the screen is read before it too (#489).
                 if needs_box {
-                    input_box_wait(sock, pane, kind).await?;
+                    if let Err(e) = input_box_wait(sock, pane, kind).await
+                        && at_bare_shell(sock, pane).await != Some(true)
+                    {
+                        return Err(e);
+                    }
                 } else {
                     let screen = screen_text(sock, pane)
                         .await
@@ -194,6 +221,10 @@ pub(super) async fn brief_send(
                         state = Brief::Blocked { cause };
                         continue;
                     }
+                }
+                if let Some(stop) = no_key(host, pane).await {
+                    state = stop;
+                    continue;
                 }
                 let _ = herdr_call(
                     sock,
@@ -223,7 +254,9 @@ pub(super) async fn brief_send(
             Brief::Taken { .. }
             | Brief::Blocked { .. }
             | Brief::NeverTook
-            | Brief::RunFailed { .. } => {
+            | Brief::RunFailed { .. }
+            | Brief::Ended
+            | Brief::Unread => {
                 return Ok(state);
             }
         }

@@ -5546,7 +5546,13 @@ works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh hom
 for working|blocked (15 s; `done` is where the agent rested before the brief) on a stall — the
 screen is read before that Enter as before the brief, and a blocking screen or one that cannot be
 read fails the spawn with no key sent (#489) — then one
-re-send — never twice to an agent that started working. On success the host
+re-send — never twice to an agent that started working. Right before each send and before that
+Enter, after every other wait, the host asks the pane's processes what is in front of its shell
+(`pane.process_info`; where that names the shell alone, tmux and Orca, the system is asked for the
+foreground group of its terminal). The shell itself in front, or gone, fails the spawn with `the
+program ended before it took the brief`; processes that cannot be told fail it too, with no key.
+Either error quotes the pane's last lines without those that hold text of the brief. T3 Code,
+which has no shell, is not asked (#3290). On success the host
 writes `agent.role` (level, lead from the request) and `task.assigned` for the spawn's task —
 `task:<repo name>/<issue>`, or `task:<repo name>/<name>` with no issue; none for a handoff with
 no issue. An ordinary spawn's assignment conflict is not a failure: the agent already has its
