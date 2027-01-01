@@ -1968,18 +1968,24 @@ it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt
 arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets
 the same text as its first message, under its own model and permission settings. Codex is told in
 its first message to read the prompt's file, `coordinator-prompt.md` in the config folder; with
-`--pane` so are the other two. Trust of the folder and what it may do without asking stay your own
+`--pane` so are `omp` and `cursor`. Trust of the folder and what it may do without asking stay your own
 codex settings here. Only Claude supports `coordinator rotate`.
 
-**Which program may be it.** A coordinator works in your own folder, so the fleet's guard (see
-[Wire the agents](#wire-the-agents)) must reach the program there: today `claude` and `codex`.
-`omp` and `cursor` could be the coordinator before this rule. They still can, and each start warns
-that only their instructions keep them from ending processes that are not theirs. Every other
-program is refused, with the reason, by `coordinator <program>`, by `spawn --level
-root-coordinator` and by a handoff of the role. On T3 Code the fleet cannot give a program
-arguments, so `codex` is refused there too. A lead that works in place without the guard gets the
-same warning, in `spawn` and in the host's log. To choose the profile and its model, spawn it:
-`--level root-coordinator --profile <name>`.
+**Which program may be it.** Every program the fleet knows, by `agent-fleet spawn … --level
+root-coordinator` and by a handoff of the role. A coordinator works in your own folder, and the
+fleet's guard (see [Wire the agents](#wire-the-agents)) reaches only `claude` and `codex` there.
+Any other starts with one warning: nothing checks whether a command of its ends processes that are
+not its own or starts agents outside the fleet. On T3 Code, where the fleet gives a program no
+arguments, that goes for `claude` and `codex` too. A lead without the guard gets the same warning.
+It is in the output of `spawn` and `handoff`; of a handoff the host makes itself the agent's lead
+is told, or the coordinator. A codex that should have the guard and would not run it is refused,
+as in every spawn.
+
+`agent-fleet coordinator <program>` is narrower: it starts `claude` and `codex`, `omp` and `cursor`
+with that warning, and refuses the others until the guard reaches them. With `--pane` codex is
+started by the pane's own shell, so that it is asked about the guard with the `PATH` and the
+settings it will run with. To choose the profile and its model, spawn it: `--level root-coordinator
+--profile <name>`.
 
 Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.

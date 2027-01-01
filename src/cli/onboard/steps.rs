@@ -44,7 +44,7 @@ use crate::fleet_config::{self, MuxKind, host_lock_stays_free, host_runs};
 use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
-use crate::program::start::{Coordinator, Fit, claude_setup, coordinates};
+use crate::program::start::{Coordinator, Place, claude_setup, unguarded};
 use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
 use crate::store::Store;
@@ -707,6 +707,11 @@ fn fleet_env() -> Vec<(String, String)> {
 
 /// `agent-fleet <args>` of this instance, as typed into a shell.
 fn command_line(ctx: &Ctx, args: &[&str]) -> Result<String> {
+    typed_command(&ctx.cli.instance, args)
+}
+
+/// [`command_line`] of `instance`.
+pub(in crate::cli) fn typed_command(instance: &str, args: &[&str]) -> Result<String> {
     let mut words = Vec::new();
     let env = fleet_env();
     if !env.is_empty() {
@@ -715,8 +720,8 @@ fn command_line(ctx: &Ctx, args: &[&str]) -> Result<String> {
     }
     let exe = own_program()?;
     words.push(sh_quote(&exe.to_string_lossy()));
-    if ctx.cli.instance != DEFAULT_INSTANCE {
-        words.extend(["--instance".into(), sh_quote(&ctx.cli.instance)]);
+    if instance != DEFAULT_INSTANCE {
+        words.extend(["--instance".into(), sh_quote(instance)]);
     }
     words.extend(args.iter().map(|a| sh_quote(a)));
     Ok(words.join(" "))
@@ -1495,26 +1500,14 @@ fn before_a_new_fleet(
     Err(Halt::asks(stop.said()))
 }
 
-/// Those of `agents` that may be the coordinator. With none, all: the start itself refuses with its
-/// reason, and a fleet whose coordinator runs already goes on.
-fn may_coordinate(agents: &[Found]) -> Vec<&Found> {
-    let fits = |a: &&Found| !matches!(coordinates(a.kind, true), Fit::Refused(_));
-    let fit: Vec<&Found> = agents.iter().filter(fits).collect();
-    match fit.is_empty() {
-        true => agents.iter().collect(),
-        false => fit,
-    }
-}
-
 fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Result<Choice> {
-    let offered = may_coordinate(agents);
-    let usable: Vec<&'static str> = offered
+    let usable: Vec<&'static str> = agents
         .iter()
         .filter(|a| a.signed_in != Some(false))
         .map(|a| a.kind)
         .collect();
-    let all: Vec<&'static str> = offered.iter().map(|a| a.kind).collect();
-    let named = |k: &str| agents.iter().map(|a| a.kind).find(|a| *a == k);
+    let all: Vec<&'static str> = agents.iter().map(|a| a.kind).collect();
+    let named = |k: &str| all.iter().copied().find(|a| *a == k);
     let first = usable.first().or(all.first()).copied();
     let first = first.context("no agent program is installed")?;
     let program = match &answers.program {
@@ -2276,15 +2269,13 @@ async fn coordinator(
     let mut failed = None;
     let (open, place) = to_open(&panes.mux, &session);
     if !panes.running(Role::Coordinator) {
-        match coordinates(program, true) {
-            Fit::Guarded => {}
-            Fit::Warned(why) => say(note(why)),
-            Fit::Refused(why) => {
-                return Err(Halt::person(
-                    why,
-                    "install one of these, sign in there and run `agent-fleet setup` again",
-                ));
-            }
+        // By its command or by a spawn, in place either way.
+        let at = Place {
+            checkout: true,
+            given: true,
+        };
+        if let Some(why) = unguarded(program, Some(crate::event::Level::RootCoordinator), at) {
+            say(note(why));
         }
         if matches!(how, Some(Coordinator::PromptFile)) && lean::root_would_ask_trust(&folder) {
             // With no herdr pane the host starts it, and it opens none that would ask.
@@ -3453,25 +3444,6 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// Setup picks no program that the start would refuse while another is there.
-    #[test]
-    fn setup_offers_the_programs_that_may_coordinate() {
-        let kinds = |found: &[&'static str]| {
-            let found: Vec<Found> = found
-                .iter()
-                .map(|kind| Found {
-                    kind,
-                    signed_in: None,
-                })
-                .collect();
-            let kinds: Vec<&str> = may_coordinate(&found).iter().map(|a| a.kind).collect();
-            kinds.join(" ")
-        };
-        assert_eq!(kinds(&["agy", "codex", "devin", "omp"]), "codex omp");
-        assert_eq!(kinds(&["devin", "claude"]), "claude");
-        assert_eq!(kinds(&["agy", "devin"]), "agy devin");
-    }
-
     #[test]
     fn a_yes_is_taken_out_of_a_command_and_every_other_choice_stays() {
         let mut args: Vec<String> = [

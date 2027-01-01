@@ -1070,10 +1070,14 @@ pub fn coordinator_argv(
     pane: Option<(&str, &str)>,
     folder: &Path,
 ) -> Result<Vec<String>> {
-    if let Fit::Refused(why) = coordinates(program, true) {
+    if let Fit::Refused(why) = coordinates(program) {
         bail!("{why}");
     }
     let p = Program::of(program).context("a program that coordinates is known")?;
+    // The pane's shell has an environment of its own: it asks there itself (`coordinator_pane`).
+    if pane.is_some() && p.start.proof.is_some() {
+        bail!("coordinator {program}: a pane starts it by its own shell");
+    }
     let file = |prompt| write_prompt(cfg_dir, PROMPT_FILE, &with_rules(cfg_dir, prompt)?);
     let (args, by_path) = match p.start.coordinator {
         Coordinator::PromptFile => {
@@ -2275,30 +2279,19 @@ digest_sec = 0
         std::fs::write(d.path().join("r.md"), "RULES").unwrap();
         let guard = crate::program::codex_guard_args();
         let file = d.path().join(PROMPT_FILE);
-        let pane = "herdr agent start coordinator --kind codex --pane p1 --";
-        let pane: Vec<&str> = pane.split(' ').collect();
-        for (at, head) in [(None, &["codex"][..]), (Some(("p1", "coordinator")), &pane)] {
-            let got = coordinator_argv("codex", d.path(), "P\nQ".into(), at, d.path()).unwrap();
-            let (own, last) = got[head.len()..].split_at(guard.len());
-            assert_eq!(
-                (&got[..head.len()], own),
-                (
-                    head.iter()
-                        .map(|a| a.to_string())
-                        .collect::<Vec<_>>()
-                        .as_slice(),
-                    guard.as_slice()
-                )
-            );
-            assert_eq!((last.len(), last[0].as_str()), (2, "--"));
-            assert!(
-                last[1].contains(&format!("`{}`", file.display())),
-                "{last:?}"
-            );
-            assert!(last[1].ends_with(COORDINATOR_OPENING), "{last:?}");
-            assert!(got.iter().all(|a| !a.contains('\n')), "{got:?}");
-        }
+        let got = coordinator_argv("codex", d.path(), "P\nQ".into(), None, d.path()).unwrap();
+        let (own, last) = got[1..].split_at(guard.len());
+        assert_eq!((got[0].as_str(), own), ("codex", guard.as_slice()));
+        assert_eq!((last.len(), last[0].as_str()), (2, "--"));
+        assert!(
+            last[1].contains(&format!("`{}`", file.display())),
+            "{last:?}"
+        );
+        assert!(last[1].ends_with(COORDINATOR_OPENING), "{last:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "P\nQ\n\nRULES");
+        // In a pane it would be asked about outside the shell that starts it.
+        let pane = Some(("p1", "coordinator"));
+        assert!(coordinator_argv("codex", d.path(), "P".into(), pane, d.path()).is_err());
     }
 
     /// herdr types one line into the pane, so the prompt goes there by its file's name.

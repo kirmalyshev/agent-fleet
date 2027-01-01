@@ -43,9 +43,7 @@ use crate::git::text as git;
 use crate::lean::*;
 use crate::program::Program;
 use crate::program::screen::*;
-use crate::program::start::{
-    At, Fit, Setup, claude_setup, coordinates, setup_of, unguarded_in_place,
-};
+use crate::program::start::{At, Place, Setup, claude_setup, setup_of, unguarded};
 use crate::rejects::*;
 use crate::retire::retire_in;
 
@@ -128,6 +126,34 @@ struct Done {
     worktree: String,
     /// The branch the fresh tree was made on, when not the requested one (#1155).
     branch: Option<String>,
+    /// What is to be said of a start that the guard does not reach.
+    unguarded: Option<String>,
+}
+
+/// Whether `tree` is a checkout of its own, no linked worktree.
+pub(crate) fn is_checkout(tree: &str) -> bool {
+    Path::new(tree).join(".git").is_dir()
+}
+
+/// Said in the host's log, and to who started it unless their own command did
+/// (`cli::spawns`): a host's own handoff has no command, and another machine does not know that
+/// this one runs its agents in T3 Code.
+async fn say_unguarded(host: &Host, sp: &Spawn, why: &str) {
+    let r = &sp.request;
+    eprintln!("agent-fleet host: spawn {}: {why}", r.name);
+    let here = format!("agent:{}/", host.cfg.host);
+    let by_hand = !sp.by.starts_with("host:");
+    if by_hand && (host.cfg.mux.has_shell() || sp.by.starts_with(&here)) {
+        return;
+    }
+    let to = match (is_agent_id(&sp.by), &r.lead) {
+        (true, _) => sp.by.clone(),
+        (false, Some(lead)) => lead.clone(),
+        (false, None) => COORDINATOR.into(),
+    };
+    let about = format!("unguarded:{}", r.agent);
+    let text = format!("{} on {}: {why}", r.name, host.cfg.host);
+    host.tell_ref(to, "INFO", &about, text).await;
 }
 
 async fn worktree_create(
@@ -539,17 +565,6 @@ async fn run_spawn(
     let (cfg, mut prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
     if let Some(why) = crate::program::unknown(&prof.kind) {
         bail!("profile {:?} on host {}: {why}", r.profile, host.cfg.host);
-    }
-    let given = host.cfg.mux.has_shell();
-    if r.level == Some(Level::RootCoordinator)
-        && let Fit::Refused(why) = coordinates(&prof.kind, given)
-    {
-        bail!("profile {:?}: {why}", r.profile);
-    }
-    if r.in_place
-        && let Some(why) = unguarded_in_place(&prof.kind, given)
-    {
-        eprintln!("agent-fleet host: spawn {}: {why}", r.name);
     }
     // What the profile gave: everything added to `args` after this is the fleet's.
     let profile_args = prof.args.len();
@@ -1227,6 +1242,14 @@ async fn run_spawn(
     }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
+        unguarded: unguarded(
+            &prof.kind,
+            r.level,
+            Place {
+                checkout: is_checkout(&answer_wt),
+                given: shell,
+            },
+        ),
         worktree: answer_wt,
         branch: other_branch,
     })
@@ -2317,6 +2340,9 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 None => false,
             };
             finish_up(host, sp, landed).await;
+            if let Some(why) = &done.unguarded {
+                say_unguarded(host, sp, why).await;
+            }
         }
         Err(err) => {
             undo(host, r, &made).await;
@@ -7661,10 +7687,18 @@ profile = "devin"
         (error, calls.iter().any(|(m, _)| m == "agent.start"))
     }
 
-    /// `spawn --level root-coordinator` takes what `coordinator <program>` takes.
+    /// Every program a spawn can start in place may be the coordinator by it; where the guard does
+    /// not reach, who asked is told once: by their own command, or by the host for its handoff.
     #[tokio::test]
-    async fn a_spawn_of_the_coordinator_follows_the_same_rule() {
-        for (kind, started) in [("devin", false), ("opencode", false), ("omp", true)] {
+    async fn a_spawn_takes_every_program_as_the_coordinator_and_says_who_has_no_guard() {
+        for (kind, by, told) in [
+            ("devin", "host:h", true),
+            ("opencode", "host:h", true),
+            ("omp", "host:h", true),
+            ("omp", "human:me", false),
+            ("codex", "host:h", false),
+        ] {
+            crate::program::codex_stand_in(None);
             let dir = tempfile::tempdir().unwrap();
             let co = checkout(dir.path());
             let toml_path = co.join(".agent-fleet/fleet.toml");
@@ -7672,26 +7706,31 @@ profile = "devin"
             let profile = format!("[profiles.other]\nkind = \"{kind}\"\nprefix = \"o-\"\n");
             std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
             let made = vec![ws_created("unused")];
-            let (host, stub) = run(dir.path(), &[("workspace.create", made)]).await;
+            let (host, _stub) = run(dir.path(), &[("workspace.create", made)]).await;
             let mut r = req(None);
             r.profile = "other".into();
             r.name = "coordinator".into();
             r.agent = "agent:h/s/coordinator".into();
             r.level = Some(Level::RootCoordinator);
+            r.lead = None;
             r.in_place = true;
-            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
-            let refused = result(&host).unwrap().error.unwrap_or_default();
-            let calls = stub.calls.lock().unwrap();
-            assert_eq!(
-                calls.iter().any(|(m, _)| m == "agent.start"),
-                started,
-                "{kind}: {refused}"
-            );
-            assert_eq!(
-                refused.contains("cannot be it yet"),
-                !started,
-                "{kind}: {refused}"
-            );
+            let mut sp = spawn_of(r);
+            sp.by = by.into();
+            execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+            let done = result(&host).unwrap();
+            assert!(done.ok, "{kind}: {done:?}");
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let said: Vec<&MsgSent> = all
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::MsgSent(m)) if m.reference.starts_with("unguarded:") => {
+                        Some(m)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(said.len(), usize::from(told), "{kind} by {by}: {said:?}");
+            assert!(said.iter().all(|m| m.text.contains(kind)), "{said:?}");
         }
     }
 

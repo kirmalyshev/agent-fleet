@@ -2,7 +2,7 @@
 //! config, before any context), `coordinator rotate` (hand the role to a fresh session) and
 //! `coordinator tick` (wake the coordinator only on change).
 
-use crate::program::start::{Coordinator, Fit, Guard, coordinates, proved};
+use crate::program::start::{Coordinator, Fit, coordinates, proved};
 use crate::*;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -159,17 +159,27 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             let folder = rotate::coordinator_folder(&dir)?;
             let dir = std::path::absolute(&dir)?;
             let of = crate::program::Program::of(program);
-            // Where it will work: the folder of the machine's file, else where the shell stands.
-            // A pane is asked only for a program that is given its guard for that folder.
-            let asks = of.is_some_and(|p| matches!(p.start.guard, Guard::OnStart(Some(_))));
-            let works_in = match (&folder, pane) {
-                (Some(folder), _) => folder.clone(),
-                (None, Some(pane)) if asks => {
-                    let sock = mux::Mux::herdr(herdr_socket()?);
-                    rotate::pane_shell(&sock, pane).await?.0
+            let asks = of.is_some_and(|p| p.start.proof.is_some());
+            if let (Some(pane), true) = (pane, asks) {
+                if let Fit::Refused(why) = coordinates(program) {
+                    bail!("{why}");
                 }
-                (None, _) => std::env::current_dir().unwrap_or_default(),
-            };
+                let line = super::onboard::typed_command(instance, &["coordinator", program])?;
+                let sock = mux::Mux::herdr(herdr_socket()?);
+                let wait = &super::coordinator_pane::WAIT;
+                return super::coordinator_pane::start(
+                    &sock,
+                    pane,
+                    program,
+                    &line,
+                    COORDINATOR,
+                    wait,
+                )
+                .await;
+            }
+            // Where it will work: the folder of the machine's file, else this one.
+            let here = || std::env::current_dir().unwrap_or_default();
+            let works_in = folder.clone().unwrap_or_else(here);
             let argv = setup::coordinator_argv(
                 program,
                 &dir,
@@ -183,7 +193,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             {
                 bail!("coordinator cursor: {why}");
             }
-            if let Fit::Warned(why) = coordinates(program, true) {
+            if let Fit::Warned(why) = coordinates(program) {
                 eprintln!("warning: {why}");
             }
             let own = own_args(&argv, pane.is_some());
@@ -1760,10 +1770,12 @@ mod tests {
             let (own, kept) = start("claude");
             assert_eq!(own[..2], ["--name", COORDINATOR]);
             assert_eq!(kept, own);
-            let (own, kept) = start("codex");
-            assert_eq!(kept, crate::program::codex_guard_args());
-            assert_eq!(kept[..], own[..own.len() - 2]);
             assert!(start("omp").1.is_empty());
+            if pane.is_none() {
+                let (own, kept) = start("codex");
+                assert_eq!(kept, crate::program::codex_guard_args());
+                assert_eq!(kept[..], own[..own.len() - 2]);
+            }
         }
     }
 

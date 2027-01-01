@@ -5,6 +5,7 @@ pub(crate) mod assess;
 pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod coordinator_move;
+mod coordinator_pane;
 pub(crate) mod ctx;
 pub(crate) mod due;
 pub(crate) mod ended;

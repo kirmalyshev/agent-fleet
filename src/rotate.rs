@@ -1976,7 +1976,7 @@ pub fn coordinator_folder(cfg_dir: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Where `pane`'s shell stands, as the OS says, and whether it is what runs in the foreground.
-pub(crate) async fn pane_shell(sock: &Mux, pane: &str) -> Result<(PathBuf, bool)> {
+async fn pane_shell(sock: &Mux, pane: &str) -> Result<(PathBuf, bool)> {
     let got = herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await?;
     let info = &got["process_info"];
     let pid = info["shell_pid"]

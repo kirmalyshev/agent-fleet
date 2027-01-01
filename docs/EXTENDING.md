@@ -24,7 +24,7 @@ answer gets the careful answer, the one an unknown program gets:
 | Key | Says | Left out |
 |---|---|---|
 | `process` | its process's name and its executable on `PATH`, at most 15 characters | the kind |
-| `coordinator.args` | the arguments that start it as the coordinator, with `{prompt}` and `{opening}` in them. Each start warns that no guard reaches it | it is no coordinator |
+| `coordinator.args` | the arguments that start it as the coordinator, with `{prompt}` and `{opening}` in them. Each start warns that no guard reaches it | `agent-fleet coordinator` does not start it; a spawn may still make it the coordinator, with a warning |
 | `levels` | the arguments of each permission level above its default, lowest first, such as `[["--auto"]]` (#2894) | a shipped program must name them: the test `each_program_reads_its_levels` fails |
 | `newline` | what Shift+Enter in the board's terminal types, such as `"\n"` for Ctrl+J: its input box takes that for a new line | the terminal's Enter, which sends |
 | `offered = "alone"` | `init` writes it a profile. Shipped files only | `init` does not look for it |
@@ -59,8 +59,9 @@ whose screen tells its state. A host refuses to spawn a kind it knows no program
    it is the careful one, with a comment on what another answer changes. Change only what you saw
    the program do. Say at its head why a file cannot.
    `start.guard` says where the fleet's guard reaches it. Only where it goes with the start
-   (`OnStart`) may the program be the coordinator (`start::coordinates`), and then it needs no
-   more: the general start (`Coordinator::USUAL`) has it read its prompt from a file.
+   (`OnStart`) does `agent-fleet coordinator` start it (`start::coordinates`), and then it needs no
+   more: the general start (`Coordinator::USUAL`) has it read its prompt from a file. A spawn and
+   a handoff take every program and warn where the guard does not reach (`start::unguarded`).
 2. In `src/program.rs` add `mod <kind>;` and a line in `IN_CODE`.
    Its `asking.levels` names its permission levels (#2894): the test
    `each_program_reads_its_levels` fails for a program with none, so one that truly has no level

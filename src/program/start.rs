@@ -163,6 +163,11 @@ pub(crate) enum Coordinator {
 impl Coordinator {
     /// What a program needs no answer of its own for.
     pub(crate) const USUAL: Coordinator = Coordinator::ByPath(&["--", "{prompt} {opening}"]);
+
+    /// Whether `agent-fleet coordinator` had a start for it before the guard was asked about.
+    pub(crate) fn before_the_rule(&self) -> bool {
+        !matches!(self, Coordinator::ByPath(_))
+    }
 }
 
 /// Where the fleet's guard (`hook bash`) reaches the program.
@@ -177,61 +182,76 @@ pub(crate) enum Guard {
     OnStart(Option<StartArgs>),
 }
 
-/// Whether the guard reaches `p` in a checkout that is not its own worktree. `given`: the program
-/// gets the fleet's arguments (`At::given`).
-fn reaches_in_place(p: &Program, given: bool) -> bool {
-    given && matches!(p.start.guard, Guard::OnStart(_))
+/// Where a program is started, for the question whether the guard reaches it there.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    /// In a person's checkout, no worktree of its own.
+    pub checkout: bool,
+    /// The program gets the fleet's arguments (`At::given`).
+    pub given: bool,
 }
 
-/// Whether a program may be started as the coordinator.
+fn reaches(p: &Program, at: Place) -> bool {
+    match p.start.guard {
+        Guard::No => false,
+        Guard::InTree => !at.checkout,
+        Guard::OnStart(_) => at.given,
+    }
+}
+
+/// What `agent-fleet coordinator <program>` answers.
 pub(crate) enum Fit {
     Guarded,
-    /// It may, and this is said at each start.
+    /// It starts, and this is said.
     Warned(String),
     Refused(String),
 }
 
-/// The one rule for a coordinator, which works in place, by each door: a program coordinates when
-/// the guard reaches it there. One that coordinated before this rule goes on, with a warning.
-pub(crate) fn coordinates(kind: &str, given: bool) -> Fit {
+/// The rule of `agent-fleet coordinator <program>`, whose coordinator works in place: it opens to
+/// a program when the guard reaches it there. One it started before this rule goes on, with a
+/// warning. A spawn and a handoff take every program: `unguarded`.
+pub(crate) fn coordinates(kind: &str) -> Fit {
+    const HERE: Place = Place {
+        checkout: true,
+        given: true,
+    };
     let p = Program::of(kind);
     match p {
-        Some(p) if reaches_in_place(p, given) => return Fit::Guarded,
-        Some(p) if !matches!(p.start.coordinator, Coordinator::ByPath(_)) => {
-            return Fit::Warned(unguarded(p));
-        }
+        Some(p) if reaches(p, HERE) => return Fit::Guarded,
+        Some(p) if p.start.coordinator.before_the_rule() => return Fit::Warned(warning(p)),
         _ => {}
     }
-    let can = crate::program::all().iter().filter(|p| {
-        reaches_in_place(p, true) || !matches!(p.start.coordinator, Coordinator::ByPath(_))
-    });
-    let can: Vec<String> = can.map(|p| format!("`{}`", p.kind)).collect();
+    let can = crate::program::all().iter();
+    let can: Vec<String> = can
+        .filter(|p| reaches(p, HERE) || p.start.coordinator.before_the_rule())
+        .map(|p| format!("`{}`", p.kind))
+        .collect();
     let (last, first) = can.split_last().expect("a program can coordinate");
     let others = format!("use {} or {last}", first.join(", "));
     Fit::Refused(match p {
         None => format!("coordinator: `{kind}` is not supported; {others}"),
-        Some(_) if !given => format!(
-            "coordinator: `{kind}` cannot be it here yet: the fleet's guard does not reach a \
-             program that T3 Code starts"
-        ),
         Some(_) => format!(
-            "coordinator: `{kind}` cannot be it yet: a coordinator works in place, and the \
-             fleet's guard does not reach `{kind}` there; {others}"
+            "coordinator: this command does not start `{kind}` yet: a coordinator works in place, \
+             and the fleet's guard does not reach `{kind}` there; {others}"
         ),
     })
 }
 
-/// What is said at a start of `kind` in place, a lead's say, where the guard does not reach it.
-pub(crate) fn unguarded_in_place(kind: &str, given: bool) -> Option<String> {
+/// What is said at a start of `kind` by a spawn or a handoff, where the guard does not reach it by
+/// design: of the coordinator, of a lead and of anyone in a person's checkout. It stops nothing: a
+/// guard that should arrive and does not is refused by `proof`.
+pub(crate) fn unguarded(kind: &str, level: Option<Level>, at: Place) -> Option<String> {
+    let leads = !matches!(level, None | Some(Level::Implementer));
     let p = Program::of(kind)?;
-    (!reaches_in_place(p, given)).then(|| unguarded(p))
+    ((leads || at.checkout) && !reaches(p, at)).then(|| warning(p))
 }
 
-fn unguarded(p: &Program) -> String {
+fn warning(p: &Program) -> String {
     format!(
-        "{} works here without the fleet's guard: only its instructions keep it from ending \
-         processes that are not its own or starting agents outside the fleet",
-        p.title
+        "{} (`{}`) works without the fleet's guard here: nothing checks whether a command of its \
+         ends processes that are not its own or starts agents outside the fleet. Only its \
+         instructions say so",
+        p.title, p.kind
     )
 }
 
@@ -354,46 +374,73 @@ pub(crate) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option
 mod tests {
     use super::*;
 
-    /// The one rule, program by program. A change here changes who may hold the role.
+    /// Every program by both doors, so that no change takes one away unseen.
     #[test]
     fn who_may_coordinate() {
-        let fit = |kind: &str, given| match coordinates(kind, given) {
-            Fit::Guarded => "guarded",
-            Fit::Warned(why) => {
-                assert!(why.contains("without the fleet's guard"), "{why}");
-                "warned"
-            }
-            Fit::Refused(_) => "refused",
-        };
-        for (kind, here, on_t3code) in [
-            ("claude", "guarded", "warned"),
-            ("codex", "guarded", "refused"),
-            ("omp", "warned", "warned"),
-            ("cursor", "warned", "warned"),
-            ("grok", "refused", "refused"),
-            ("agy", "refused", "refused"),
-            ("devin", "refused", "refused"),
-            ("opencode", "refused", "refused"),
-            ("no-such-program", "refused", "refused"),
+        let root = Some(Level::RootCoordinator);
+        let here = |checkout, given| Place { checkout, given };
+        let mut seen = Vec::new();
+        for (kind, command, spawned, own_tree, on_t3code) in [
+            ("claude", "yes", "yes", "yes", "warned"),
+            ("codex", "yes", "yes", "yes", "warned"),
+            ("omp", "warned", "warned", "warned", "warned"),
+            ("cursor", "warned", "warned", "warned", "warned"),
+            ("opencode", "no", "warned", "warned", "warned"),
+            ("devin", "no", "warned", "warned", "warned"),
+            ("agy", "no", "warned", "yes", "warned"),
+            ("grok", "no", "warned", "yes", "warned"),
         ] {
+            let by_command = match coordinates(kind) {
+                Fit::Guarded => "yes",
+                Fit::Warned(why) => {
+                    assert!(why.contains(kind), "{why}");
+                    "warned"
+                }
+                Fit::Refused(why) => {
+                    assert!(why.contains(kind), "{why}");
+                    "no"
+                }
+            };
+            // A spawn and a handoff refuse none.
+            let by_spawn = |at| match unguarded(kind, root, at) {
+                None => "yes",
+                Some(why) => {
+                    assert!(why.contains(kind), "{why}");
+                    "warned"
+                }
+            };
             assert_eq!(
-                (fit(kind, true), fit(kind, false)),
-                (here, on_t3code),
+                (
+                    by_command,
+                    by_spawn(here(true, true)),
+                    by_spawn(here(false, true)),
+                    by_spawn(here(true, false)),
+                ),
+                (command, spawned, own_tree, on_t3code),
                 "{kind}"
             );
+            seen.push(kind);
         }
+        let mut known: Vec<&str> = crate::program::all().iter().map(|p| p.kind).collect();
+        known.sort();
+        seen.sort();
+        assert_eq!(seen, known, "a program is missing in this list");
+        assert!(matches!(coordinates("no-such-program"), Fit::Refused(_)));
     }
 
     #[test]
-    fn a_start_in_place_without_the_guard_is_said() {
-        for kind in ["claude", "codex"] {
-            assert_eq!(unguarded_in_place(kind, true), None);
+    fn an_implementer_is_warned_of_in_a_persons_checkout_only() {
+        let at = |checkout| Place {
+            checkout,
+            given: true,
+        };
+        for level in [None, Some(Level::Implementer)] {
+            assert!(unguarded("devin", level, at(false)).is_none());
+            assert!(unguarded("devin", level, at(true)).is_some());
         }
-        for kind in ["omp", "cursor", "opencode", "agy", "devin"] {
-            let said = unguarded_in_place(kind, true).unwrap();
-            let title = Program::of(kind).unwrap().title;
-            assert!(said.starts_with(title) && said.contains("guard"), "{said}");
+        for level in [Level::DomainLead, Level::ImplementationLead] {
+            assert!(unguarded("devin", Some(level), at(false)).is_some());
+            assert!(unguarded("codex", Some(level), at(true)).is_none());
         }
-        assert!(unguarded_in_place("codex", false).is_some());
     }
 }
