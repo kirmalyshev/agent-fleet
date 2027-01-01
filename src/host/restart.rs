@@ -489,7 +489,12 @@ impl Host {
         } = plan;
         let bin = crate::tmpdir::bin(agent);
         let program = crate::program::start::found(kind, &plan.env, bin.as_deref());
-        crate::program::start::proved(kind, program, args, cwd, &plan.env, &plan.unset)
+        let proof = crate::program::Program::of(kind).and_then(|p| p.start.proof);
+        let told = match cfg!(test) {
+            true => Some(Default::default()),
+            false => told_by(&plan.env, proof.map_or(&[], |p| p.env)),
+        };
+        crate::program::start::proved(kind, program, told, args, cwd, &plan.env, &plan.unset)
             .await
             .map_err(|e| Stop::Refuse(format!("{e:#}. Nothing was closed")))
     }
@@ -798,6 +803,15 @@ fn variables(environ: &[u8]) -> BTreeMap<String, String> {
     let text = String::from_utf8_lossy(environ);
     let pairs = text.split('\0').filter_map(|v| v.split_once('='));
     pairs.map(|(k, v)| (k.into(), v.into())).collect()
+}
+
+/// What a program started where `env` is read from gets of `vars`, and none of this process's own.
+/// `None`: it could not be read. A Mac leaves a protected program's out and says nothing, so one
+/// with neither `HOME` nor `PATH` is no answer.
+fn told_by(env: &BTreeMap<String, String>, vars: &[&str]) -> Option<crate::program::start::Told> {
+    let read = ["HOME", "PATH"].iter().any(|v| env.contains_key(*v));
+    let told = vars.iter().map(|v| (v.to_string(), env.get(*v).cloned()));
+    read.then(|| told.collect())
 }
 
 /// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
@@ -3078,6 +3092,20 @@ mod tests {
                 assert!(fake.prompts.is_empty() && fake.starts.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn an_environment_that_is_empty_was_not_read() {
+        let vars = ["CODEX_HOME", "HOME"];
+        for none in [&b""[..], b"\0\0", b"CODEX_HOME=/x\0"] {
+            assert_eq!(told_by(&variables(none), &vars), None);
+        }
+        let told = told_by(&variables(b"HOME=/h\0PATH=/a\0"), &vars).unwrap();
+        assert_eq!(told["HOME"].as_deref(), Some("/h"));
+        assert_eq!(
+            told["CODEX_HOME"], None,
+            "taken out, not left to the host's own"
+        );
     }
 
     #[test]

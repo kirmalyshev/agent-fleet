@@ -5215,12 +5215,17 @@ not those of this start, and `--no-daemon` keeps it off that server. A codex tha
 gets it, once; one that does not (older than 0.156, by codex's source), or gives no help, is refused
 with its version and `codex update`. No version is compared. The file that is asked is the one that
 starts: the host looks it up on the profile's PATH, else its own, links it as found, `codex` in
-`bin` of the agent's scratch folder, puts that folder first on the pane's `PATH` and lets the pane's
-shell prove by `command -v` that the word means the link (the same step as grok's). An alias, a
-function or another `PATH` of a start-up file fails the spawn, which says which of them it is, or
-the other file's path, and never the text of an alias or a function. A restart asks the same before
-`/exit` and adds the switch, and a no refuses it with nothing closed; it asks the agent's link, and
-for an agent from before the link the first codex on the `PATH` of the running one. Codex passes a
+`bin` of the agent's scratch folder, and puts that folder first on the pane's `PATH` (the same step
+as grok's). Then, as the last thing typed before the start and by a line of its own, the pane's shell
+tells what the start meets: what `command -v codex` says, and the exported `CODEX_HOME`, `HOME` and
+`PATH`, which pick codex's config. What a shell runs at each prompt counts that way too. The word has
+to be the link, and the question goes out with exactly those variables, unset where unset there. No
+answer, a broken one or one of an earlier line is no start, and each new try of a start is told
+anew. An alias, a function or another `PATH` of a start-up file fails the spawn, which says which of
+them it is, or the other file's path, and never the text of an alias or a function. A restart asks
+the same before `/exit`, with the variables of the running codex, and adds the switch; a no, or an
+environment that cannot be read, refuses it with nothing closed. It asks the agent's link, and for
+an agent from before the link the first codex on the `PATH` of the running one. Codex passes a
 call whose hook runs over its limit of 60 s, so the guard refuses by itself after 20 s
 (`AGENT_FLEET_HOOK_SECS`). An agent resumed with the arguments of an older start has no guard until
 its next spawn. When an agent never goes

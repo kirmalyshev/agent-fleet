@@ -75,7 +75,16 @@ pub(crate) struct At<'a> {
     pub given: bool,
 }
 
-pub(crate) type Proof = fn(&Final) -> Result<Vec<String>>;
+#[derive(Clone, Copy)]
+pub(crate) struct Proof {
+    /// The variables that pick the program's config: the pane's shell tells them (`Told`).
+    pub env: &'static [&'static str],
+    pub ask: fn(&Final) -> Result<Vec<String>>,
+}
+
+/// What a program is given of some variables, by the shell that starts it. `None`: unset, or not
+/// exported.
+pub(crate) type Told = std::collections::BTreeMap<String, Option<String>>;
 
 /// A start as it will be: what `Start::proof` may look at.
 pub(crate) struct Final {
@@ -85,6 +94,9 @@ pub(crate) struct Final {
     /// What is set and taken out on top of this process's environment.
     pub env: std::collections::BTreeMap<String, String>,
     pub unset: Vec<String>,
+    /// What the program gets whatever `env`, `unset` and this process say. `None`: nobody knows,
+    /// so a question may be to another config than the start's.
+    pub told: Option<Told>,
     /// The very file that will start. `None`: none was found.
     pub program: Option<PathBuf>,
 }
@@ -138,6 +150,7 @@ fn full(env: &Env, home: Option<&Path>) -> Env {
 pub(crate) async fn proved(
     kind: &str,
     program: Option<PathBuf>,
+    told: Option<Told>,
     args: &[String],
     folder: &str,
     env: &Env,
@@ -149,11 +162,12 @@ pub(crate) async fn proved(
     let start = Final {
         args: args.to_vec(),
         folder: folder.into(),
+        told,
         program,
         env: full(env, machine().1.as_deref()),
         unset: unset.to_vec(),
     };
-    tokio::task::spawn_blocking(move || proof(&start)).await?
+    tokio::task::spawn_blocking(move || (proof.ask)(&start)).await?
 }
 
 /// Whose settings the fleet can read and replace for one run (`lean.rs`): a format, so another

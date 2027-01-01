@@ -20,6 +20,9 @@ pub(crate) const GUARD: [&str; 2] = [
 /// Codex passes a call whose hook runs longer than this, so the guard refuses by itself before.
 const SECS: u64 = 60;
 const OWN_SECS: u64 = 20;
+/// What picks codex's config, by its source: `CODEX_HOME`, or `.codex` in `HOME` where that is
+/// unset or empty. `PATH` too, for a wrapper that looks for what it starts.
+pub(super) const ENV: [&str; 3] = ["CODEX_HOME", "HOME", "PATH"];
 /// How long codex may take to answer before the start.
 const ASKED: Duration = Duration::from_secs(20);
 
@@ -50,6 +53,12 @@ pub(super) fn proof(start: &Final) -> Result<Vec<String>> {
     let command = ours["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str();
     let command = command.context("the guard's argument names no command")?;
     file(start)?;
+    if start.told.is_none() {
+        bail!(
+            "the environment codex runs in cannot be read, so nobody knows which config it would \
+             start with, and it is not started: start a fresh agent in its place"
+        );
+    }
     let more = alone(start)?;
     taken(&ask(start, ASKED)?, command)?;
     Ok(more)
@@ -202,7 +211,9 @@ fn taken(answer: &Value, command: &str) -> Result<()> {
     let mut hooks = folders
         .iter()
         .flat_map(|f| f["hooks"].as_array().into_iter().flatten());
-    let Some(ours) = hooks.find(|h| h["command"] == command) else {
+    // One of a config with the same command may have another matcher.
+    let ours = |h: &&Value| h["command"] == command && h["source"] == "sessionFlags";
+    let Some(ours) = hooks.find(ours) else {
         bail!(
             "codex does not run the fleet's guard, so it is not started: are hooks switched off \
              in its config (`[features] hooks = false`)?"
@@ -243,9 +254,15 @@ fn child(start: &Final, args: &[String]) -> Result<Child> {
     for name in &start.unset {
         codex.env_remove(name);
     }
+    codex.envs(&start.env);
+    for (name, value) in start.told.iter().flatten() {
+        match value {
+            Some(v) => codex.env(name, v),
+            None => codex.env_remove(name),
+        };
+    }
     codex
         .args(args)
-        .envs(&start.env)
         .current_dir(&start.folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -359,6 +376,8 @@ fn stand_in_of(answer: Option<Value>, version: &str, knows: bool) {
          [ \"$1\" = --help ] && {{ echo '  -m, --model <MODEL>'; echo '{switch}'; exit; }}\n\
          printf '%s\\n' \"$@\" > '{asked}'\nread a; read b; read c\n\
          echo '{{\"id\":1,\"result\":{{}}}}'\n\
+         home=\"${{CODEX_HOME:-$HOME/.codex}}\"\n\
+         grep -qs 'hooks = false' \"$home/config.toml\" && {{ {off}; cat > /dev/null; exit; }}\n\
          case \"$*\" in *'projects={{'*) grep -qs 'hooks = false' .codex/config.toml && {{ {off}; cat > /dev/null; exit; }};; esac\n\
          printf '%s\\n' {answer}\ncat > /dev/null\n"
     );
@@ -414,6 +433,7 @@ mod tests {
             folder: "/".into(),
             env: Default::default(),
             unset: Vec::new(),
+            told: Some(Default::default()),
             program: on(bin().as_os_str(), "codex"),
         }
     }
@@ -465,6 +485,9 @@ mod tests {
         want.push("app-server".into());
         assert_eq!(asked.lines().collect::<Vec<_>>(), want);
 
+        // The same command in a config of the person's, with a matcher of its own.
+        let mut theirs = list(&ours, true, "trusted");
+        theirs["result"]["data"][0]["hooks"][1]["source"] = "user".into();
         let old = json!({"id": 2, "error": {"message": "unknown variant `hooks/list`"}});
         let off = json!({"id": 2, "result": {"data": [{"cwd": "/w", "hooks": []}]}});
         for (answer, why) in [
@@ -476,6 +499,7 @@ mod tests {
                 list("another", true, "trusted"),
                 "does not run the fleet's guard",
             ),
+            (theirs, "does not run the fleet's guard"),
             (off, "does not run the fleet's guard"),
             (old, "run `codex update`"),
         ] {
@@ -504,6 +528,11 @@ mod tests {
             let e = proof(&given).unwrap_err().to_string();
             assert!(e.contains(why), "{e}");
         }
+        // Nobody knows with which config it would start.
+        let told = given.told.take();
+        let e = proof(&given).unwrap_err().to_string();
+        assert!(e.contains("a fresh agent in its place"), "{e}");
+        given.told = told;
         // An update took away what the agent's link leads to.
         let link = bin().join("link");
         std::os::unix::fs::symlink("/nonexistent/codex", &link).unwrap();
