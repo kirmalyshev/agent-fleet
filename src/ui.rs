@@ -243,8 +243,9 @@ pub fn kind_profile(s: &State, id: &str, kind: Option<&str>) -> String {
 }
 
 /// What each agent runs on, in the board's words (#3258): `Claude Code · Opus 5.6`. Where the
-/// model is not known its profile, the one `ps` shows, stands in the model's place:
-/// `Cursor · profile fast`. What is not known is left out, never guessed.
+/// model was not counted, the one it was started with stands there, as `started with …`; where
+/// none is known its profile, the one `ps` shows: `Cursor · profile fast`. What is not known is
+/// left out, never guessed.
 pub fn running_on(s: &State) -> BTreeMap<&str, String> {
     s.agents
         .iter()
@@ -257,7 +258,8 @@ pub fn running_on(s: &State) -> BTreeMap<&str, String> {
                 words.unwrap_or_else(|| m.to_string())
             };
             let profile = s.profile_of(id).map(|p| format!("profile {p}"));
-            let rest = model_of(s, id, a).map(words).or(profile);
+            let started = || Some(format!("started with {}", words(started_with(s, id, a)?)));
+            let rest = model_of(s, id, a).map(words).or_else(started).or(profile);
             let line = match (title, rest) {
                 (Some(title), Some(rest)) => format!("{title} · {rest}"),
                 (Some(title), None) => title.to_string(),
@@ -266,6 +268,16 @@ pub fn running_on(s: &State) -> BTreeMap<&str, String> {
             Some((id.as_str(), line))
         })
         .collect()
+}
+
+/// The model its spawn's answer says it was started with, for the life that answer is about: one
+/// that came up after it was started by something else.
+fn started_with<'s>(s: &'s State, id: &str, a: &crate::state::Agent) -> Option<&'s str> {
+    let sp = s.spawn_of(id)?;
+    let result = sp.result().filter(|r| r.ok)?;
+    let up = ulid::Ulid::from_string(&a.life).ok()?.timestamp_ms();
+    let answered = u64::try_from(sp.answered()?.timestamp_millis()).ok()?;
+    result.model.as_deref().filter(|_| up <= answered)
 }
 
 /// The model the agent wrote most with on the newest day its host counted tokens for it, since
@@ -1635,6 +1647,51 @@ mod tests {
         running_on(s).get("agent:h/s/a").cloned()
     }
 
+    /// The spawn of the agent, answered ok a minute after `BORN`, saying `model`.
+    fn spawned(s: &mut State, model: Option<&str>) {
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "fast", "brief": "x", "why": "w",
+        }))
+        .unwrap();
+        // An answer as a host writes it today has no `model`.
+        let mut result = serde_json::json!({ "agent": "agent:h/s/a", "ok": true });
+        if let Some(m) = model {
+            result["model"] = m.into();
+        }
+        let since = DateTime::from_timestamp_millis(BORN as i64).unwrap();
+        let spawn = crate::state::Spawn::requested(request, "root".into(), "p".into(), since)
+            .with_answer_for_test(
+                Some(serde_json::from_value(result).unwrap()),
+                Some(since + chrono::Duration::minutes(1)),
+            );
+        s.spawns.insert("e1".into(), spawn);
+    }
+
+    #[test]
+    fn the_model_started_with_stands_where_none_was_counted() {
+        let mut s = with_agent(Some("grok"));
+        let title = crate::program::Program::of("grok").unwrap().title;
+        // The old shape: the profile, as before.
+        spawned(&mut s, None);
+        assert_eq!(line(&s), Some(format!("{title} · profile fast")));
+        spawned(&mut s, Some("grok-4.7"));
+        assert_eq!(line(&s), Some(format!("{title} · started with grok-4.7")));
+        // A counted model always wins.
+        counted(&mut s, "2026-03-02", "h", &[("grok-5", 1)]);
+        assert_eq!(line(&s), Some(format!("{title} · grok-5")));
+    }
+
+    #[test]
+    fn an_agent_up_again_after_the_answer_shows_no_started_model() {
+        let mut s = with_agent(Some("grok"));
+        spawned(&mut s, Some("grok-4.7"));
+        let later = ulid::Ulid::from_parts(BORN + 120_000, 2).to_string();
+        s.agents.get_mut("agent:h/s/a").unwrap().life = later;
+        let title = crate::program::Program::of("grok").unwrap().title;
+        assert_eq!(line(&s), Some(format!("{title} · profile fast")));
+    }
+
     #[test]
     fn a_known_model_stands_beside_the_program() {
         let mut s = with_agent(Some("claude"));
@@ -1907,6 +1964,7 @@ mod tests {
             reason: "moot".into(),
             answer: Some("drop it".into()),
             standing: None,
+            quoted: None,
         });
         s.apply(&event(now, asker, Some(&second), withdrawn));
         let text = Card::of(&s, &second, now).unwrap().text();
@@ -2106,6 +2164,48 @@ mod tests {
         );
     }
 
+    /// #2979: a merge behind another says its place, also after the round through `other`.
+    #[test]
+    fn ps_says_the_place_of_a_merge_that_waits_for_the_gate() {
+        use crate::event::{
+            Actor, ActorKind, Envelope, Known, MergeRequested, MergeWait, MergeWaiting,
+        };
+        let by = |kind, id: &str, body| {
+            let actor = Actor {
+                kind,
+                id: id.into(),
+            };
+            Envelope::new(actor, "p", body)
+        };
+        let mut s = State::default();
+        let request = Known::MergeRequested(MergeRequested {
+            repo: "o/r".into(),
+            pr: 9,
+            sha: "abcdef1".into(),
+            host: "box".into(),
+            allow_pin_rewind: None,
+            skip_review: None,
+        });
+        let request = by(ActorKind::Agent, "agent:box/s/lead", request).into_event();
+        s.apply(&request);
+        let why = MergeWait::Gate {
+            pr: 6,
+            place: Some(2),
+            since: Some("2026-01-01T07:20:00Z".parse().unwrap()),
+        }
+        .written();
+        let waits = Known::MergeWaiting(MergeWaiting { why });
+        s.apply(
+            &by(ActorKind::Host, "host:box", waits)
+                .re(&request.id)
+                .into_event(),
+        );
+        let out = ps(&s, Utc::now(), &Default::default());
+        let line = "merge o/r#9 on box waits: the merge gate of #6 runs first; \
+                    2nd in line (since 07:20Z)";
+        assert!(out.lines().any(|l| l == line), "{out}");
+    }
+
     /// #2006: the batch, its check and the halving, folded from its events.
     #[test]
     fn ps_says_where_a_batch_is_and_how_the_last_one_ended() {
@@ -2181,6 +2281,7 @@ mod tests {
         let broke = BatchStep::Broke {
             pr: 9,
             report: "red".into(),
+            body: None,
         };
         says(to(broke), "ending");
         says(to(BatchStep::Done {}), "done; merged #7 #8; broke #9");

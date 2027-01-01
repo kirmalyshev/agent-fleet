@@ -1210,6 +1210,10 @@ pub struct DecisionNoted {
     /// written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing: Option<bool>,
+    /// Whether `words` are the person's own words, not a summary of them (#2584); absent: not said.
+    /// Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<bool>,
 }
 
 /// The person strikes out the note `re` names. It is not deleted.
@@ -2739,6 +2743,10 @@ pub struct AskWithdrawn {
     /// written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing: Option<bool>,
+    /// Whether `answer` is the person's own words, not a summary of them (#2584); absent: not said.
+    /// Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<bool>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, saved at the press and not sent yet
@@ -3295,6 +3303,10 @@ pub struct SpawnResult {
     /// (`<branch>-2`, #1219). `None` otherwise, and on a failed answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The model the host started the agent with, as the start named it; of its profile, this
+    /// alone is told. Read now, written once the hub and every host read it (#3258).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// The host began the `spawn.requested` named by `re` and will run it. Written before the host
@@ -3602,6 +3614,32 @@ impl MergeWait {
     }
 }
 
+impl MergeWait {
+    /// The wait as a host writes it (#2979). A place in the line goes as `other`, in the words
+    /// of [`std::fmt::Display`], which every reader has. The typed `place` and `since` wait for
+    /// every hub and host to read them (#2980 reads them); then this returns `self` unchanged.
+    pub(crate) fn written(self) -> Self {
+        match self {
+            Self::Gate { place: Some(_), .. } => Self::Other {
+                text: self.to_string(),
+            },
+            why => why,
+        }
+    }
+}
+
+/// "2nd", "3rd", "4th" ... "11th" ... "21st".
+fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
 impl std::fmt::Display for MergeWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3610,6 +3648,18 @@ impl std::fmt::Display for MergeWait {
                 "a self-update of its host to {} goes first",
                 target.chars().take(12).collect::<String>()
             ),
+            Self::Gate {
+                pr,
+                place: Some(place),
+                since,
+            } => {
+                write!(f, "the merge gate of #{pr} runs first; ")?;
+                match place {
+                    1 => f.write_str("next in line")?,
+                    n => write!(f, "{} in line", ordinal(*n))?,
+                }
+                since.map_or(Ok(()), |t| write!(f, " (since {})", t.format("%H:%MZ")))
+            }
             Self::Gate { pr, .. } => write!(f, "the merge gate of #{pr} runs first"),
             Self::Other { text } => f.write_str(text),
         }
@@ -3669,6 +3719,11 @@ pub enum BatchStep {
     Broke {
         pr: u64,
         report: String,
+        /// Set when the gate refused the PR's body alone (#3225): [`crate::batch::body_hash`]
+        /// of the body it judged. Absent: the code, or nobody knows. Read by every reader;
+        /// no host writes it yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
     },
     Stopped {
         why: String,
@@ -5040,10 +5095,44 @@ mod tests {
                 since: Some(_)
             }
         ));
-        assert_eq!(read.why.to_string(), MergeWait::gate(6).to_string());
+        assert_eq!(
+            read.why.to_string(),
+            "the merge gate of #6 runs first; 2nd in line (since 07:20Z)"
+        );
         assert_eq!(serde_json::to_value(&read).unwrap(), new);
         let odd = serde_json::json!({"why": {"kind": "gate", "pr": 6, "places": 2}});
         assert!(serde_json::from_value::<MergeWaiting>(odd).is_err());
+    }
+
+    /// #2979: a placed wait is written in the shape every older binary reads, `other`; one with
+    /// no place is the `gate` it was.
+    #[test]
+    fn a_placed_wait_is_written_as_other_and_one_with_no_place_as_before() {
+        let placed = |place| MergeWait::Gate {
+            pr: 6,
+            place: Some(place),
+            since: Some("2026-01-01T07:20:59Z".parse().unwrap()),
+        };
+        let json = |why: MergeWait| serde_json::to_value(why.written()).unwrap();
+        let text = "the merge gate of #6 runs first; 2nd in line (since 07:20Z)";
+        assert_eq!(
+            json(placed(2)),
+            serde_json::json!({"kind": "other", "text": text})
+        );
+        let old = serde_json::json!({"kind": "gate", "pr": 6});
+        assert_eq!(json(MergeWait::gate(6)), old);
+        let said = |n| placed(n).to_string();
+        for (n, word) in [
+            (1, "next"),
+            (3, "3rd"),
+            (4, "4th"),
+            (11, "11th"),
+            (12, "12th"),
+            (21, "21st"),
+        ] {
+            let want = format!("; {word} in line (since 07:20Z)");
+            assert!(said(n).ends_with(&want), "{}", said(n));
+        }
     }
 
     #[test]
@@ -5470,6 +5559,27 @@ mod tests {
         let r: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
         assert!(r.mcp.is_empty());
         assert_eq!(serde_json::to_value(&r).unwrap(), old);
+    }
+
+    #[test]
+    fn a_note_and_an_answer_told_in_chat_read_quoted_and_keep_the_old_shape() {
+        fn reads<T>(old: serde_json::Value, quoted: fn(&T) -> Option<bool>)
+        where
+            T: Serialize + serde::de::DeserializeOwned,
+        {
+            let read: T = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(quoted(&read), None);
+            assert_eq!(serde_json::to_value(&read).unwrap(), old);
+            let mut new = old;
+            new["quoted"] = serde_json::json!(true);
+            let read: T = serde_json::from_value(new.clone()).unwrap();
+            assert_eq!(quoted(&read), Some(true));
+            assert_eq!(serde_json::to_value(&read).unwrap(), new);
+        }
+        let note = serde_json::json!({ "words": "w", "said": "chat" });
+        reads::<DecisionNoted>(note, |d| d.quoted);
+        let back = serde_json::json!({ "reason": "r", "answer": "a" });
+        reads::<AskWithdrawn>(back, |d| d.quoted);
     }
 
     #[test]

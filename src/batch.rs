@@ -58,6 +58,9 @@ pub enum MemberState {
     /// The check is red with it on top of the green stack under it.
     Broke {
         report: String,
+        /// As in [`BatchStep::Broke`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
     },
     LeftOut {
         why: String,
@@ -84,6 +87,15 @@ pub enum BatchPhase {
     Stopped {
         why: String,
     },
+}
+
+/// What a break for the body alone keeps of the body it refused: SHA-256 in lowercase hex of
+/// the text with every CR removed and the newlines at its end cut, which a shell can make too.
+pub fn body_hash(body: &str) -> String {
+    let text = body.replace('\r', "");
+    let text = text.trim_end_matches('\n');
+    let sum = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    sum.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What the runner of a batch does next.
@@ -153,6 +165,19 @@ impl Batch {
             red: None,
             flakes: Vec::new(),
         })
+    }
+
+    /// The breaks of `pr` at `sha` that this batch holds: for each, the hash of the refused
+    /// body when it was for the body alone.
+    pub fn breaks<'a>(&'a self, pr: u64, sha: &'a str) -> impl Iterator<Item = Option<&'a str>> {
+        let of = move |m: &&Member| m.pr == pr && m.sha == sha;
+        self.members
+            .iter()
+            .filter(of)
+            .filter_map(|m| match &m.state {
+                MemberState::Broke { body, .. } => Some(body.as_deref()),
+                _ => None,
+            })
     }
 
     pub fn ended(&self) -> bool {
@@ -242,12 +267,12 @@ impl Batch {
                 let commit = commit.clone();
                 self.set(*pr, MemberState::Merged { commit });
             }
-            (Open, BatchStep::Broke { pr, report })
+            (Open, BatchStep::Broke { pr, report, body })
                 if self.red == Some(self.proven + 1) && position(*pr) == Some(self.proven) =>
             {
                 self.red = None;
-                let report = report.clone();
-                self.set(*pr, MemberState::Broke { report });
+                let (report, body) = (report.clone(), body.clone());
+                self.set(*pr, MemberState::Broke { report, body });
             }
             _ => return false,
         }
@@ -304,6 +329,7 @@ mod tests {
         BatchStep::Broke {
             pr,
             report: "r".into(),
+            body: None,
         }
     }
 
@@ -492,6 +518,40 @@ mod tests {
         }
         assert_eq!(run(&four, &[2, 4]).1, [2, 4]);
         assert_eq!(run(&four, &four).1, four);
+    }
+
+    /// #3225: a break written before the field reads, folds and is written as it was; one with
+    /// it keeps the hash.
+    #[test]
+    fn a_break_reads_with_and_without_the_hash_of_its_body() {
+        let old = serde_json::json!({"step": "broke", "pr": 1, "report": "r"});
+        let new = serde_json::json!({"step": "broke", "pr": 1, "report": "r", "body": "h"});
+        for (json, kept) in [(old, None), (new, Some("h"))] {
+            let step: BatchStep = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&step).unwrap(), json);
+            let mut b = batch(&[1]);
+            checked(&mut b, &[1], false);
+            checked(&mut b, &[1], false);
+            assert!(take(&mut b, step));
+            assert_eq!(b.breaks(1, "sha1").collect::<Vec<_>>(), [kept]);
+            assert_eq!(b.breaks(1, "other").count(), 0);
+            let state = serde_json::to_value(&b.members[0].state).unwrap();
+            assert_eq!(state.get("body").and_then(|v| v.as_str()), kept);
+            assert_eq!(
+                serde_json::from_value::<MemberState>(state).unwrap(),
+                b.members[0].state
+            );
+        }
+    }
+
+    /// The same hash comes from `printf %s "$(... | tr -d '\r')" | sha256sum`.
+    #[test]
+    fn the_hash_of_a_body_does_not_see_its_line_ends() {
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for body in ["abc", "abc\n", "abc\r\n\r\n"] {
+            assert_eq!(body_hash(body), abc, "{body:?}");
+        }
+        assert_ne!(body_hash("abc "), abc);
     }
 
     #[test]

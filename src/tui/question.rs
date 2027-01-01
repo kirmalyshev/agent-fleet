@@ -598,13 +598,6 @@ pub(super) fn done(app: &mut App, got: Got) {
             }
         }
         Got::Undone(ask, got) if ask == o.item.id => {
-            let given = match &o.step {
-                Step::Undoing(a, _) => Some(a.text.clone()),
-                // A refresh may have read it as sent before this reply came.
-                _ => (o.item.pending.as_ref().map(|p| p.answer.clone()))
-                    .or_else(|| o.item.answer.as_ref().map(|a| a.answer.clone())),
-            };
-            let given = given.map(|g| named(&o.item.ask, &g).to_string());
             // The Undo of an answer held from before moves no step: by now another answer may
             // be on its way, and this reply is not about it.
             let mine = matches!(o.step, Step::Undoing(..));
@@ -622,20 +615,23 @@ pub(super) fn done(app: &mut App, got: Got) {
                     o.undo = Some(Taking::Done);
                 }
                 Err(e) => {
-                    let late = (e.downcast_ref::<crate::client::Refused>())
-                        .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT);
+                    let late = e.downcast_ref::<crate::client::Late>();
                     if mine {
-                        o.go(if late { Move::Late } else { Move::Failed });
+                        o.go(match late {
+                            Some(_) => Move::Late,
+                            None => Move::Failed,
+                        });
                     }
                     let again = match undoable(o) {
                         Some(_) => " Press u again.",
                         None => "",
                     };
-                    o.undo = Some(Taking::Failed(match (late, given) {
-                        (true, Some(given)) => {
+                    o.undo = Some(Taking::Failed(match late {
+                        Some(late) => {
+                            let given = named(&o.item.ask, &late.0);
                             format!("Undo came too late: “{given}” was already sent.")
                         }
-                        _ => format!("Undo not confirmed: {e:#}.{again}"),
+                        None => format!("Undo not confirmed: {e:#}.{again}"),
                     }));
                 }
             }

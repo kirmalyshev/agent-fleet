@@ -2266,6 +2266,7 @@ mod tests {
                 pane: None,
                 worktree: Some("/w/dv-7".into()),
                 error: None,
+                model: None,
             }));
         }
         apply(
@@ -2346,6 +2347,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }))
             .re(&spawn_id)
             .into_event(),
@@ -3027,6 +3029,7 @@ mod tests {
                 pane: None,
                 worktree: first.request.worktree.clone(),
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn_id);
@@ -3118,6 +3121,7 @@ mod tests {
                 pane: None,
                 worktree: first.request.worktree.clone(),
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn_id);
@@ -4959,6 +4963,7 @@ mod tests {
                 pane: Some("w:7".into()),
                 worktree: Some(tree.into()),
                 error: None,
+                model: None,
             }));
         }
         tell(&mut s, "READY", "o/r#12", sha);
@@ -4997,6 +5002,7 @@ mod tests {
                 pane: None,
                 worktree: w.request.worktree,
                 error: None,
+                model: None,
             }))
             .re(&id)
             .into_event(),
