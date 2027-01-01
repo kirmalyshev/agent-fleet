@@ -1,5 +1,6 @@
-// The field that writes about a task, under a report (#3251) or to a goal's lead (#2918): whom the words go to, said before
-// they are sent, and whether they arrived. Any page can have one: it needs only what it is about.
+// The field that writes about a task, under a report (#3251) or to a goal's lead (#2918): whom the
+// words go to, said before they are sent, and whether they arrived. Any page can have one: it needs
+// only what it is about.
 import {useRef, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
