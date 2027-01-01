@@ -1817,9 +1817,12 @@ Know before the first spawn:
   lead is told. The screen names no reset, so no `on_quota` handoff runs on a guess, and the fleet
   reads the screen again after 30 minutes. `Try Again` there is yours to press.
 - It needs herdr for its state; a tmux host does not read its screen.
-- The guard is asked before Grok's web search and before its page tool, and refuses both today.
-  What x.ai itself opens for a search the guard would not see. Whether x.ai searches inside an
-  answer without asking, for a signed-in account, is not known.
+- Each Grok agent leaves a line for its tree in your `trusted_folders.toml` (in `GROK_HOME`, else
+  `~/.grok`): Grok writes it when a start trusts the tree, and the fleet does not take it out.
+- Web search passes the guard, opening a page does not: the guard is asked before each and refuses
+  Grok's page tool. Grok's own transcript of the session keeps the words searched. What x.ai itself
+  opens for a search the guard does not see. Whether x.ai searches inside an answer without asking,
+  for a signed-in account, is not known.
 - To take the search tool away, set `GROK_BACKEND_SEARCH = "0"` in the profile's `env` in
   `fleet.toml`: Grok's own models are then not offered it. Whether that also stops a search inside
   an answer is not known. Where Grok's settings name a search model with an endpoint of its own,

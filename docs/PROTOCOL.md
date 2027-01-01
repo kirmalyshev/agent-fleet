@@ -4489,8 +4489,10 @@ starts a subagent. With `--grok`:
   path that cannot be followed through its symlinks; other files pass;
 - `read_file`, `list_dir`, `grep`, `glob`, `todo_write`, `search_tool`, `ask_user_question` and
   `exit_plan_mode` pass;
-- any other tool (`use_tool` among them), a call that cannot be read and input cut short are
-  refused.
+- `web_search` passes, by exactly this name: x.ai answers it, and what it opens for that no guard
+  sees;
+- any other tool (`web_fetch`, which opens a page, and `use_tool` among them), a call that cannot
+  be read and input cut short are refused.
 
 Grok runs under `--sandbox agent-fleet`, a profile the fleet writes to the tree's
 `.grok/sandbox.toml`: Grok's `workspace` (the tree, `/tmp`, Grok's folders) plus the agent's own
