@@ -1,6 +1,6 @@
 // What a person does to a goal (#2166): the presses, their windows, and the two cards a lead's
 // proposal shows. A press is `goalsPress.ts`; the hub decides what it does.
-import {useRef, useState, type ReactNode, useLayoutEffect} from 'react';
+import {useEffect, useRef, useState, type ReactNode, useLayoutEffect} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -69,6 +69,9 @@ export function usePress(token: string, told?: string) {
   };
 }
 export type Press = ReturnType<typeof usePress>;
+/** Told how a card's press stands, where more than the card has to know it ("Needs you"). */
+export type OnPress = (at: Pressing['at']) => void;
+const useTold = ({state: {at}}: Press, onPress?: OnPress) => useEffect(() => onPress?.(at), [at]);
 
 /** A press the hub did not take. `again`: a button to repeat it, where the first one is gone or moved. */
 export function Failed({press, again = true, lead, onClose, typed, resend, now}: {press: Press; again?: boolean; lead?: string; onClose?: () => void; /** The words in the field now, and how a press with them is sent: “Try again” never sends older ones. */ typed?: string; resend?: (body: PressBody) => void; /** In place of `typed` where the words are not the body's `words`: the press as the fields stand now, none where they are empty. */ now?: (body: PressBody) => PressBody | undefined}) {
@@ -440,12 +443,13 @@ export function CompareWords({diff, labels, isChangedOnly}: {diff: Compare; labe
 }
 
 /** A lead's change to the person's words. Nothing changes until they say yes. */
-export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change: NonNullable<GoalPage['change']>; token: string; now: number}) {
+export function ChangeAsked({goal, change, token, now, onPress}: {onPress?: OnPress; goal: GoalPage; change: NonNullable<GoalPage['change']>; token: string; now: number}) {
   const place = wordsPlace('no', goal.id, change.proposal);
   const words = useKept().cards[place]?.draft ?? '';
   // Open where words wait in it.
   const [isNo, setNo] = useState(() => !!words);
   const press = usePress(token);
+  useTold(press, onPress);
   const answer = {goal: goal.id, proposal: change.proposal};
   const send = (body: PressBody) => {
     const sent = cardOf(place);
@@ -483,12 +487,13 @@ export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change:
 }
 
 /** The lead's proposal to close a goal, to accept or to send back. */
-export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing: NonNullable<GoalPage['closing']>; token: string; now: number}) {
+export function CloseAsked({goal, closing, token, now, onPress}: {onPress?: OnPress; goal: GoalPage; closing: NonNullable<GoalPage['closing']>; token: string; now: number}) {
   const {isMobile} = useAppShellMobile();
   const place = wordsPlace('missing', goal.id, closing.proposal);
   const words = useKept().cards[place]?.draft ?? '';
   const [isNo, setNo] = useState(() => !!words);
   const press = usePress(token);
+  useTold(press, onPress);
   const {left} = closing;
   const send = (body: PressBody) => {
     const sent = cardOf(place);

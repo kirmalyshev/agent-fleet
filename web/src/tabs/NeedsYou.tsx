@@ -12,7 +12,7 @@ import {useAnswers, useKept} from '../inboxStore.ts';
 import {asking, needsOf, needsPerson, sinceDay, type Need} from '../needs.ts';
 import {usePanes} from '../OpenPane.tsx';
 import {isSettled, useAsked, useAskedEach} from '../useAsked.ts';
-import {ChangeAsked, CloseAsked} from './GoalActs.tsx';
+import {ChangeAsked, CloseAsked, type OnPress} from './GoalActs.tsx';
 import {isStageWait} from './GoalStages.tsx';
 import {Dim, TALL} from './goalParts.tsx';
 import {AskCard, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
@@ -31,11 +31,11 @@ export function useNeeds(board: Board, token: string) {
 }
 
 /** A goal's own question, with the buttons its page has. */
-function GoalAsks({need, token, now}: {need: Need; token: string; now: number}) {
+function GoalAsks({need, token, now, onPress}: {onPress: OnPress; need: Need; token: string; now: number}) {
   const path = GOAL_PATHS.goal(need.goal!.id);
   const goal = useAsked<GoalPage>(path, token, 3000);
-  if (goal?.change && need.is === 'change') return <ChangeAsked key={goal.change.proposal} goal={goal} change={goal.change} token={token} now={now} />;
-  if (goal?.closing && need.is === 'close') return <CloseAsked key={goal.closing.proposal} goal={goal} closing={goal.closing} token={token} now={now} />;
+  if (goal?.change && need.is === 'change') return <ChangeAsked onPress={onPress} key={goal.change.proposal} goal={goal} change={goal.change} token={token} now={now} />;
+  if (goal?.closing && need.is === 'close') return <CloseAsked onPress={onPress} key={goal.closing.proposal} goal={goal} closing={goal.closing} token={token} now={now} />;
   return <Dim>{goal ? 'This is answered.' : isSettled(path, token) ? 'The hub did not give this goal. Asking again.' : 'Loading…'}</Dim>;
 }
 
@@ -62,6 +62,13 @@ export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt}: Pr
   useBoardTruth(board, askedAt);
   useCardGuards();
   const now = Date.now() + skew;
+  /** A goal's press on its way or failed, by its line: its card stays drawn. `folded`: failed, then closed. */
+  const [presses, setPresses] = useState<Record<string, 'sending' | 'failed' | 'folded' | undefined>>({});
+  const put = (key: string, is?: 'sending' | 'failed' | 'folded') => setPresses(was => (was[key] === is ? was : {...was, [key]: is}));
+  const gone = Object.keys(presses).find(key => presses[key] && !needs.some(n => n.key === key));
+  useLayoutEffect(() => {
+    if (gone) put(gone);
+  }, [gone]);
   const left = needs.filter(needsPerson).length;
   // Outside the number, as in the Inbox's. While there is one, "Nothing needs you" would be untrue.
   const fresh = board.goals?.counts.proposed ?? 0;
@@ -97,8 +104,15 @@ export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt}: Pr
       </div>
       {needs.map(need => {
         const isOpen = open === need.key;
-        // An answer on its way stays drawn, for Undo, also when the next question is opened.
-        const isDrawn = isOpen || !needsPerson(need);
+        const press = presses[need.key];
+        const isNotSent = need.is === 'question' ? need.isNotSent : press === 'failed' || press === 'folded';
+        // An answer on its way stays drawn, for Undo, and a goal's press until it is taken, also when the next question is opened.
+        const isDrawn = isOpen || !needsPerson(need) || press === 'sending' || press === 'failed';
+        const isClosable = isOpen || press === 'failed';
+        const toggle = () => {
+          if (press === 'failed') put(need.key, 'folded');
+          if (isOpen || !isClosable) setOpen(isOpen ? undefined : need.key);
+        };
         const isColumn = isMobile && !isDrawn;
         return (
           <div key={need.key} data-need={need.key} tabIndex={-1} style={{outline: 'none', borderBlockStart: LINE, paddingBlock: 12}}>
@@ -107,16 +121,16 @@ export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt}: Pr
                 {/* The open card has the question as its heading. */}
                 {!isDrawn && <Text weight="semibold" display="block" wordBreak="break-word">{need.ask}</Text>}
                 {/* Cut by the eye only: a screen reader has the goal's whole words, and its own row shows them. */}
-                <Text type="supporting" color="secondary" display="block" maxLines={1}>{[need.is === 'question' && need.isNotSent && 'not sent', need.since && sinceDay(need.since, now), need.goal?.text ?? 'Work with no goal'].filter(Boolean).join(' · ')}</Text>
+                <Text type="supporting" color="secondary" display="block" maxLines={1}>{[isNotSent && 'not sent', need.since && sinceDay(need.since, now), need.goal?.text ?? 'Work with no goal'].filter(Boolean).join(' · ')}</Text>
               </div>
-              {(isOpen || !isDrawn) && <Act need={need} isOpen={isOpen} onToggle={() => setOpen(isOpen ? undefined : need.key)} />}
+              {(isClosable || !isDrawn) && <Act need={need} isOpen={isClosable} onToggle={toggle} />}
             </div>
             {isDrawn && (
               <div style={{paddingBlockStart: 12}}>
                 {need.is === 'question' ? (
                   <AskCard item={need.item} board={board} token={token} skew={skew} kept={kept[need.key] ?? {}} mine={mine[need.key]} isMarked={false} actions={actions} isPhone={isMobile} paneOf={paneOf} />
                 ) : (
-                  <GoalAsks need={need} token={token} now={now} />
+                  <GoalAsks need={need} token={token} now={now} onPress={at => put(need.key, at === 'sending' || at === 'failed' ? at : undefined)} />
                 )}
               </div>
             )}

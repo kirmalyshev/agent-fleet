@@ -153,6 +153,31 @@ test('an answer the hub refuses while the next question is open: its line says s
     await line.getByRole('button', {name: 'Try again'}).waitFor();
   }, /500/));
 
+test('a goal's press refused while the next line is open: the reason is in view, and Close folds it', () =>
+  at('goals/order', COMPUTER, async tab => {
+    let refuse = () => {};
+    let posts = 0;
+    const held = new Promise<void>(done => (refuse = done));
+    await tab.route('**/board/goals', async route => (posts++, await held, route.fulfill({status: 500, json: {error: 'the log is locked'}})));
+    await top(tab).getByRole('button', {name: /^Read and answer/}).click();
+    await tab.getByRole('button', {name: 'Yes, change the goal'}).click();
+    await top(tab).getByRole('button', {name: 'Answer: Count the stock at night?'}).click();
+    const line = top(tab).locator(`[data-need="change ${CHECKOUT}"]`);
+    await line.getByRole('heading', {name: 'Change this goal?'}).waitFor();
+    refuse();
+    await line.getByText('Not saved: the log is locked').waitFor();
+    await line.getByText(/^not sent · /).waitFor();
+    await top(tab).getByRole('button', {name: 'Close: Count the stock at night?'}).waitFor();
+    await line.getByRole('button', {name: /^Close: /}).click();
+    await line.getByText('Not saved: the log is locked').waitFor({state: 'detached'});
+    await line.getByText(/^not sent · /).waitFor();
+    // Only the folded one went, and it opens again with its two answers.
+    await top(tab).getByRole('button', {name: 'Close: Count the stock at night?'}).waitFor();
+    await line.getByRole('button', {name: /^Read and answer/}).click();
+    await line.getByRole('button', {name: 'Yes, change the goal'}).waitFor();
+    assert.equal(posts, 1);
+  }, /500/));
+
 test('words typed in a card are there again after Close', () =>
   at('goals/order', COMPUTER, async tab => {
     await top(tab).getByRole('button', {name: 'Answer: Count the stock at night?'}).click();
