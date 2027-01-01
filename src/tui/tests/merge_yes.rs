@@ -492,3 +492,23 @@ async fn the_same_press_after_a_lost_reply_is_the_one_the_hub_holds() {
     assert!(matches!(at, question::Step::Sent(_, Some(_))), "{at:?}");
     assert_eq!(hub[0].record(&ask).await, Some(("yes".into(), true)));
 }
+
+/// `u` on an answer another device took back meanwhile: nothing was sent, and that is said.
+#[tokio::test]
+async fn an_undo_of_what_was_taken_back_elsewhere_does_not_say_it_was_sent() {
+    let hub = Real::new().await;
+    let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎1y").await;
+    sent(&mut app, &hub).await;
+    let at = &app.open.as_ref().expect("open").step;
+    let question::Step::Sent(_, Some(held)) = at else {
+        panic!("{at:?}")
+    };
+    hub[0].client.undo(&ask, &held.held).await.unwrap();
+    typed(&mut app, &hub, "u").await;
+    sent(&mut app, &hub).await;
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(shown.contains("Taken back: nothing was sent."), "{shown}");
+    assert!(!shown.contains("already sent"), "{shown}");
+}

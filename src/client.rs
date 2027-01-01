@@ -714,6 +714,12 @@ pub(crate) enum HubSays {
     Error(String),
 }
 
+/// The hub's words for a press it did not take.
+fn refused(status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
+    let message = body["error"].as_str().unwrap_or("").to_string();
+    Refused { status, message }.into()
+}
+
 /// One answer pressed on an Inbox card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Press {
@@ -1681,13 +1687,27 @@ impl Client {
         }))
     }
 
-    /// Takes back a held answer (`POST /board/undo`).
+    /// Takes back a held answer (`POST /board/undo`). Also `Ok` where no answer stands any
+    /// more, as when another device took it back: nothing of it was sent.
     pub async fn undo(&self, ask: &str, held: &str) -> Result<()> {
         let body = serde_json::json!({ "ask": ask, "held": held });
-        self.board_post("/board/undo", &body).await.map(drop)
+        let (status, body) = self.board_reply("/board/undo", &body).await?;
+        let none_stands = status == reqwest::StatusCode::CONFLICT && body["answer"].is_null();
+        match status.is_success() || none_stands {
+            true => Ok(()),
+            false => Err(refused(status, &body)),
+        }
     }
 
     async fn board_post(&self, path: &str, body: &Value) -> Result<Value> {
+        let (status, body) = self.board_reply(path, body).await?;
+        match status.is_success() {
+            true => Ok(body),
+            false => Err(refused(status, &body)),
+        }
+    }
+
+    async fn board_reply(&self, path: &str, body: &Value) -> Result<(reqwest::StatusCode, Value)> {
         let res = self
             .send(|hub| {
                 self.http
@@ -1696,16 +1716,7 @@ impl Client {
                     .json(body)
             })
             .await?;
-        let status = res.status();
-        let body: Value = res.json().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(Refused {
-                status,
-                message: body["error"].as_str().unwrap_or("").to_string(),
-            }
-            .into());
-        }
-        Ok(body)
+        Ok((res.status(), res.json().await.unwrap_or_default()))
     }
 
     /// Who the board's "Send it back" names on the card of `ask`. `None`: the board has no such
