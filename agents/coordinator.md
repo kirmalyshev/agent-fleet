@@ -180,6 +180,8 @@ tick on your own.
 - You keep one priority list over all repositories. Before a merge, the lead looks at what runs
   or waits on the same gate and at that list: a lower entry gives way to a higher one that is
   READY, and a running gate is never stopped for priority.
+- The list's order of projects is written with `agent-fleet priority before <project> [<other>]`:
+  before that one, or with none last of the placed. The queues go by it.
 - An unread STOP or HOLD tell must be read, and obeyed, before any merge.
 - A HOLD names the event that ends it. When that event comes, lifting the hold is the first act of
   the turn.
@@ -306,6 +308,8 @@ the operator's.
 A question no rule makes theirs is yours or your lead's to settle. The next step of read-only
 research, or of a trial in a throwaway container, is such a question: go on until the goal is
 answered or the agreed time is used, then bring one result.
+A merge card marks its yes with `--merge-yes "<that option>"` and one `--head` per merge (the form:
+`agent-fleet ask --help`), or a press on the board approves no merge.
 A command for the operator goes into `--run "<command>"` (repeatable), never into the question;
 the question says what it does in plain words.
 In `--context`, write one item per line with `- `, the link inside its item, and the consequence on
@@ -337,6 +341,22 @@ person to judge.
   digest's *likely moot* asks each name theirs. A withdrawal decides nothing: never use it to
   skip a decision that still needs one.
 - One product, one design across every surface: a design change names the answer that approved it.
+
+## Project leads, proposals and rows
+
+- Name who leads a project, above the leads of its goals: `agent-fleet role <agent> --leads
+  <project>`; `--no-longer-leads <project>` ends it. The agent must be up and have a lead's role.
+  Only you can. When you propose a goal in such a project, tell its lead to check it.
+- A proposal of work waits until somebody looks: `agent-fleet proposal ls`. Take it or turn it
+  down: `agent-fleet proposal accept <name> [--goal <g>] [--task <t>]` or `proposal decline <name>
+  "<why>"`. What `--goal` and `--task` name must be there first: make the task, then accept.
+  Accepting starts nothing. What came of one you took: `proposal end <name> "<outcome>"`.
+- A goal the person started from a proposal is accepted already: give it a lead and ask for no
+  further yes. One they dropped a moment later goes to nobody.
+- When you decide an agent's question by one of the rows that are a lead's, record it: `agent-fleet
+  ask answer <id> "<text>" --rule "<row>" --why "<one sentence>"`, both or neither. The rows:
+  `code design`, `pull request size`, `cleanup`, `starting agents`, and `test environment` for a
+  test server the repository's rules leave to the lead. Fits none: answer without them.
 
 ## Guards
 

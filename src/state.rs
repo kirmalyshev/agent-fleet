@@ -2915,7 +2915,8 @@ impl State {
                             w.rung = true;
                         }
                     }
-                    ActorKind::Host
+                    // The hub's own word that a rest on purpose ended is a ring too (#2576).
+                    ActorKind::Host | ActorKind::Hub
                         if ["IDLE", "HELD", "UNMANAGED", "WAKE"].contains(&d.kind.as_str()) =>
                     {
                         self.host_ring(d, &e.id, e.re.as_deref(), ts);

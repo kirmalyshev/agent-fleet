@@ -135,7 +135,7 @@ fn a_goals_page_says_who_said_the_lead_line() {
 }
 
 #[test]
-fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
+fn a_goals_page_carries_its_web_links_and_offers_new_ones() {
     let mut l = Log::new();
     l.goal(LEAD, "goal:a", "Faster", false);
     assert!(l.page("goal:a").get("links").is_none());
@@ -151,7 +151,7 @@ fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
     }
     let page = l.page("goal:a");
     assert_eq!(page["links"], json!([{"url": "https://example.com/1"}]));
-    assert!(page.get("writes").is_none());
+    assert_eq!(page["writes"], true);
 }
 
 #[test]
@@ -160,10 +160,7 @@ fn the_board_sends_who_leads_a_project_and_says_when_that_one_is_gone() {
     l.goal(LEAD, "goal:a", "Faster", false);
     let b = l.board();
     assert!(b["projects"][0].get("lead").is_none());
-    assert!(
-        b.get("writes").is_none(),
-        "the switch is off: no page offers the new"
-    );
+    assert_eq!(b["writes"], true, "the page offers the new");
     let named = Known::ProjectLead(ProjectLead {
         project: "p".into(),
         lead: Some(IDLE.into()),
@@ -789,4 +786,55 @@ fn a_row_whose_lead_was_at_work_a_while_ago_says_who_and_when() {
             json!({"goals": 1, "moving": 1, "waiting": 0, "stuck": 0})
         );
     }
+}
+
+/// #3035: a paused goal is counted apart, and "In order" offers nothing of it, nor of one before
+/// the person's yes, as anybody's next.
+#[test]
+fn a_paused_goal_is_said_counted_apart_and_offers_no_next_task() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(LEAD, "goal:b", "B", false);
+    l.given("goal:a", LEAD);
+    l.given("goal:b", LEAD);
+    l.task("task:p/1", Some("goal:a"));
+    l.task("task:p/2", Some("goal:b"));
+    let next = |l: &Log| {
+        let b = l.board();
+        let goals = b["inOrder"]["goals"].as_array().unwrap().clone();
+        let next = goals.iter().filter(|g| !g["next"].is_null());
+        next.map(|g| g["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(next(&l), ["goal:a"]);
+
+    let interview = Known::GoalWorkflow(GoalWorkflow {
+        goal: "goal:a".into(),
+        mode: WorkflowMode::Interview,
+        words: None,
+    });
+    l.say(BOARD_ACTOR, interview, None);
+    assert_eq!(next(&l), ["goal:b"], "before the yes");
+
+    let paused = Known::GoalPaused(GoalPaused {
+        goal: "goal:a".into(),
+        why: "the bank".into(),
+        ends: "its answer".into(),
+        until: None,
+    });
+    l.say(BOARD_ACTOR, paused, None);
+    assert_eq!(next(&l), ["goal:b"], "paused");
+
+    let b = l.board();
+    let rows = b["rows"].as_array().unwrap();
+    let a = rows.iter().find(|r| r["id"] == "goal:a").unwrap();
+    assert_eq!(a["holds"]["line"], "paused", "{a}");
+    assert_eq!(a["holds"]["text"], "Paused by you");
+    assert_eq!(a["holds"]["rest"], "the bank");
+    assert!(a["holds"]["since"].is_string());
+    assert_eq!(a["mark"], "idle");
+    assert_eq!(
+        b["sums"],
+        json!({"goals": 2, "moving": 0, "waiting": 0, "stuck": 1, "paused": 1})
+    );
 }

@@ -4755,6 +4755,12 @@ pub(crate) mod tests {
         pub(super) made: Mutex<usize>,
         /// What an `agent.start` does.
         pub(super) start: Mutex<FakeStart>,
+        /// A call that is carried out and never answered.
+        pub(super) unanswered: Mutex<Option<&'static str>>,
+        /// Panes that were closed, besides those of a workspace the host closed.
+        pub(super) shut: Mutex<Vec<String>>,
+        /// What `pane.get` says of a closed pane, instead of the code for it.
+        pub(super) pane_get: Mutex<Option<FakePane>>,
         /// The parameters of each `agent.start`.
         pub(super) starts: Mutex<Vec<Value>>,
         /// Each pane something was typed into, by whatever call.
@@ -4762,6 +4768,8 @@ pub(crate) mod tests {
         /// `agent.rename` with no name: the panes whose name was taken away.
         pub(super) freed: Mutex<Vec<String>>,
     }
+
+    pub(super) type FakePane = std::result::Result<Value, &'static str>;
 
     #[derive(Default, Clone, Copy, PartialEq)]
     pub(super) enum FakeStart {
@@ -4828,16 +4836,24 @@ pub(crate) mod tests {
                     }
                 }
                 _ => {
+                    let made = pane.starts_with('n') && pane.ends_with(":p1");
+                    let closed = made && !rooms.contains_key(&pane)
+                        || self.shut.lock().unwrap().contains(&pane);
+                    if closed {
+                        // As herdr 0.9.5: `agent.get` says no more of it than of a shell.
+                        let said = self.pane_get.lock().unwrap().clone();
+                        return Some(match (method, said) {
+                            ("agent.get", _) => Err("agent_not_found"),
+                            ("pane.get", Some(said)) => said,
+                            _ => Err("pane_not_found"),
+                        });
+                    }
                     let runs = *rooms.get(&pane)?;
                     match method {
-                        "agent.get" => {
-                            let mut a =
-                                json!({ "pane_id": pane, "name": "a", "agent_status": "idle" });
-                            if runs {
-                                a["agent"] = "claude".into();
-                            }
-                            Ok(json!({ "agent": a }))
-                        }
+                        "agent.get" if !runs => Err("agent_not_found"),
+                        "agent.get" => Ok(json!({ "agent": { "pane_id": pane, "name": "a",
+                            "agent_status": "idle", "agent": "claude" } })),
+                        "pane.get" => Ok(json!({ "pane": { "pane_id": pane } })),
                         "pane.process_info" => {
                             let front = if runs { 999_999_998 } else { 999_999_997 };
                             if *self.start.lock().unwrap() == FakeStart::Fleeting {
@@ -4878,7 +4894,10 @@ pub(crate) mod tests {
                         |result: Value| format!("{}\n", json!({ "id": "fleet", "result": result }));
                     if let Some(said) = fake.room(&req) {
                         let silent = *fake.start.lock().unwrap() == FakeStart::Silent;
-                        if silent && req["method"] == "agent.start" {
+                        let unanswered = *fake.unanswered.lock().unwrap();
+                        if silent && req["method"] == "agent.start"
+                            || unanswered.is_some_and(|m| req["method"] == m)
+                        {
                             std::future::pending::<()>().await;
                         }
                         let said = match said {

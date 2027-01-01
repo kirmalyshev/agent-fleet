@@ -2650,7 +2650,7 @@ pub struct AskRaised {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
     /// The one option that is a yes to merges, and to which (#2898). `State::refuses_merge_yes`
-    /// says which mark the hub takes. Read now, written once every host reads it.
+    /// says which mark the hub takes. `ask --merge-yes` writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_yes: Option<MergeYes>,
     /// The one option that is a yes to work, and to which issues (#3172).

@@ -42,7 +42,7 @@ fn an_untrusted_folder_stops_setup_before_anything_starts() {
 
     // The person answers, and the printed command is run as it stands, from elsewhere.
     let (_, again) = said
-        .split_once("yes added to it:\n")
+        .split_once("added to it:\n")
         .unwrap_or_else(|| panic!("{said}"));
     let trusted = serde_json::json!({ "projects": {
         folder.to_string_lossy(): { "hasTrustDialogAccepted": true }
@@ -442,7 +442,10 @@ fn a_shell_slow_to_run_the_hub_is_waited_for() {
 #[test]
 fn a_port_in_use_is_not_left_where_a_host_still_runs_on_it() {
     let Some(home) = tmux_machine() else { return };
-    let held = std::net::TcpListener::bind(("127.0.0.1", home.port)).unwrap();
+    // For a moment a program another test starts may have a copy of the listener of `free_port`.
+    let held = soon("the port free", || {
+        std::net::TcpListener::bind(("127.0.0.1", home.port)).ok()
+    });
     let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
     let offer = format!("uses port {}. Use another port:", home.port);

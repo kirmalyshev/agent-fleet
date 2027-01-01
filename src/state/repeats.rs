@@ -5,6 +5,7 @@
 
 use super::decisions::search::{same_question, words};
 use super::*;
+use crate::event::MergeYes;
 
 /// A second card on a task within this is a repeat.
 pub const REPEAT_WITHIN: chrono::Duration = chrono::Duration::hours(1);
@@ -112,12 +113,16 @@ impl State {
     /// refuses only the same question. An answered one refuses any question on an issue's task,
     /// and on a standing task only one that shares two words. A host's escalation is none, nor
     /// is one withdrawn with no answer: it decided nothing, and a badly worded card is
-    /// withdrawn to be raised again.
+    /// withdrawn to be raised again. Two cards that mark a yes to other merges, or to other
+    /// heads, are different questions, whatever their words: `mark` is the new card's (#2898).
+    /// While a card that marks the same merges at the same heads is open, whoever raised it and
+    /// whenever, the new one is a repeat in any words.
     pub fn repeated_card(
         &self,
         task: &str,
         me: &str,
         question: &str,
+        mark: Option<&MergeYes>,
         now: DateTime<Utc>,
     ) -> Option<(&str, bool)> {
         let task = self.renamed_to(task).map_or(task, String::as_str);
@@ -127,6 +132,13 @@ impl State {
             .filter(|(_, a)| !matches!(a, AskState::Withdrawn(w) if w.answer.is_none()))
             .filter_map(|(id, state)| {
                 let a = state.ask();
+                let open = matches!(state, AskState::Open(_) | AskState::Passed(_));
+                if open
+                    && (a.merge_yes.as_ref().zip(mark))
+                        .is_some_and(|(old, new)| old.same_merges(new))
+                {
+                    return Some((a.since, id.as_str(), true));
+                }
                 let here = a
                     .task
                     .as_deref()
@@ -135,10 +147,10 @@ impl State {
                     || a.addressee.is_some()
                     || a.by.starts_with("host:")
                     || now - a.since >= REPEAT_WITHIN
+                    || self.asks_other_merges(id, mark)
                 {
                     return None;
                 }
-                let open = matches!(state, AskState::Open(_) | AskState::Passed(_));
                 let same =
                     a.question.trim() == question.trim() || same_question(&a.question, question);
                 let refuses = same || (!open && (!standing || share_two(&a.question, question)));
@@ -146,6 +158,12 @@ impl State {
             })
             .max_by_key(|(since, ..)| *since)
             .map(|(_, id, open)| (id, open))
+    }
+
+    /// Whether the card `id` marks a yes to other merges or heads than `mark` (#2898).
+    pub fn asks_other_merges(&self, id: &str, mark: Option<&MergeYes>) -> bool {
+        let of_card = (self.asks.get(id)).and_then(|a| a.ask().merge_yes.as_ref());
+        (of_card.zip(mark)).is_some_and(|(a, b)| !a.same_merges(b))
     }
 
     /// The question of `me` on `task` that the operator answered within [`FOLLOW_UP`] of `now`

@@ -460,6 +460,10 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             "fleet.toml has no profile `{p}` to start the reviewer with; name one with --profile"
         );
     }
+    // Only the queue's retry may carry both: it sets the goal itself (#3022).
+    if goal.is_some() && *no_wait && queued.is_none() {
+        bail!("--goal cannot be used with --no-wait: the goal is set once the agent is up");
+    }
     let me = match &reviews {
         Some(_) => Ok(reviews_writer(ctx, &state, queued.as_deref()).await?),
         None => ctx.me().await,
@@ -916,8 +920,11 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             "warning: {agent_id} is not named the reviewer of {slug}#{pr}, so its verdict will not count: {e:#}; run `agent-fleet reviewer {slug}#{pr} {agent_id}`"
         );
     }
-    // Queued, failed or not waited for: the goal is not set, and nothing else would say so.
-    if (*no_wait || waited.is_err())
+    // The retry of a queued spawn does not wait, and the queue's pass must not: its goal is set
+    // below, on the task that exists already.
+    let hangs = !no_wait || queued.is_some();
+    // Failed or not waited for: the goal is not set, and nothing else would say so.
+    if (!hangs || waited.is_err())
         && let Some(g) = &work_goal
     {
         eprintln!(
@@ -995,7 +1002,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         }
     }
     // Not over a goal the task has, unless one was named.
-    if !no_wait && let Some(g) = &work_goal {
+    if hangs && let Some(g) = &work_goal {
         let has_one = ctx
             .client()?
             .state()

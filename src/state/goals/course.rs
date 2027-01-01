@@ -24,6 +24,9 @@ fn followed(e: &Event) -> Option<(&Known, &String)> {
         Known::GoalUnderstood(d) => &d.goal,
         Known::GoalPaused(d) => &d.goal,
         Known::GoalResumed(d) => &d.goal,
+        // A goal asked to be closed shows nothing to answer, and one returned shows it again.
+        Known::GoalCloseProposed(d) => &d.goal,
+        Known::GoalReturned(d) => &d.goal,
         _ => return None,
     };
     Some((k, goal))
@@ -63,6 +66,9 @@ pub enum Course {
         ends: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<DateTime<Utc>>,
+        /// When it was paused. `None`: a pause written by a program that kept none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<DateTime<Utc>>,
     },
 }
 
@@ -458,6 +464,7 @@ impl Course {
                     why: why.to_string(),
                     ends: ends.to_string(),
                     until,
+                    since: Some(m.at),
                 }
             }
             (
@@ -758,8 +765,9 @@ impl State {
             out.push(write(&hub, body).into_event());
         }
         // A wait on the person stands exactly while there is something to answer: not while the
-        // goal is paused, as the hub would refuse the answer.
+        // goal is paused or asked to be closed, as the hub would refuse the answer.
         let wanted = match &g.course {
+            _ if g.phase != GoalPhase::Open => None,
             Course::Active {
                 at: Step::Interview { round: Some(r) },
             } => Some(format!("{ROUND_WAIT}{}", r.number)),

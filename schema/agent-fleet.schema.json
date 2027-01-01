@@ -699,7 +699,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The one option that is a yes to merges, and to which (#2898). `State::refuses_merge_yes`\nsays which mark the hub takes. Read now, written once every host reads it."
+              "description": "The one option that is a yes to merges, and to which (#2898). `State::refuses_merge_yes`\nsays which mark the hub takes. `ask --merge-yes` writes it."
             },
             "not_urgent": {
               "description": "The asker's mark that the answer can wait (#1239): the card sits under \"Not urgent\".\nRead now, written once every host reads it.",
@@ -9972,6 +9972,14 @@
                 },
                 "ends": {
                   "type": "string"
+                },
+                "since": {
+                  "description": "When it was paused. `None`: a pause written by a program that kept none.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "state": {
                   "const": "paused",

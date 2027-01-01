@@ -202,7 +202,9 @@ impl State {
         };
         Marks {
             no_lead,
-            does_not_move: now - g.moved >= STILL_AFTER,
+            // A pause is somebody's choice (#3035): it stands still on purpose.
+            does_not_move: !matches!(g.course, Course::Paused { .. })
+                && now - g.moved >= STILL_AFTER,
         }
     }
 
