@@ -676,7 +676,7 @@ async fn candidate(
         s.repo
     );
     // One break that was not for the body alone holds until a new head.
-    if breaks.contains(&None) {
+    if !breaks.is_empty() {
         bail!("it broke a batch at this head: it needs a new one ({by_hand})");
     }
     if !breaks.is_empty() {
