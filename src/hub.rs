@@ -8790,6 +8790,20 @@ console.log("ok");
         assert_eq!(told(&h, &ask).len(), 2);
     }
 
+    /// #3260: what a person types on the card of a refused coordinator is its next message.
+    #[test]
+    fn words_on_the_card_of_a_refusal_are_told_to_the_coordinator() {
+        let mut h = hub();
+        let ask = host_escalates(&mut h);
+        h.answer(&ask, "try again", false, None).unwrap();
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 1);
+        let (to, kind, text) = &tells[0];
+        assert_eq!((to.as_str(), kind.as_str()), ("coordinator", "ANSWER"));
+        assert!(text.starts_with("try again ["), "{text}");
+        assert_eq!(h.state.pending_for(event::COORDINATOR).0, 1);
+    }
+
     /// #2968: a person who types "Delete" on the one card about the old worktrees is told that
     /// nothing went. The tell is written with the answer, once, and waits for a coordinator.
     #[test]

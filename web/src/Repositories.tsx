@@ -75,7 +75,7 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
       const name = agent.split('/').pop()!;
       return (
         <Text type="supporting" color="secondary" wordBreak="break-word">
-          Cleanup scripts: <Link href="#tree" type="supporting" onClick={() => setFilter(name)}>{name}</Link>
+          Cleanup scripts: <Link href="#tree" type="supporting" hasUnderline onClick={() => setFilter(name)}>{name}</Link>
         </Text>
       );
     }

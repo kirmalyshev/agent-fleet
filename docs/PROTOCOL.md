@@ -241,7 +241,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `decision.struck` | (no fields) — the person strikes the note out; it is not deleted | re = the note | human |
 |  | `decision.restored` | (no fields) — the person takes the strike back | re = the `decision.struck` | human |
 |  | `decision.claimed` | words? — the person says of an answer a lead gave that the decision was theirs (#2823). The first one puts `claimed_at` and `claimed_words` (its `words`: what the decision should be; none: leave it, ask next time) on the answer the state still keeps, a lead's alone; the person's `DECIDE` tells of that write name the answer's event in `re`, and their receivers are its `claimed_to`; a later one, and one of an answer it does not keep (or kept before it recorded the answer's event), change nothing. Written by the board's "This was mine to decide" (`claim` on `/board/goals`) | re = the answer's event | human |
-| red | `red.dismissed` | repo (`owner/repo`), workflow (its name), run (the failed run), reason. Folds only from the coordinator or a lead of that repository, with a reason. Up to that run the tick says nothing of that workflow's red or red night; a newer failure is told once. It holds or frees no merge. `agent-fleet dismiss-red <owner/repo> <workflow> <run> --reason <words>` writes it, after GitHub says that run is a failed one of that workflow on the default branch, of a push or a schedule; the reason is one line of at most 300 characters |  | agent |
+| red | `red.dismissed` | repo (`owner/repo`), workflow (its name), run (the failed or cancelled run), reason. Folds only from the coordinator or a lead of that repository, with a reason. Up to that run the tick says nothing of that workflow's red or red night, and nothing of a row of runs that did not start and began by then; a newer failure is told once. It holds or frees no merge. `agent-fleet dismiss-red <owner/repo> <workflow> <run> --reason <words>` writes it, after GitHub says that run is a failed one of that workflow on the default branch, of a push or a schedule; the reason is one line of at most 300 characters |  | agent |
 
 **Due tasks and the journal** (#2656). A task's due time is what the newest `task.due` left on it. From that time on, while the task is open, the hub looks once a minute and writes one `msg.sent` from the actor `hub`, kind `STILL-WAITING`, `ref` = the task, no `re`, for each whole day of 24 hours past the due time: not calendar days. It goes to the task's owner, also one whose task only its own end released; else (given up with `task.unassigned`, retired, gone for an hour, a person, a pane outside the fleet tree) to the task's lead; else to the coordinator; with none of them up, to nobody yet. One that is away for a shorter time, or starting, is waited for. A blocked task is rung too, with what blocks it. Due tasks that ring somebody else than who holds them (#3172) are one tell to each recipient, at most one in 24 hours unless a further task falls due: its `ref` is the first task it names, and the fold takes all of that recipient's as rung (`rung.at`). It says of each whether anybody has begun, and of one held by somebody the hub does not ring (a person, a pane outside the fleet tree) who holds it. One never held and with no lead of its own goes to who made it, if that one leads, else to the lead above. The task keeps the newest day rung and who heard it, read from these tells, so nobody hears a day twice, also after a restart or with a clock that stepped back; after a time with no hub, only the day it is by then is rung. A new due time, or another recipient, is another ring. A task that ends is rung no more and keeps its due time: reopened, it is due as before and rings at once. The journal is read off the log, newest first, by day (UTC), author, task or goal; it is not in the state, and it rings and wakes nobody.
 
@@ -332,7 +332,7 @@ the ask closes. Only the canonical (upper-case) spelling of an ask id names a di
 decides under its lock and writes and reads the files outside it. The board shows an open ask's
 pictures on its card, fetched with the token. On the card the http(s) URLs in `question`,
 `context` and `options` are links titled with their host (a `Label: <url>` line one
-"Open <label>" link; an option's sit under its button, stripped from the text the button
+link named by the label as written; an option's sit under its button, stripped from the text the button
 shows), an option `label — detail` shows the detail under its label, the
 recommended option is the primary button, and `Approve…` is the secondary act that asks for
 the exact question text before writing `approve: true`. A note
@@ -520,7 +520,15 @@ at zero; without a cap no window and `plan` `no limit set`; on 402 `plan` `no cr
 `exhausted`. Nothing else of the answer is kept. An agent of a key account that is stopped, and
 either stopped no more than six minutes before its account was read as out or ended its turn on
 `API Error: 402` (Claude Code names that error `unknown`), is stopped on `quota` with no reset,
-and unlike other quota stops with no known reset is handed to `on_quota`.
+and unlike other quota stops with no known reset is handed to `on_quota`. An agent whose turn
+ended on `API Error: 402`, with no lead in the fleet tree that is not down and no root
+coordinator other than itself, is stopped on `quota` whatever it pays with, and its host raises one
+card (`ask.raised`, cause `refused:<agent>@<host>`, the refusal as its context) and tells no
+agent. While that card is open, or was closed after the agent's latest refusal, it raises no
+other. It withdraws the open one once the agent has sent `turn_end`, or is retired or gone; not
+while it is only down. Two get no card: one of a key account that `on_quota` can still move (a
+handoff under way, or one its host can make with `--stuck-act`, none having failed), which moves as
+above, and an implementer whose tasks are all finished (#3260).
 
 The host samples three file/cache sources every minute:
 the newest session log under `~/.codex/sessions` for codex, the
@@ -926,7 +934,10 @@ On Linux the token can be kept from the agents (#547): `agent-fleet host-install
 host) puts the token in a root-owned file and runs the host from a system unit whose launcher seals it
 in a possessor-only session keyring; the host takes it once at start and turns non-dumpable. Then an
 agent cannot read the host token or the host's memory. A host that is not installed this way, and
-every macOS host, still reads a token file its agents can read. The limit: the launcher runs as root only from a root-owned copy of the binary, but it then starts the *user's* `agent-fleet host`, which self-update rewrites, so a same-uid process that replaces that binary reads the token from its keyring at the next start. The install pins the hub address in the unit, so a sealed host never sends the token to an address read from a data directory its agents can write. The hub's own `token` and `hub-tokens`
+every macOS host, still reads a token file its agents can read. The limit: the launcher runs as root only from a root-owned copy of the binary, but it then starts the *user's* `agent-fleet host`, which self-update rewrites, so a same-uid process that replaces that binary reads the token from its keyring at the next start. The install pins the hub address in the unit, so a sealed host never sends the token to an address read from a data directory its agents can write.
+The host never gives the token to the `coordinator tick` it starts, which is the user's program too (#3239): the tick hands each event to
+the host over a socket pair, and the host posts only a `pr.state`, a `TICK` to the coordinator, and a `CHECKS`, `CHANGES`, `MERGED`, `REPORT` or `INFO`
+to an agent of the fleet or to who led or merged the ended PR it is about, each as itself. The limit here: who replaces that binary can have those events written as the host, but does not get the token from a tick. The hub's own `token` and `hub-tokens`
 are a separate matter (item 3 below).
 
 The host cannot yet run as a separate user. Each of these host features needs the agents' uid,
@@ -1734,7 +1745,9 @@ no spawn is refused.
   `agent.signal` `quota` per episode whose `detail` names the reset in UTC (a notice with no time
   lifts 30 min after it was first seen, and is read again). That reset stays the episode's until
   the agent works: the same clock time left on screen and read as the next day's is not a new
-  limit; `esc to interrupt` above the box is `working`; anything else at an empty box is `idle`. A
+  limit; `esc to interrupt` above the box is `working`; anything else at an empty box is `idle`. The
+  line codex 0.174 on draws above and below the box where it has no background colour is not a
+  block: the one above is skipped, and only with the same line right under the box. A
   `blocked` agent with a quota (or rate-limit) cause is not read as a permission prompt, and a
   Codex quota signal acts without the stall grace, as agy's does: `ps` shows QUOTA and the
   profile's `on_quota` handoff runs as for any quota. The stuck check reads a `done` agent's
@@ -3401,7 +3414,9 @@ slash and `!` commands, subagents, headless runs, what a host typed itself (note
 the coordinator in a chat with no pane, an adopted agent, and the words of a turn that was
 interrupted until the next turn ends.
 
-`StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`.
+`StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`, each masked
+as a typed prompt is (300 and 600 bytes at most; an address whose end would be masked is cut before
+it).
 `prompt` and `turn_end` mark a new episode: they clear the stored signal instead of storing
 one. `compacted` stores nothing and clears only a stored `compacting`. An unknown hook event writes nothing.
 
@@ -6058,8 +6073,14 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    repository declared the domain `ci` (`agent-fleet role`, in any case), that lead owns the red (#2713): their
    `CHECKS` says so, the others' names who has it, and nothing is asked of them. The owner is read at each tick; a new
    one is told, and with none or several again, who heard of an owner hears once that no one lead has it. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
-   last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
-   row with neither a green nor a failed job (cancelled, no runner). A job whose machine GitHub lost or never gave
+   last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once, with the day of the run; so do three finished runs in a
+   row with neither a green nor a failed job, one of which started (cancelled half way). A run no job of which got a step
+   (refused for billing, no runner) is never red (#3275): three in a row are said once, to the root alone, as a workflow that does
+   not start, with the `dismiss-red` command that ends it, also beside an older failure, which the leads still hear of. Such a row is one
+   thing until a run starts, also when its beginning has left the list of 50. A run whose jobs could not be read whole is
+   unknown, unless a job shown there failed: nothing is said of it or of an older run of that workflow, and the tick's log names it. No
+   run older than one already told or dismissed rings; what was told is known only while the tell is in the mail, so 24 h after
+   it was read a notice that still stands is told again. A job whose machine GitHub lost or never gave
    is no red night, by the annotation proof of a push run, and is not run again (#2713); a night where that left
    nothing passed is said as not tested. A failed job that a newer scheduled run passed under the same name is not red. A scheduled run never holds a merge. For each red
    branch or red night still open the tick also asks GitHub about the workflow of its newest failed run (#2586). One

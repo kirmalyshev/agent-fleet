@@ -6,6 +6,7 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {useState, type CSSProperties, type ReactNode} from 'react';
+import {ExtLink} from '../ExtLink.tsx';
 import {lineOf, NEWEST, type Kind, type Line, type Names, type SentBack} from '../names.ts';
 import {askError, isSettled, useAsked} from '../useAsked.ts';
 import {BARE} from './chart.tsx';
@@ -56,7 +57,7 @@ function Row({line, token, narrow}: {line: Line; token: string; narrow: boolean}
     <button type="button" aria-expanded={isOpen} onClick={toggle} style={{...BARE, display: 'block', maxWidth: '100%', textAlign: 'start', cursor: 'pointer'}}><span style={{...cut, ...(isOpen && {display: 'block'})}}>{child}</span></button>
   );
   const name = line.href
-    ? <div style={narrow ? WHOLE : cut}><Link href={line.href} hasUnderline {...(line.href.startsWith('#') ? null : {target: '_blank', rel: 'noreferrer'})}>{line.name}</Link></div>
+    ? <div style={narrow ? WHOLE : cut}>{line.href.startsWith('#') ? <Link href={line.href} hasUnderline>{line.name}</Link> : <ExtLink href={line.href} rel="noreferrer">{line.name}</ExtLink>}</div>
     : line.said ? unfold(<Text>{line.name}</Text>) : <div style={WHOLE}><Text>{line.name}</Text></div>;
   return (
     <li>
