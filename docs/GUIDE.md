@@ -3464,8 +3464,8 @@ Tell the coordinator clearly that a goal is reached, or to give it up: in its pa
 or in an answer on a card. It ends the goal with `agent-fleet goal end <goal> --reached|--given-up
 --said "<your words>"`. The hub takes only whole sentences or lines that you wrote in the last 7
 days, since the goal was made or last reopened; one word, such as "yes", is no order, and two words
-count only when they are all you wrote at once. A question keeps its question mark. Only you open it again, with **Reopen** on the
-goal's page.
+count only when they are all you wrote at once. A question keeps its question mark. Only you open it again,
+with **Reopen** on the goal's page.
 
 ### The order of projects
 
