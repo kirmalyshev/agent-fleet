@@ -9708,7 +9708,15 @@ profile = "devin"
         write_replayed(host, &asked).await;
         state.apply(&asked);
         host.replica.lock().unwrap().append(&asked).unwrap();
-        execute(host, &asked.id, &spawn_of(r.clone()), state, busy(host)).await;
+        execute(
+            host,
+            &asked.id,
+            &spawn_of(r.clone()),
+            state,
+            busy(host),
+            &mut Default::default(),
+        )
+        .await;
     }
 
     /// #2506: refused before anything starts, and asked again once the person stopped it.
@@ -13234,6 +13242,7 @@ profile = "devin"
                 &State::default(),
                 RUN,
                 &mut seen,
+                &mut Default::default(),
             )
             .await;
             assert!(started_recorded(&host).is_empty(), "{says:?}");
@@ -13265,6 +13274,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(
@@ -13296,6 +13306,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(
@@ -13319,6 +13330,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert_eq!(started_recorded(&host), [RUN], "the start is recorded");
@@ -13363,6 +13375,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(
@@ -13402,6 +13415,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(
@@ -13430,6 +13444,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(!seen.contains(&id), "the next scan takes it again");
@@ -13460,6 +13475,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert_eq!(started_recorded(&host), ["another"], "no second start");
@@ -14435,6 +14451,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(r2),
             &State::default(),
             busy(&host2),
+            &mut Default::default(),
         )
         .await;
         let lines2: Vec<String> = stub2
