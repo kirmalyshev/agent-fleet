@@ -250,6 +250,26 @@ async fn a_tmux_pane_is_shown_typed_into_and_read_back() {
     );
 }
 
+/// #3253: on the alternate screen tmux keeps nothing of the program above it. The lines from
+/// before it took the screen are not its history.
+#[tokio::test]
+async fn a_history_of_the_alternate_screen_is_the_screen_and_says_so() {
+    let Some(fleet) = Fleet::start().await else {
+        return;
+    };
+    let (mut socket, _) = fleet.lead().await;
+    let before = "before\r\n".repeat(60);
+    let typed = format!("{before}\u{1b}[?1049h\u{1b}[2J\u{1b}[Hfullscreen");
+    say(&mut socket, json!({"type": "text", "text": typed})).await;
+    screen(&mut socket, "fullscreen").await;
+    say(&mut socket, json!({"type": "history"})).await;
+    let history = word(&mut socket).await;
+    assert_eq!(history["none_above"], true, "{history}");
+    let text = history["text"].as_str().unwrap();
+    assert!(text.contains("fullscreen"), "{text:?}");
+    assert!(!text.contains("before"), "{text:?}");
+}
+
 #[tokio::test]
 async fn fast_typing_with_pastes_and_control_keys_arrives_in_order() {
     let Some(fleet) = Fleet::start().await else {
