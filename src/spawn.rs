@@ -80,12 +80,15 @@ pub(crate) use crate::pane_setup::cargo_debuginfo_line;
 
 /// Follows the hub until the request's `spawn.result` arrives (10 min); fails on !ok.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()> {
-    let result = |s: State| s.spawns.get(id).and_then(|s| s.result().cloned());
+    let mut seen = None;
+    let result = |s: State| {
+        let answer = s.spawns.get(id).and_then(|s| s.result().cloned());
+        seen = Some(s);
+        answer
+    };
     let poll = Duration::from_secs(2);
     let done = crate::client::follow(|| client.state(), "spawn result", poll, WAIT, result).await?;
-    let r = done.map_err(|last| {
-        anyhow!("no spawn.result for {id} within 10 min — the host may be down{last}")
-    })?;
+    let r = done.map_err(|last| anyhow!("{}{last}", no_answer(seen.as_ref(), id, Utc::now())))?;
     if !r.ok {
         bail!("spawn failed: {}", r.error.unwrap_or_default());
     }
@@ -96,6 +99,11 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
         r.worktree.as_deref().unwrap_or("-")
     );
     Ok(())
+}
+
+/// What the asker is told when `spawn` stops waiting for the answer to `id`.
+fn no_answer(_state: Option<&State>, id: &str, _now: DateTime<Utc>) -> String {
+    format!("no spawn.result for {id} within 10 min — the host may be down")
 }
 
 // ---------- the host executes ----------
@@ -3605,6 +3613,83 @@ pub(crate) mod tests {
         assert!(b.starts_with("do it\n\n"));
         assert!(b.contains("AGENT_FLEET_AGENT=w-1 AGENT_FLEET_PROJECT=proj"));
         assert_eq!(super::shellless_brief("do it", &[]), "do it");
+    }
+
+    /// A request of host `h` asked ten minutes ago, and the state a waiting `spawn` last saw:
+    /// `heard` is how long ago `h` reported.
+    fn unanswered(now: DateTime<Utc>, heard: i64) -> (State, String) {
+        let mut e =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        e.ts = now - chrono::Duration::minutes(10);
+        let id = e.id.clone();
+        let mut s = State::fold(std::slice::from_ref(&e));
+        let mut h = machine_host(0.0);
+        h.ts = now - chrono::Duration::minutes(heard);
+        h.commit = Some("0123456789abcdef0123456789abcdef01234567".into());
+        s.hosts.insert(req(None).host, h);
+        (s, id)
+    }
+
+    /// #2902: a live host that never took the request is named, with what it runs, how to
+    /// update it and until when the request can still start.
+    #[test]
+    fn a_spawn_nobody_took_names_the_host_and_until_when_it_can_start() {
+        let now = Utc::now();
+        let (mut s, id) = unanswered(now, 1);
+        let host = req(None).host;
+        let said = no_answer(Some(&s), &id, now);
+        let until = crate::ui::at(now, now + chrono::Duration::minutes(5));
+        for part in [
+            format!("{host} has not taken the request"),
+            "runs 0123456789ab, which may be older than this request".into(),
+            "agent-fleet self-update".into(),
+            format!("can still start until {until}"),
+            "two agents".into(),
+        ] {
+            assert!(said.contains(&part), "{part}: {said}");
+        }
+        assert!(!said.contains("may be down"), "{said}");
+
+        s.hosts.get_mut(&host).unwrap().homebrew = true;
+        let said = no_answer(Some(&s), &id, now);
+        assert!(said.contains("brew upgrade agent-fleet"), "{said}");
+
+        let (s, id) = unanswered(now, 30);
+        let said = no_answer(Some(&s), &id, now);
+        assert!(said.contains("may be down"), "{said}");
+        assert!(said.contains("two agents"), "{said}");
+        assert!(!said.contains("older"), "{said}");
+    }
+
+    /// #2487: a start the host began is no old program's, and one a restart cut off is answered
+    /// once it is old enough.
+    #[test]
+    fn a_spawn_begun_and_not_answered_says_when_a_restarted_host_answers() {
+        let now = Utc::now();
+        let (mut s, id) = unanswered(now, 1);
+        let host = req(None).host;
+        let begun = Known::SpawnStarted(SpawnStarted {
+            agent: req(None).agent,
+            run: "r".into(),
+        });
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{host}"),
+        };
+        let mut e = Envelope::new(by, "p", begun).into_event();
+        e.ts = now - chrono::Duration::minutes(9);
+        e.re = Some(id.clone());
+        s.apply(&e);
+        let said = no_answer(Some(&s), &id, now);
+        let at = |m| crate::ui::at(now, now + chrono::Duration::minutes(m));
+        for part in [
+            format!("{host} began it at {}", at(-9)),
+            format!("\"host restarted\" from {}", at(11)),
+            "two agents".into(),
+        ] {
+            assert!(said.contains(&part), "{part}: {said}");
+        }
+        assert!(!said.contains("older"), "{said}");
     }
 
     #[test]
