@@ -1,0 +1,140 @@
+// "Needs you" on top of "In order" (#3299): what stands there, answered in its place.
+import assert from 'node:assert/strict';
+import {beforeEach, test} from 'node:test';
+import type {Page} from 'playwright';
+import type {Board} from '../src/board.ts';
+import {agent, change, CHECKOUT, goalPage, withGoals, WORDS} from './goalsFixture.ts';
+import {COMPUTER, PHONE, fits, goalsHub, until, without} from './goalsHub.ts';
+
+const LONG = `${WORDS} ${'It works on every phone and in every country. '.repeat(6)}`.trim();
+const goal = {id: CHECKOUT, text: LONG};
+const ordered = (): Board => {
+  const board = withGoals();
+  return {
+    ...board,
+    inbox: [
+      {id: 'q1', blocks: true, goal, ask: {by: agent('checkout-lead'), question: 'What should the order button say?', options: ['Order now', 'Pay'], since: new Date().toISOString()}},
+      {id: 'q2', ask: {by: agent('stock-lead'), question: 'Count the stock at night?', options: ['Yes', 'No'], since: new Date().toISOString()}},
+    ],
+    goals: {...board.goals!, waiting: [{kind: 'change', goal, by: agent('checkout-lead')}], inOrder: {goals: [{id: CHECKOUT, project: 'storefront', text: WORDS, begun: [], free: []}]}},
+  };
+};
+let board = ordered();
+let page = goalPage();
+const {at} = goalsHub(() => ({board, page, gift: undefined as never}));
+beforeEach(() => {
+  board = ordered();
+  page = {...goalPage(), change: change()};
+});
+const top = (tab: Page) => tab.getByRole('region', {name: 'Needs you'});
+const focusedLine = (tab: Page) => tab.evaluate(() => document.activeElement?.getAttribute('data-need'));
+
+for (const options of [PHONE, COMPUTER]) {
+  const {width} = options.viewport;
+  test(`${width} px: every need has one button, on top, and the goal's line leads to it`, () =>
+    at('goals/order', options, async tab => {
+      await top(tab).getByRole('heading', {name: 'Needs you: 3'}).waitFor();
+      assert.equal(await top(tab).getByRole('button').count(), 3);
+      // New goals are beside the number, not in it.
+      assert.equal(await top(tab).getByRole('link', {name: '2 new goals wait for your yes'}).getAttribute('href'), '#goals');
+      await top(tab).getByText('Work with no goal').waitFor();
+      // A long goal is one line, after the day; its whole words are there for a screen reader.
+      const oneLine = async () => {
+        const words = top(tab).getByText(`since today · ${LONG}`);
+        assert.ok((await words.count()) >= 1);
+        for (const box of await words.evaluateAll(all => all.map(el => ({height: el.getBoundingClientRect().height, line: parseFloat(getComputedStyle(el).lineHeight)})))) assert.ok(box.height < box.line * 1.5, `${box.height} of ${box.line}`);
+      };
+      await oneLine();
+      await fits(tab);
+      const line = tab.getByRole('link', {name: /^Needs you: .* \(and 1 more\)$/});
+      assert.equal(await line.count(), 1);
+      // What the hub says of a goal that waits for the person would be the same once more.
+      assert.equal(await tab.getByText('Waits for your answer').count(), 0);
+      await line.click();
+      await tab.getByRole('button', {name: 'Yes, change the goal'}).waitFor();
+      await tab.waitForFunction(id => document.activeElement?.getAttribute('data-need') === `change ${id}`, CHECKOUT);
+      await oneLine();
+      await fits(tab);
+    }));
+
+  test(`${width} px: a question is answered in its place, with Undo, and the number goes down at once`, () =>
+    at('goals/order', options, async tab => {
+      const posts: Record<string, unknown>[] = [];
+      await tab.route('**/board/answer', route => {
+        posts.push(route.request().postDataJSON() as Record<string, unknown>);
+        const pending = {answer: 'Order now', approve: false, held: 'h1', until: new Date(Date.now() + 3_600_000).toISOString()};
+        // As the hub does: every board from now on says that it holds the answer.
+        board = {...board, inbox: board.inbox!.map(i => (i.id === 'q1' ? {...i, pending} : i))};
+        return route.fulfill({json: {held: pending.held, until: pending.until}});
+      });
+      await top(tab).getByRole('button', {name: 'Answer: What should the order button say?'}).click();
+      await fits(tab);
+      await top(tab).getByRole('button', {name: /Order now/}).click();
+      await top(tab).getByRole('button', {name: 'Undo'}).waitFor();
+      await top(tab).getByRole('heading', {name: 'Needs you: 2'}).waitFor();
+      assert.equal(await focusedLine(tab), 'q1');
+      assert.equal(posts[0]!.ask, 'q1');
+      assert.equal(posts[0]!.answer, 'Order now');
+      // The next question is opened: the first one can still be taken back.
+      await top(tab).getByRole('button', {name: 'Answer: Count the stock at night?'}).click();
+      await top(tab).getByRole('button', {name: /^Yes/}).waitFor();
+      await top(tab).getByRole('button', {name: 'Undo'}).waitFor();
+      // It stays over the next boards.
+      await tab.clock.runFor(7000);
+      await top(tab).getByRole('button', {name: 'Undo'}).waitFor();
+      // The goal's line names what is left.
+      await tab.getByRole('link', {name: /^Needs you: (?!.*more\))/}).waitFor();
+      await fits(tab);
+    }));
+}
+
+test('a goal\'s own question is answered there, and the next board takes its line away', () =>
+  at('goals/order', COMPUTER, async (tab, sent) => {
+    await top(tab).getByRole('button', {name: /^Read and answer/}).click();
+    await tab.getByRole('button', {name: 'Yes, change the goal'}).click();
+    await until(tab, () => sent.length === 1);
+    assert.deepEqual(without(sent[0]!), {do: 'change-yes', goal: CHECKOUT, proposal: 'pp1'});
+    board = {...board, goals: {...board.goals!, waiting: []}};
+    await tab.clock.runFor(4000);
+    await top(tab).getByRole('heading', {name: 'Needs you: 2'}).waitFor();
+  }));
+
+test('words typed in a card are there again after Close', () =>
+  at('goals/order', COMPUTER, async tab => {
+    await top(tab).getByRole('button', {name: 'Answer: Count the stock at night?'}).click();
+    await top(tab).getByRole('textbox').fill('Only on Mondays');
+    await top(tab).getByRole('button', {name: 'Close: Count the stock at night?'}).click();
+    assert.equal(await top(tab).getByRole('textbox').count(), 0);
+    await top(tab).getByRole('button', {name: 'Answer: Count the stock at night?'}).click();
+    assert.equal(await top(tab).getByRole('textbox').inputValue(), 'Only on Mondays');
+  }));
+
+test('a filter hides goals, never what needs the person', () =>
+  at('goals/order', COMPUTER, async tab => {
+    await tab.getByPlaceholder('Filter').fill('no such goal');
+    await tab.getByText('Nothing matches the filter').waitFor();
+    await top(tab).getByRole('heading', {name: 'Needs you: 3'}).waitFor();
+  }));
+
+test('nothing needs the person: it says so', () => {
+  board = {...board, inbox: [], goals: {...board.goals!, waiting: [], counts: {...board.goals!.counts, proposed: 0}}};
+  return at('goals/order', PHONE, async tab => {
+    await top(tab).getByRole('heading', {name: 'Nothing needs you'}).waitFor();
+    assert.equal(await top(tab).getByRole('button').count(), 0);
+    assert.equal(await top(tab).getByText('for your yes').count(), 0);
+    await fits(tab);
+  });
+});
+
+test('only a new goal waits: the page does not say that nothing needs the person', () => {
+  board = {...board, inbox: [], goals: {...board.goals!, waiting: [], counts: {...board.goals!.counts, proposed: 1}}};
+  return at('goals/order', PHONE, async tab => {
+    const line = top(tab).getByRole('link', {name: '1 new goal waits for your yes'});
+    await line.waitFor();
+    assert.equal(await top(tab).getByRole('heading').count(), 0);
+    assert.equal(await tab.getByText(/Nothing (else )?needs you/).count(), 0);
+    await fits(tab);
+    await line.click();
+    await tab.getByRole('radio', {name: 'By project', checked: true}).waitFor();
+  });
+});

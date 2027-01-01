@@ -18,6 +18,7 @@ import {postPress, type PressBody} from '../goalsPress.ts';
 import {goalAddress, matches, short} from '../goalsView.ts';
 import {taskAddress} from '../taskView.ts';
 import {Dim, Tagged, TALL} from './goalParts.tsx';
+import {needsPerson, type Need} from '../needs.ts';
 import {Bar, Holds} from './Way.tsx';
 
 /** How many of a goal's rows show before "N more". */
@@ -69,7 +70,21 @@ function Opener({isOpen, onToggle, children}: {isOpen: boolean; onToggle: () => 
   );
 }
 
-function OneGoal({now, row, goal, number, before, after, isChanging, isWaiting, isMore, onMore, onMove}: {now: number; /** The same goal's row in the lists: its bar and its line. */ row?: GoalRow; goal: OrderedGoal; number: number; /** The goals drawn beside it. */ before?: string; after?: string; isChanging: boolean; isWaiting: boolean; isMore: boolean; onMore: () => void; onMove: (move: Move) => void}) {
+/** A goal's line for what needs the person: it leads to the top, where the button is. */
+function NeedsLine({needs, onNeed}: {needs: Need[]; onNeed: (key: string) => void}) {
+  const {isMobile} = useAppShellMobile();
+  const [first] = needs;
+  return (
+    <Link href="#goals/order" color="primary" style={isMobile ? TALL : undefined} onClick={event => (event.preventDefault(), onNeed(first!.key))}>
+      <Text display="block" wordBreak="break-word" maxLines={2}>
+        <span style={{color: 'var(--color-text-orange)', fontWeight: 600}}>Needs you: </span>
+        {`${first!.ask}${needs.length > 1 ? ` (and ${needs.length - 1} more)` : ''}`}
+      </Text>
+    </Link>
+  );
+}
+
+function OneGoal({needs, onNeed, now, row, goal, number, before, after, isChanging, isWaiting, isMore, onMore, onMove}: {/** What of it needs the person. */ needs: Need[]; onNeed: (key: string) => void; now: number; /** The same goal's row in the lists: its bar and its line. */ row?: GoalRow; goal: OrderedGoal; number: number; /** The goals drawn beside it. */ before?: string; after?: string; isChanging: boolean; isWaiting: boolean; isMore: boolean; onMore: () => void; onMove: (move: Move) => void}) {
   const {isMobile} = useAppShellMobile();
   const [isBegun, setBegun] = useState(false);
   const blocked = goal.begun.filter(t => t.kind === 'blocked').length;
@@ -90,7 +105,9 @@ function OneGoal({now, row, goal, number, before, after, isChanging, isWaiting, 
         </div>
         {isChanging && <Arrows isWaiting={isWaiting} id={goal.id} name={goal.text} up={goal.up ? goalMove(true, before) : undefined} down={goal.down ? goalMove(false, after) : undefined} onMove={onMove} />}
       </div>
-      <Holds id={goal.id} holds={row?.holds} now={now} />
+      {needs.length > 0 && <NeedsLine needs={needs} onNeed={onNeed} />}
+      {/* The hub's line of a goal that waits for the person says the same. */}
+      {!(needs.length && row?.holds?.line === 'operator') && <Holds id={goal.id} holds={row?.holds} now={now} />}
       <HStack gap={3} vAlign="center" wrap="wrap">
         <Bar way={row?.way} />
         {said && <Opener isOpen={isBegun} onToggle={() => setBegun(!isBegun)}>{said}</Opener>}
@@ -132,7 +149,7 @@ function OneGoal({now, row, goal, number, before, after, isChanging, isWaiting, 
   );
 }
 
-export function GoalsOrder({order, rows, filter, token, now}: {rows: GoalRow[]; order: Order; filter: string; token: string; now: number}) {
+export function GoalsOrder({needs, onNeed, order, rows, filter, token, now}: {needs: Need[]; onNeed: (key: string) => void; rows: GoalRow[]; order: Order; filter: string; token: string; now: number}) {
   const {isMobile} = useAppShellMobile();
   const [isAsked, setAsked] = useState(false);
   const [more, setMore] = useState<ReadonlySet<string>>(new Set());
@@ -202,6 +219,8 @@ export function GoalsOrder({order, rows, filter, token, now}: {rows: GoalRow[]; 
         {shown.map(({goal, at}) => (
           <OneGoal
             key={goal.id}
+            needs={needs.filter(n => n.goal?.id === goal.id && needsPerson(n))}
+            onNeed={onNeed}
             now={now}
             row={rows.find(r => r.id === goal.id)}
             goal={goal}
