@@ -10,7 +10,8 @@ agent-fleet tui
 g its goal   p its pane   t its task   o on the board: from any row
 Esc   back   q   quit, from the tabs   [ ]   other instance (tui --all)
 
-1 Inbox      Enter opens: 1-9 pick, w your own words, A approve, n next
+1 Inbox      Enter: 1-9 pick, w own words, b send back, u undo, n next
+             A approves a merge card that marks no yes
 2 Goals      Enter its questions, t its tasks, L give it to a lead
 3 Agents     Enter its pane, m message, R role, H hand over
 4 Tasks      n new, a assign, d done, u release, x cancel, b block,
@@ -23,8 +24,7 @@ Esc   back   q   quit, from the tabs   [ ]   other instance (tui --all)
              Machines: load, memory, disk   Usage: what each agent takes
 :   any command of agent-fleet; Tab completes it
 S   spawn, tried first      c   tell the coordinator      O   last output
-
-Every action asks first. Any key closes this.";
+Every action asks first, but u. Any key closes this.";
 
 pub(super) fn help(f: &mut Frame) {
     let mut text: Vec<Line> = HELP.lines().map(Line::raw).collect();

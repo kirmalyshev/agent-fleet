@@ -1,6 +1,7 @@
 //! The lean start of an agent program: the settings, hooks, MCP servers and flags the fleet starts
 //! it with in place of the operator's own, and which folders claude trusts.
 
+use crate::program::claude_renderer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -510,6 +511,13 @@ pub(crate) struct Keep<'a> {
     /// Leave `--strict-mcp-config` off: it is what drops the account's claude.ai connectors,
     /// and claude has no flag that keeps only those.
     pub connectors: bool,
+    /// The folder the root coordinator starts in, whose settings claude reads (#3253).
+    pub folder: Option<&'a Path>,
+    /// What `claude --version` says for this start; `None` when it says nothing, and then no
+    /// `tui` is written.
+    pub version: Option<&'a str>,
+    /// The profile's environment names a renderer, which claude takes over any setting.
+    pub renderer_by_env: bool,
 }
 
 /// The local-scope MCP servers of claude's config `cfg` for the directory `dir`, under the path
@@ -687,6 +695,17 @@ fn browser_off_args_for(
             if !herdr.is_empty() {
                 settings["hooks"]["SessionStart"] = herdr.into();
             }
+            let folders = [
+                (!wt.is_empty()).then(|| Path::new(wt)),
+                keep.checkout,
+                keep.folder,
+            ];
+            let folders = folders.into_iter().flatten();
+            let theirs = user_settings(root)?;
+            if let Some(tui) = claude_renderer(&theirs, keep.version, keep.renderer_by_env, folders)
+            {
+                settings["tui"] = tui.into();
+            }
             std::fs::write(&hooks, settings.to_string())
                 .with_context(|| format!("write {}", hooks.display()))?;
             let mut args: Vec<String> = ["--setting-sources", "project,local", "--settings"]
@@ -825,6 +844,7 @@ mod tests {
             connectors: false,
             checkout: None,
             received: None,
+            ..Keep::default()
         };
         let args = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap();
         assert!(args.contains(&"--strict-mcp-config".to_string()));
@@ -840,6 +860,7 @@ mod tests {
             connectors: false,
             checkout: None,
             received: None,
+            ..Keep::default()
         };
         let e = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap_err();
         assert!(format!("{e:#}").contains("`pdf`"), "{e:#}");
@@ -849,6 +870,7 @@ mod tests {
             connectors: true,
             checkout: None,
             received: None,
+            ..Keep::default()
         };
         let with = lean_claude_args(&claude_cfg(&home), &scratch, &on).unwrap();
         let mut lean = lean_claude_args(&claude_cfg(&home), &scratch, &Keep::default()).unwrap();
@@ -895,6 +917,7 @@ mod tests {
                 checkout: Some(&checkout),
                 received: None,
                 connectors: false,
+                ..Keep::default()
             };
             browser_off_args_for("claude", &config, "/wt", &scratch, true, &keep)
         };
@@ -1148,6 +1171,7 @@ mod tests {
                 checkout: Some(Path::new("/other")),
                 received: None,
                 connectors: false,
+                ..Keep::default()
             };
             browser_launch(&mut prof, config, "/wt", &home.path().join("s"), &keep).unwrap()
         };
@@ -1641,5 +1665,89 @@ mod tests {
             own["permissions"],
             json!({ "allow": ["Bash(ls)", "Read(//d/received/**)"], "defaultMode": "auto" })
         );
+    }
+
+    /// #3253: what the fleet's settings say of the renderer for a person's own choice.
+    fn tui_for(theirs: &str, folder: Option<&str>, keep: Keep<'_>) -> (Value, Value) {
+        let home = browser_home();
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::write(home.path().join(".claude/settings.json"), theirs).unwrap();
+        let wt = home.path().join("wt");
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        if let Some(text) = folder {
+            std::fs::write(wt.join(".claude/settings.local.json"), text).unwrap();
+        }
+        let scratch = home.path().join("s");
+        let keep = Keep {
+            folder: Some(&wt),
+            ..keep
+        };
+        lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap();
+        let text = std::fs::read_to_string(scratch.join("fleet-settings.json")).unwrap();
+        let settings: Value = serde_json::from_str(&text).unwrap();
+        (
+            settings["tui"].clone(),
+            settings["hooks"]["PreToolUse"].clone(),
+        )
+    }
+
+    fn new_claude() -> Keep<'static> {
+        Keep {
+            version: Some("2.1.110 (Claude Code)"),
+            ..Keep::default()
+        }
+    }
+
+    #[test]
+    fn a_claude_starts_classic_and_keeps_the_guards_hooks() {
+        let (tui, hooks) = tui_for("{}", None, new_claude());
+        assert_eq!(tui, "default");
+        assert!(hooks.to_string().contains("hook bash"), "{hooks}");
+    }
+
+    #[test]
+    fn the_persons_renderer_holds_and_only_the_fleets_two_words_are_written() {
+        for (theirs, want) in [
+            (r#"{"tui":"fullscreen"}"#, json!("fullscreen")),
+            (r#"{"tui":"default"}"#, json!("default")),
+            (r#"{"tui":"classic"}"#, Value::Null),
+            (r#"{"tui":7}"#, Value::Null),
+            (
+                r#"{"env":{"CLAUDE_CODE_NO_FLICKER":"1"}}"#,
+                json!("fullscreen"),
+            ),
+            (
+                r#"{"env":{"CLAUDE_CODE_NO_FLICKER":"0"},"tui":"fullscreen"}"#,
+                json!("default"),
+            ),
+            (
+                r#"{"env":{"CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN":"true"},"tui":"fullscreen"}"#,
+                json!("default"),
+            ),
+        ] {
+            assert_eq!(tui_for(theirs, None, new_claude()).0, want, "{theirs}");
+        }
+    }
+
+    #[test]
+    fn a_renderer_named_by_the_folder_or_the_profile_gets_no_word_from_the_fleet() {
+        let folder = Some(r#"{"tui":"fullscreen"}"#);
+        assert_eq!(tui_for("{}", folder, new_claude()).0, Value::Null);
+        let keep = Keep {
+            renderer_by_env: true,
+            ..new_claude()
+        };
+        assert_eq!(tui_for("{}", None, keep).0, Value::Null);
+    }
+
+    #[test]
+    fn a_claude_that_does_not_know_tui_gets_none() {
+        for version in [Some("2.1.109 (Claude Code)"), Some("?"), None] {
+            let keep = Keep {
+                version,
+                ..Keep::default()
+            };
+            assert_eq!(tui_for("{}", None, keep).0, Value::Null, "{version:?}");
+        }
     }
 }
