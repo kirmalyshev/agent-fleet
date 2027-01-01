@@ -1935,11 +1935,14 @@ show each tell twice.
   [classic renderer](https://code.claude.com/docs/en/fullscreen) (`tui` in the fleet's own
   settings file), so that the multiplexer keeps its text and Panes can read it back. The price, in
   those panes only: you give up what the fullscreen renderer adds, such as mouse clicks, an input
-  box that stays at the bottom, and its flat memory in long conversations. Your own choice holds:
-  set `tui` to `"fullscreen"` in your Claude Code user settings (`/tui fullscreen` in a session of
-  your own writes it), or in a checkout's `.claude/settings.json` or `settings.local.json`, or name
-  `CLAUDE_CODE_NO_FLICKER=1` there or in the profile's `env`. A Claude Code below 2.1.110 gets no
-  setting. An agent that runs keeps what it has; the next fresh start reads your choice.
+  box that stays at the bottom, and its flat memory in long conversations. A fullscreen choice
+  you saved (`/tui fullscreen`) reaches the agents too: their History then shows one screen. To keep
+  yours and have the agents alone classic, set `env = { CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN = "1" }`
+  in their profile in `fleet.toml`. The coordinator has no profile: for it, put `"tui": "default"` in
+  `.claude/settings.local.json` of the folder it starts in. A Claude Code below 2.1.110 gets no
+  setting. An agent that runs keeps what it has until its next fresh start.
+- Claude Code may offer its fullscreen renderer when it starts. The fleet never answers: the spawn
+  fails and says so. Answer it once in a `claude` of your own.
 
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)

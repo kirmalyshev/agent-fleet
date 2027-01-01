@@ -1,6 +1,7 @@
 //! The lean start of an agent program: the settings, hooks, MCP servers and flags the fleet starts
 //! it with in place of the operator's own, and which folders claude trusts.
 
+use crate::program::claude_renderer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -495,74 +496,6 @@ pub(crate) fn lean_claude_args(
     browser_off_args_for("claude", config, "", scratch, false, keep)
 }
 
-/// The first Claude Code that knows the `tui` setting (#3253).
-const TUI_SINCE: &str = "2.1.110";
-
-/// The variables by which claude takes a renderer over any `tui` setting.
-pub(crate) const RENDERER_VARS: [&str; 2] = [
-    "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN",
-    "CLAUDE_CODE_NO_FLICKER",
-];
-
-fn knows_tui(version: &str) -> bool {
-    let said = version.split_whitespace().next().unwrap_or_default();
-    crate::version::triple(said) >= crate::version::triple(TUI_SINCE)
-}
-
-/// What `claude --version` says, for a start whose `PATH` is `path` where the profile sets one.
-pub(crate) fn claude_version(path: Option<&str>) -> Option<String> {
-    // A test never runs the operator's own program.
-    if cfg!(test) {
-        return None;
-    }
-    let program = std::env::split_paths(&path.map_or_else(
-        || std::env::var_os("PATH").unwrap_or_default(),
-        std::ffi::OsString::from,
-    ))
-    .map(|dir| dir.join("claude"))
-    .find(|p| p.is_file())?;
-    let within = std::time::Duration::from_secs(20);
-    crate::platform::tools::output_within(program.to_str()?, &["--version"], within)
-}
-
-/// The renderer the fleet's settings name (#3253): the classic one, whose text the multiplexer
-/// keeps, unless the person chose. Always one of these two words and never a text from a file: a
-/// value claude does not take drops the whole file, the fleet's hooks with it. `None`: the fleet
-/// names none.
-///
-/// A spawned claude does not read the person's settings (`theirs`), so their choice is carried
-/// here. It does read a folder's own, which `--settings` would stand above.
-fn renderer<'a>(theirs: &Value, folders: impl Iterator<Item = &'a Path>) -> Option<&'static str> {
-    let names_tui = |file: PathBuf| {
-        let text = std::fs::read_to_string(file).ok();
-        let v = text.and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        v.is_some_and(|v| !v["tui"].is_null())
-    };
-    let mut files = folders.flat_map(|f| {
-        ["settings.json", "settings.local.json"].map(|name| f.join(".claude").join(name))
-    });
-    if files.any(names_tui) {
-        return None;
-    }
-    let on = |name: &str| {
-        let v = theirs["env"][name].as_str()?.to_ascii_lowercase();
-        match v.as_str() {
-            "1" | "true" | "yes" | "on" => Some(true),
-            "0" | "false" | "no" | "off" => Some(false),
-            _ => None,
-        }
-    };
-    let [classic, fullscreen] = RENDERER_VARS;
-    match (on(classic), on(fullscreen), &theirs["tui"]) {
-        (Some(true), _, _) | (_, Some(false), _) => Some("default"),
-        (_, Some(true), _) => Some("fullscreen"),
-        (_, _, Value::Null) => Some("default"),
-        (_, _, v) if v == "default" => Some("default"),
-        (_, _, v) if v == "fullscreen" => Some("fullscreen"),
-        _ => None,
-    }
-}
-
 /// What a claude start keeps of the operator's setup: the root's by `[coordinator]` in
 /// fleet.toml (#1162), an agent's by its profile and its spawn (#1271).
 /// The default is the lean start: no user MCP server, no claude.ai connector.
@@ -762,15 +695,16 @@ fn browser_off_args_for(
             if !herdr.is_empty() {
                 settings["hooks"]["SessionStart"] = herdr.into();
             }
-            if keep.version.is_some_and(knows_tui) && !keep.renderer_by_env {
-                let folders = [
-                    (!wt.is_empty()).then(|| Path::new(wt)),
-                    keep.checkout,
-                    keep.folder,
-                ];
-                if let Some(tui) = renderer(&user_settings(root)?, folders.into_iter().flatten()) {
-                    settings["tui"] = tui.into();
-                }
+            let folders = [
+                (!wt.is_empty()).then(|| Path::new(wt)),
+                keep.checkout,
+                keep.folder,
+            ];
+            let folders = folders.into_iter().flatten();
+            let theirs = user_settings(root)?;
+            if let Some(tui) = claude_renderer(&theirs, keep.version, keep.renderer_by_env, folders)
+            {
+                settings["tui"] = tui.into();
             }
             std::fs::write(&hooks, settings.to_string())
                 .with_context(|| format!("write {}", hooks.display()))?;
