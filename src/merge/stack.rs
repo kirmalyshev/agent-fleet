@@ -18,7 +18,7 @@ use super::{
     rebuild, refuses_one, run_detaching, run_gate, terminal_done,
 };
 use crate::agent_id::agent_place;
-use crate::batch::{Batch, MemberState, Next};
+use crate::batch::{Batch, Next};
 use crate::event::{BatchMember, BatchStep, Envelope, Known, MsgSent, TellKind};
 use crate::pr_lifecycle::{PrLifecycle, VerdictState};
 use crate::red_main::Cache;
@@ -665,17 +665,28 @@ async fn candidate(
         bail!("it is {}", view.state);
     }
     let sha = view.head.clone();
-    let blamed = state.batches.values().any(|b| {
-        b.repo.eq_ignore_ascii_case(s.repo)
-            && b.members
-                .iter()
-                .any(|m| m.pr == n && m.sha == sha && matches!(m.state, MemberState::Broke { .. }))
-    });
-    if blamed {
-        bail!(
-            "it broke a batch at this head: it needs a new one (if the host was at fault, `agent-fleet merge {}#{n} {sha}` still takes it)",
-            s.repo
-        );
+    let breaks: Vec<Option<&str>> = state
+        .batches
+        .values()
+        .filter(|b| b.repo.eq_ignore_ascii_case(s.repo))
+        .flat_map(|b| b.breaks(n, &sha))
+        .collect();
+    let by_hand = format!(
+        "if the host was at fault, `agent-fleet merge {}#{n} {sha}` still takes it",
+        s.repo
+    );
+    // One break that was not for the body alone holds until a new head.
+    if breaks.contains(&None) {
+        bail!("it broke a batch at this head: it needs a new one ({by_hand})");
+    }
+    if !breaks.is_empty() {
+        let body = crate::forge::pr_body_in_json(super::forge_of(s.gh), s.repo, n).await?;
+        if breaks.contains(&Some(crate::batch::body_hash(&body).as_str())) {
+            bail!(
+                "it broke a batch at this head for its body alone, which has not changed since: \
+                 mend the body as the gate said, and the next batch takes it ({by_hand})"
+            );
+        }
     }
     let a = s.ask(n, &sha, state);
     let admitted = admit(&a, &view, say).await?;
@@ -1117,6 +1128,7 @@ impl<H: Hub> Runner<'_, H> {
         self.step(BatchStep::Broke {
             pr,
             report: report.clone(),
+            body: None,
         })
         .await?;
         self.ran.broke.push(pr);
@@ -1227,7 +1239,7 @@ async fn dead(co: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::batch::BatchPhase;
+    use crate::batch::{BatchPhase, MemberState};
     use crate::event::{Actor, ActorKind, AgentRole, Level, ReviewVerdict, ReviewerNamed, Verdict};
     use serde_json::Value;
 
@@ -1949,10 +1961,70 @@ esac
         assert_eq!(ran.checks, 6, "{said:?}");
         let h = f.hub.0.lock().unwrap();
         let b = h.0.batches.values().next().unwrap();
-        let MemberState::Broke { report } = &b.members[1].state else {
+        let MemberState::Broke { report, .. } = &b.members[1].state else {
             panic!("{b:?}");
         };
         assert!(report.contains("cargo test failed"), "{report}");
+    }
+
+    /// A batch that ended with #1 broken at its head; `body` as its `broke` step had it.
+    fn broke_before(f: &Fleet, body: Option<&str>) {
+        let sha = std::fs::read_to_string(f.dir.path().join("head1")).unwrap();
+        let mut h = f.hub.0.lock().unwrap();
+        let mut step = |re: Option<&str>, step| apply(&mut h.0, ME, re, Known::MergeBatch(step));
+        let members = vec![BatchMember { pr: 1, sha }];
+        let repo = "o/r".into();
+        let id = step(None, BatchStep::Started { repo, members });
+        let re = Some(id.as_str());
+        for round in [1, 2] {
+            let (prs, tree) = (vec![1], "t".into());
+            step(re, BatchStep::Checking { round, prs, tree });
+            step(re, BatchStep::Checked { round, ok: false });
+        }
+        let (report, body) = ("red".into(), body.map(crate::batch::body_hash));
+        step(
+            re,
+            BatchStep::Broke {
+                pr: 1,
+                report,
+                body,
+            },
+        );
+        step(re, BatchStep::Done {});
+    }
+
+    /// #3225: a break for the body alone is lifted by another body, and by nothing else. A
+    /// break of the code, or of an unknown cause, names no body and holds.
+    #[tokio::test]
+    async fn a_break_for_the_body_alone_is_lifted_when_the_body_changed() {
+        const OLD: &str = "no line";
+        const MENDED: &str = "onboarding: none, no setting changes";
+        for (breaks, body, taken) in [
+            (&[Some(OLD)][..], MENDED, true),
+            (&[Some(OLD)], OLD, false),
+            (&[None], MENDED, false),
+            // Broken by its body, and later by its code at the same head.
+            (&[Some(OLD), None], MENDED, false),
+            // Back to a body that was refused before.
+            (&[Some(OLD), Some(MENDED)], OLD, false),
+        ] {
+            let f = Fleet::new(&[(1, "a")]);
+            for &b in breaks {
+                broke_before(&f, b);
+            }
+            std::fs::write(f.dir.path().join("body1"), body).unwrap();
+            let (ran, said) = f.run().await;
+            // With nothing to take there is no batch to run, which is an error of its own.
+            let merged = ran.map(|r| r.merged).unwrap_or_default();
+            let want = if taken { vec![1] } else { vec![] };
+            assert_eq!(merged, want, "{breaks:?} {body:?}: {said:?}");
+            let held = |l: &String| l.starts_with("#1 left out: it broke a batch at this head");
+            assert_eq!(
+                said.iter().any(held),
+                !taken,
+                "{breaks:?} {body:?}: {said:?}"
+            );
+        }
     }
 
     /// The gate judges more than the tree: #1 and #2 are red together, each is green alone.

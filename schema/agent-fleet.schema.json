@@ -945,6 +945,13 @@
               "additionalProperties": false,
               "description": "The PR that breaks the check, with the failing step's output.",
               "properties": {
+                "body": {
+                  "description": "Set when the gate refused the PR's body alone (#3225): [`crate::batch::body_hash`]\nof the body it judged. Absent: the code, or nobody knows. Read by every reader;\nno host writes it yet.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "pr": {
                   "format": "uint64",
                   "minimum": 0,
@@ -12758,6 +12765,13 @@
             {
               "description": "The check is red with it on top of the green stack under it.",
               "properties": {
+                "body": {
+                  "description": "As in [`BatchStep::Broke`].",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "report": {
                   "type": "string"
                 },
