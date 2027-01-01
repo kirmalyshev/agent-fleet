@@ -264,24 +264,49 @@ fn queue_said(
     crate::typed::save_read(&cursor, transcript, at);
 }
 
-/// The lines typed that nothing has sent, and where the read ended: from where the last turn's
-/// end read, else this turn's prompt, and never one a command sent early. The later of the two
-/// starts counts, so a pane whose turns' ends keep nothing sends a line said again.
-fn unsent(
+/// Spools the `msg.read` of each tell `hook unread` handed `agent` that the transcript now shows.
+fn queue_shown(paths: &Paths, project: &str, agent: &str) {
+    let me = Actor {
+        kind: ActorKind::Agent,
+        id: agent.to_string(),
+    };
+    let client = crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
+    for id in crate::shown::take(&handed_file(paths, agent)) {
+        let _ = client.queue(&crate::read_ack(&me, project, &id));
+    }
+}
+
+/// What a hook spools and writes before its signal is sent. The order is read by the forced
+/// handover (`host::force`): the `.still` mark is written before the turn's reads are queued,
+/// the read cursor after them.
+pub(crate) fn before_send(
     paths: &Paths,
-    cursor: &Path,
-    read: crate::typed::Since,
-    transcript: &Path,
-) -> Option<(Vec<String>, u64)> {
-    let from = crate::typed::read_up_to(cursor, transcript);
-    let all = read(&paths.dir, transcript, from)?;
-    let early = crate::typed::read_up_to(&early_file(cursor), transcript);
-    let after = early.and_then(|at| read(&paths.dir, transcript, Some(at)));
-    // Both are the end of the same lines: the shorter one starts later.
-    Some(match after {
-        Some(after) if after.0.len() < all.0.len() => after,
-        _ => all,
-    })
+    project: &str,
+    agent: &str,
+    program: &str,
+    signal: &str,
+    input: &Value,
+    var: impl Fn(&str) -> Option<String>,
+) {
+    // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
+    // Only queued here; the signal's own flush sends them.
+    queue_shown(paths, project, agent);
+    note_still(&paths.dir, agent, signal, input);
+    // For a command of this turn that quotes what was typed (`keep_typed_now`).
+    if let Some(transcript) = input["transcript_path"].as_str()
+        && input.get("agent_id").is_none()
+    {
+        let file = transcript_file(paths, agent);
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, transcript);
+    }
+    if signal == "turn_end" {
+        let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
+        queue_turn_read(paths, project, agent, program, transcript);
+        queue_said(paths, project, agent, program, input, var);
+    }
 }
 
 /// Where the hooks of `agent` say its session's transcript is.
@@ -337,49 +362,24 @@ pub(crate) async fn keep_typed_now(
     Ok(())
 }
 
-/// Spools the `msg.read` of each tell `hook unread` handed `agent` that the transcript now shows.
-fn queue_shown(paths: &Paths, project: &str, agent: &str) {
-    let me = Actor {
-        kind: ActorKind::Agent,
-        id: agent.to_string(),
-    };
-    let client = crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
-    for id in crate::shown::take(&handed_file(paths, agent)) {
-        let _ = client.queue(&crate::read_ack(&me, project, &id));
-    }
-}
-
-/// What a hook spools and writes before its signal is sent. The order is read by the forced
-/// handover (`host::force`): the `.still` mark is written before the turn's reads are queued,
-/// the read cursor after them.
-pub(crate) fn before_send(
+/// The lines typed that nothing has sent, and where the read ended: from where the last turn's
+/// end read, else this turn's prompt, and never one a command sent early. The later of the two
+/// starts counts, so a pane whose turns' ends keep nothing sends a line said again.
+fn unsent(
     paths: &Paths,
-    project: &str,
-    agent: &str,
-    program: &str,
-    signal: &str,
-    input: &Value,
-    var: impl Fn(&str) -> Option<String>,
-) {
-    // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
-    // Only queued here; the signal's own flush sends them.
-    queue_shown(paths, project, agent);
-    note_still(&paths.dir, agent, signal, input);
-    // For a command of this turn that quotes what was typed (`keep_typed_now`).
-    if let Some(transcript) = input["transcript_path"].as_str()
-        && input.get("agent_id").is_none()
-    {
-        let file = transcript_file(paths, agent);
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(file, transcript);
-    }
-    if signal == "turn_end" {
-        let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
-        queue_turn_read(paths, project, agent, program, transcript);
-        queue_said(paths, project, agent, program, input, var);
-    }
+    cursor: &Path,
+    read: crate::typed::Since,
+    transcript: &Path,
+) -> Option<(Vec<String>, u64)> {
+    let from = crate::typed::read_up_to(cursor, transcript);
+    let all = read(&paths.dir, transcript, from)?;
+    let early = crate::typed::read_up_to(&early_file(cursor), transcript);
+    let after = early.and_then(|at| read(&paths.dir, transcript, Some(at)));
+    // Both are the end of the same lines: the shorter one starts later.
+    Some(match after {
+        Some(after) if after.0.len() < all.0.len() => after,
+        _ => all,
+    })
 }
 
 /// Spools the `msg.read` of the tell that started the turn which just ended (#2160): its text
