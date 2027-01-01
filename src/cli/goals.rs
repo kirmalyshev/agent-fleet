@@ -594,6 +594,49 @@ pub(crate) async fn order(ctx: &Ctx, e: Envelope<Known>) -> Result<()> {
     Ok(())
 }
 
+/// `goal end` (#3306): the coordinator ends a goal on the person's words, which the hub checks.
+async fn end(
+    ctx: &Ctx,
+    me: Actor,
+    state: &State,
+    goal: &str,
+    reached: bool,
+    said: &str,
+) -> Result<()> {
+    let g = open_goal(state, goal)?;
+    let said = crate::cli::chat::words_or_stdin(said.to_string())?;
+    if said.trim().is_empty() {
+        bail!("--said takes the person's words");
+    }
+    let client = ctx.client()?;
+    // What they just typed in this pane reaches the hub at the turn's end: sent first.
+    let kind = state.agents.get(&me.id).and_then(|a| a.kind.as_deref());
+    if let Some(kind) = kind {
+        crate::signal::keep_typed_now(&ctx.paths, &g.project, &me.id, kind, &client).await?;
+    }
+    let body = Known::GoalClosed(GoalClosed {
+        goal: goal.into(),
+        outcome: match reached {
+            true => GoalOutcome::Reached,
+            false => GoalOutcome::Dropped,
+        },
+        why: Some(said),
+    });
+    let mut e = Envelope::new(me, g.project.clone(), body);
+    if let GoalPhase::Closing(c) = g.phase() {
+        e.re = Some(c.id.clone());
+    }
+    if let Some(why) = too_long(&e.body) {
+        bail!("{why}");
+    }
+    client.write_exclusive(&e).await?;
+    println!("goal.closed {goal}");
+    if let Some(lead) = g.answers().lead() {
+        println!("tell its lead: {lead}");
+    }
+    Ok(())
+}
+
 pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let Cmd::Goal { cmd } = &ctx.cli.cmd else {
         unreachable!()
@@ -650,6 +693,15 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let state = client.state().await.map_err(|err| {
         anyhow::anyhow!("hub unreachable ({err}); a goal is refused, not spooled")
     })?;
+    if let GoalCmd::End {
+        goal,
+        reached,
+        given_up: _,
+        said,
+    } = cmd
+    {
+        return end(ctx, me, &state, &goal_id(goal), *reached, said).await;
+    }
     if let Some(body) = stage_command(&state, cmd)? {
         // A resume only ends a hold: a release with the stages off takes it too, for a goal that
         // was paused before one went back to it.
@@ -675,7 +727,8 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         | GoalCmd::Stage { .. }
         | GoalCmd::Pause { .. }
         | GoalCmd::Resume { .. }
-        | GoalCmd::Skip { .. } => unreachable!("answered above"),
+        | GoalCmd::Skip { .. }
+        | GoalCmd::End { .. } => unreachable!("answered above"),
         GoalCmd::Add {
             name,
             text,

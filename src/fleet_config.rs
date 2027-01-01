@@ -1696,6 +1696,23 @@ pub fn slug_of(dir: &Path) -> Option<String> {
         .flatten()
 }
 
+/// `[coordinator] cwd` as both coordinator starts use it (#1828): resolved, a folder this user
+/// can enter. `None` when the key is not set.
+pub fn coordinator_folder(cfg_dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(dir) = crate::fleet_config::coordinator_config(cfg_dir)?.cwd else {
+        return Ok(None);
+    };
+    let what = || format!("coordinator.cwd {}", dir.display());
+    let real = std::fs::canonicalize(&dir).with_context(what)?;
+    if !real.is_dir() {
+        bail!("{}: not a folder", what());
+    }
+    rustix::fs::access(&real, rustix::fs::Access::EXEC_OK)
+        .map_err(std::io::Error::from)
+        .with_context(|| format!("{}: cannot be entered", what()))?;
+    Ok(Some(real))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

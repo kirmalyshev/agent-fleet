@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 
 use super::Program;
 use crate::event::Level;
@@ -28,6 +29,12 @@ pub(crate) struct Start {
     /// checkout has one of that name too. `None`: the fleet does not know where its skills are.
     pub home: Option<(&'static str, &'static str)>,
     pub before_brief: BeforeBrief,
+    /// The arguments that give the program a first message, `{line}` in them replaced by the
+    /// line that names the brief's file: a spawn then types no brief (#3290). `None`: it is
+    /// not known to take one, and the brief is typed once it rests at its prompt.
+    pub first_message: Option<&'static [&'static str]>,
+    /// Where its sessions write what they were told (`first_turn`). `None`: not known.
+    pub session_file: Option<SessionFile>,
     /// The arguments a start in a fresh tree needs beside the profile's own, once whatever else
     /// it needs is done: mostly the answer to "do you trust this folder?", which would hold the
     /// brief.
@@ -44,6 +51,8 @@ pub(crate) struct Start {
     pub resume: Option<ResumeArgs>,
     /// The word before a session's id that resumes it, in a command shown to a person.
     pub resume_word: &'static str,
+    /// Resumed, it tells herdr its session only at its next turn: seen with the program.
+    pub says_late: bool,
     pub coordinator: Coordinator,
     pub guard: Guard,
     /// The variable that names a file this program's shell runs before each command, so the
@@ -320,6 +329,63 @@ fn warning(
     )
 }
 
+/// Where a program keeps the file of a session, and what in it is a user's message.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionFile {
+    /// The variable that moves the program's own folder, and that folder's name in the home
+    /// directory.
+    pub env: &'static str,
+    pub dot: &'static str,
+    /// The folders a session started at the time, in the tree, writes into.
+    pub folders: fn(&Path, &str, DateTime<Utc>) -> Vec<PathBuf>,
+    /// The `content` of a line of it that is a user's message.
+    pub said: fn(&serde_json::Value) -> Option<&serde_json::Value>,
+}
+
+/// What marks the line that names a brief's file, so that no later start repeats it.
+pub(crate) const BRIEF_MARK: &str = "is the brief the fleet gives you";
+
+/// The first message of an agent whose brief is the file `path`.
+pub(crate) fn brief_line(path: &Path, name: &str) -> String {
+    format!(
+        "The file {} {BRIEF_MARK}, the agent {name}: read all of it now and follow it. \
+         Read it again after your context is compacted.",
+        path.display()
+    )
+}
+
+/// How `kind` takes a first message, if it is known to.
+pub(crate) fn first_message(kind: &str) -> Option<&'static [&'static str]> {
+    #[cfg(test)]
+    if TYPED_ONLY.get() {
+        return None;
+    }
+    Program::of(kind)?.start.first_message
+}
+
+#[cfg(test)]
+thread_local!(static TYPED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// While it lives, this test's spawns type the brief, as for a program that takes no first
+/// message: the typed path keeps its tests on claude's and codex's screens.
+#[cfg(test)]
+pub(crate) struct TypedOnly;
+
+#[cfg(test)]
+impl TypedOnly {
+    pub(crate) fn here() -> Self {
+        TYPED_ONLY.set(true);
+        TypedOnly
+    }
+}
+
+#[cfg(test)]
+impl Drop for TypedOnly {
+    fn drop(&mut self) {
+        TYPED_ONLY.set(false);
+    }
+}
+
 /// `Coordinator::Args` filled in. A `{opening}` inside the prompt stays as it is.
 pub(crate) fn coordinator_args(args: &[&str], prompt: &str, opening: &str) -> Vec<String> {
     let fill = |arg: &&str| {
@@ -385,6 +451,10 @@ pub(crate) fn resume_args(kind: &str, session: &str, args: &[String]) -> Option<
 pub(crate) fn resume_command(kind: &str, session: &str) -> String {
     let word = Program::of(kind).map_or("--resume", |p| p.start.resume_word);
     format!("{kind} {word} {session}")
+}
+
+pub(crate) fn says_late(kind: &str) -> bool {
+    Program::of(kind).is_some_and(|p| p.start.says_late)
 }
 
 pub(crate) fn can_resume(kind: &str) -> bool {

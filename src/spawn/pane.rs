@@ -1,6 +1,7 @@
 //! Driving a pane: shell input, ctrl-c, the readiness probe and the confirmed setup lines, the
 //! agent start, the brief's send, and reading the screen.
 
+use crate::first_turn::Watch;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -117,6 +118,70 @@ async fn no_key(host: &Host, pane: &str, typed: bool) -> Option<Brief> {
     }
 }
 
+/// How long a program started with its brief as its first message has to show a turn: no less
+/// than the typed way waits in all.
+const FIRST_TURN_WAIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 150_000 });
+
+/// Did the turn of `r`'s first message begin (#3290)? Proof is the program's own report of the
+/// prompt, the line in its session file, or the agent seen `working`: `done` and `idle` are
+/// also what a program shows that never started one, and `blocked` what a dialog before any
+/// turn shows.
+async fn turn_began(
+    host: &Host,
+    r: &SpawnRequested,
+    kind: &str,
+    since: chrono::DateTime<chrono::Utc>,
+    session: Option<&Watch>,
+) -> bool {
+    if host.reported_prompt(&r.agent, kind, since) || session.is_some_and(|s| s.shows(since)) {
+        return true;
+    }
+    let working = json!({ "target": r.name, "until": ["working"], "timeout_ms": 1_000 });
+    herdr_call(&host.cfg.mux, "agent.wait", working)
+        .await
+        .is_ok()
+}
+
+/// Waits for [`turn_began`], typing nothing.
+pub(super) async fn first_message_taken(
+    host: &Host,
+    r: &SpawnRequested,
+    kind: &str,
+    pane: &str,
+    since: chrono::DateTime<chrono::Utc>,
+    session: Option<&Watch>,
+) -> Result<Brief> {
+    let sock = &host.cfg.mux;
+    let deadline = tokio::time::Instant::now() + FIRST_TURN_WAIT;
+    let not_taken = loop {
+        // Asked at every look: a session file holds the line within a second of the turn's start.
+        if turn_began(host, r, kind, since, session).await {
+            return Ok(Brief::Taken { n: 1 });
+        }
+        // A screen that cannot be read is read again: the agent may be at work behind it.
+        let screen = screen_text(sock, pane).await;
+        if let Ok(screen) = &screen
+            && let Some(cause) = blocking_screen(Some(kind), screen)
+        {
+            break Ok(Brief::Blocked { cause });
+        }
+        if at_bare_shell(sock, pane).await == Some(true) {
+            break Ok(Brief::Ended { typed: false });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let read = screen.context("cannot read the screen after the start");
+            break read.map(|_| Brief::NeverTook);
+        }
+        tokio::time::sleep(crate::pane_shell::INPUT_SETTLE).await;
+    };
+    // Every way out but `Taken` closes the pane, and a turn can begin between the question and
+    // what was seen after it: asked once more.
+    if turn_began(host, r, kind, since, session).await {
+        return Ok(Brief::Taken { n: 1 });
+    }
+    not_taken
+}
+
 /// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
 /// `done`: herdr 0.9.5 reports codex 0.172's fresh home screen as `done`, never `idle`, #305),
 /// prompt with a wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting
@@ -172,9 +237,25 @@ pub(super) async fn brief_send(
     loop {
         match state {
             Brief::Waiting => {
-                wait(&["idle", "done"], 120_000)
-                    .await
-                    .context("the agent never went idle or done")?;
+                // In slices, so that a dialog the fleet knows is named at once, not when the
+                // whole wait has run out.
+                let mut slices = 12;
+                let mut dialog = None;
+                while let Err(e) = wait(&["idle", "done"], 10_000).await {
+                    let shown = screen_text(sock, pane).await.unwrap_or_default();
+                    dialog = blocking_screen(Some(kind), &shown);
+                    slices -= 1;
+                    if dialog.is_some() {
+                        break;
+                    }
+                    if slices == 0 || !format!("{e:#}").contains("timeout") {
+                        return Err(e.context("the agent never went idle or done"));
+                    }
+                }
+                if let Some(cause) = dialog {
+                    state = Brief::Blocked { cause };
+                    continue;
+                }
                 // A blocking startup screen takes keys as answers: the brief must never land
                 // on it, so a screen that cannot be read is no go either.
                 if gate == BeforeBrief::NoBlockingScreen {
