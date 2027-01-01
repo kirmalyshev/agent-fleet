@@ -119,6 +119,7 @@ running after you log out, [run it as a service](docs/GUIDE.md#run-the-hub-and-h
 - A worktree is a task's own checkout and branch.
 - A pull request is merged only at the approved commit, after the checks pass. A repository with no
   check that runs by itself gets [no merge](docs/GUIDE.md#give-a-repository-a-check).
+- Setup asks who says yes to a merge. If you do not choose, the fleet asks you every time.
 - `agent-fleet tell` records delivery and retries a message that did not arrive.
 - The host tells the lead when an agent stops, and why.
 - `retire` removes the worktree and stops if it holds uncommitted changes.

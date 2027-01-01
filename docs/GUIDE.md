@@ -2527,7 +2527,9 @@ with the detail under the label, the recommended one marked at the row's end), a
 ⌘+Enter (Ctrl+Enter off a Mac) sends it as your answer on its own.
 On a card that asks for merges the asker can mark which option is your yes; pressing that option, with
 no note, approves the merges the card names, each at the commit it had then. A note with it is no
-yes yet: the asker does what you wrote and asks again. No command sets the mark yet (#2898).
+yes yet: the asker does what you wrote and asks again. The asker marks it with
+`agent-fleet ask --merge-yes "<that option>" --head <owner/repo>#<n>@<full sha>`, one `--head` per
+merge.
 It also names the lead who runs the work, with a link to its issue or PR (`--lead`, `--ref`);
 when no lead is known it names the asker. "For: <goal>" under it is the goal of the question's
 task, a link to its page. A mark beside the name is that agent's state, the same
@@ -2681,9 +2683,10 @@ wait or a question of yours and nothing in work, the middle reads "The goal is o
 box of a reached goal says when it was reached, of a dropped one "Dropped". Then come the decisions, who answers, links and what waits
 for others. What the agents wrote to each other is folded at the foot (**Answer it yourself** steps
 in). **Add a link** is under **Change**. For a repository connected on the hub's machine there is
-**Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
-mode` is set, who says yes to a merge and where that is set; a yellow box says when the repository
-asks for a softer rule than yours. The page only shows; it changes nothing. Once
+**Rules**. That page, "Rules of <repository>", shows who says yes to a merge and who decides what,
+and you set both there: for a merge, choose and press **Save**; **Change** on a row says who decides
+it, you or a lead. Saving is your yes, and where it depends on the repository's file, **Save** opens
+a pull request there. A yellow box says when the repository asks for a softer rule than yours. Once
 [`[classes]`](#a-model-by-the-size-of-the-work) is set, it also lists the model that the project
 lead, a goal lead and a reviewer start on; an implementer's the lead picks by the task.
 

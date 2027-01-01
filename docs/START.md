@@ -54,12 +54,13 @@ At the end, open the board for me, signed in. Then tell me how my questions reac
 
 Stay near it: it needs your yes on the way, to run commands, to install what is missing, to sign in
 and to set the fleet up. If Claude Code has not been told to trust your project's folder, setup
-stops before it starts anything and says what you type. With Claude as the coordinator and the T3
-Code desktop app open, it also asks where you talk to the coordinator: in T3 Code or in a terminal.
-After a yes for T3 Code, approve there what the new chat asks, right after the start. At the end,
-with your yes, it tests the fleet with one small task on your own subscription to the AI program:
-an agent reads your project and says in one sentence what it is. Setup also tells you when the
-fleet could merge nothing in your repository, because no check there runs by itself. When it is
+stops before it starts anything and says what you type. It asks who says yes to merging a change
+that is ready; if you do not choose, the fleet asks you every time. With Claude as the coordinator
+and the T3 Code desktop app open, it also asks where you talk to the coordinator: in T3 Code or in a
+terminal. After a yes for T3 Code, approve there what the new chat asks, right after the start. At
+the end, with your yes, it tests the fleet with one small task on your own subscription to the AI
+program: an agent reads your project and says in one sentence what it is. Setup also tells you when
+the fleet could merge nothing in your repository, because no check there runs by itself. When it is
 done, tell the coordinator what you want: on the board, or in its chat if you chose T3 Code.
 [Your first day](FIRST-DAY.md) shows what to say.
 
