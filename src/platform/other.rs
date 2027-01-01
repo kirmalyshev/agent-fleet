@@ -48,6 +48,10 @@ pub fn processes() -> HashMap<u32, Proc> {
     HashMap::new()
 }
 
+pub fn terminal_front(_: u32) -> Option<u32> {
+    None
+}
+
 pub fn started(_: u32) -> Option<DateTime<Utc>> {
     None
 }

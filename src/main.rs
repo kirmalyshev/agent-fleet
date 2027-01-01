@@ -42,6 +42,7 @@ mod doctor;
 mod ended;
 mod event;
 mod files;
+mod first_turn;
 mod fleet_config;
 mod flow;
 mod follow;
@@ -49,6 +50,7 @@ mod forge;
 mod freed;
 mod git;
 mod goal_stands;
+mod guards;
 mod handoff;
 mod heavy;
 mod held;
@@ -1606,10 +1608,20 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 .transpose()?
                 .unwrap_or_default();
             // This machine's agents are looked at now; the others are as their hosts sampled them.
-            let looked = behind::look(&state, &ctx.host_name(), &scan::Procs::read());
+            let procs = scan::Procs::read();
+            let looked = behind::look(&state, &ctx.host_name(), &procs);
+            let guards = guards::look(&state, &ctx.host_name(), &ctx.paths.dir, &procs);
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
             f.extend(doctor::behind_findings(&state, &looked));
+            f.extend(guards.into_iter().filter_map(|(agent, seen)| {
+                let detail = seen.words(&agent)?;
+                Some(doctor::Finding {
+                    kind: "guard",
+                    subject: agent,
+                    detail,
+                })
+            }));
             f.extend(
                 starts::unrecorded(&ctx.paths.dir, &state, &ctx.host_name())
                     .into_iter()

@@ -1809,6 +1809,13 @@ Know before the first spawn:
   lead is told. The screen names no reset, so no `on_quota` handoff runs on a guess, and the fleet
   reads the screen again after 30 minutes. `Try Again` there is yours to press.
 - It needs herdr for its state; a tmux host does not read its screen.
+- The guard is asked before Grok's web search and before its page tool, and refuses both today.
+  What x.ai itself opens for a search the guard would not see. Whether x.ai searches inside an
+  answer without asking, for a signed-in account, is not known.
+- To take the search tool away, set `GROK_BACKEND_SEARCH = "0"` in the profile's `env` in
+  `fleet.toml`: Grok's own models are then not offered it. Whether that also stops a search inside
+  an answer is not known. Where Grok's settings name a search model with an endpoint of its own,
+  the tool stays, and the guard is asked there.
 - The guard was proven on Grok Build 2.0.25, on Linux, in both modes with a stand-in model
   (`scripts/grok-live-proof.sh`), not yet with a real account's model. On another major version
   `doctor` says so.
@@ -1840,6 +1847,19 @@ file) or to `~/.claude/settings.json`:
 If you wire the hooks in both files, keep each command byte-identical: Claude Code runs an
 identical command once, but a differently spelled one (a full path) twice, and two `hook unread`s
 show each tell twice.
+
+These lines are for a claude that you start. One that the fleet starts has its hooks from the fleet,
+a worker, a lead and the coordinator, also in its T3 Code chat, but no other agent in T3 Code. Its `hook bash`
+names agent-fleet by its full path and, where that is gone, takes the one on the PATH. With neither
+there, or when the guard ends badly or takes over 20 seconds, the command is refused with words that
+say why. So:
+
+- Such a claude is not started, restarted or handed a task while agent-fleet is at neither place.
+- While you update agent-fleet, a command waits up to 5 seconds for it. `self-update` does not take
+  a build whose guard fails on a harmless command.
+- When it stays away, the host tells the agent's lead once, or you by a card, and `doctor` says it as
+  `guard`. Install agent-fleet again. An agent whose path changed gets the new one with
+  `agent-fleet restart <agent>`.
 
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
   kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`), a
@@ -1958,6 +1978,18 @@ show each tell twice.
   Without one, or when it fails or takes over 5 s, they show context used and the 5 hour and
   week limits with their reset times. It is read when the agent starts; for one already running,
   `agent-fleet restart` reads it again.
+- A Claude Code the fleet starts, the coordinator too, draws in the
+  [classic renderer](https://code.claude.com/docs/en/fullscreen) (`tui` in the fleet's own
+  settings file), so that the multiplexer keeps its text and Panes can read it back. The price, in
+  those panes only: you give up what the fullscreen renderer adds, such as mouse clicks, an input
+  box that stays at the bottom, and its flat memory in long conversations. A fullscreen choice
+  you saved (`/tui fullscreen`) reaches the agents too: their History then shows one screen. To keep
+  yours and have the agents alone classic, set `env = { CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN = "1" }`
+  in their profile in `fleet.toml`. The coordinator has no profile: for it, put `"tui": "default"` in
+  `.claude/settings.local.json` of the folder it starts in. A Claude Code below 2.1.110 gets no
+  setting. An agent that runs keeps what it has until its next fresh start.
+- Claude Code may offer its fullscreen renderer when it starts. The fleet never answers: the spawn
+  fails and says so. Answer it once in a `claude` of your own.
 
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)
@@ -2380,9 +2412,14 @@ ssh, `o` shows the address; it has no sign-in in it, so a new browser asks for o
 
 To answer a question: `Enter` opens it on the whole screen, `1` to `9` pick an option, `y` sends it.
 Before the `y` nothing goes out, and the line says what goes to whom; any other key sends nothing.
-`w` writes your own words, and an option that asks for words opens the field too. When the hub
-refuses or does not answer, the screen says so and your words stay in the field. `n` goes to the
-next question. There is no Undo here yet: a sent answer is changed on the board.
+`w` writes your own words, and an option that asks for words opens the field too. Where the board
+has "Send it back", `b` does the same: the card goes to who then decides, with the words you typed
+under `w`. When the hub refuses or does not answer, the screen says so and your words stay in the
+field. `n` goes to the next question.
+
+The hub holds a sent answer for its Undo time, as for the board: while "Sent." stands there, `u`
+takes it back, also from the question opened again. An approval taken back approves nothing. A hub
+that holds no answers sends at once and offers no `u`.
 
 `agent-fleet tui --all` watches every instance on this machine (`agent-fleet instances`). The
 lines under the title name each one with its agents, working agents and findings, `replica` when
@@ -2397,7 +2434,7 @@ others.
 
 | Tab | Shows | Keys |
 |---|---|---|
-| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval | `Enter` open a question; then `1`–`9` pick, `w` your own words, `A` approve with your words (on a card that marks the yes to a merge, `A` or that option's number: the merges and their commits are asked back, and your own words approve none), `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
+| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval; last, the newest three proposals of agents, not counted | `Enter` open a question; then `1`–`9` pick, `w` your own words, `b` send it back, `u` undo, `n` the next one, `Esc` back. On a card that marks the yes to a merge, that option's number approves: the merges and their commits are asked back, and your own words approve none. `A` is there only on a merge card that marks no yes, and approves it with your words. What a goal asks is answered on the board: `o`. `Enter` reads a proposal; it is started or turned down on the board |
 | 2 Goals | By project, in the board's order: who leads it, tasks done, when it last moved; below, when it is reached, what waits, what is blocked, the lead's last words | `Enter` its questions, `t` its tasks, `p` its lead's pane, `L` give it to a lead (`goal give`; the leads who are up stand there and `Tab` completes them) |
 | 3 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch; below, what holds the chosen one up | `Enter` or `p` its pane, `m` send a message (`tell`), `R` set or clear its role, `H` hand it off (`handoff --to`) |
 | 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title; a goal's own list (`t` on Goals) has its failed tasks too | `Enter` or `p` its owner's pane, `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `w` / `W` add / remove a task it waits for |
@@ -2559,9 +2596,11 @@ herdr says only that no row is above, which is also so for a pane that has print
 screen. Scroll such a program in its own terminal.
 
 Which renderer a Claude Code uses follows its own rules: its environment variables, its `tui`
-setting, and else its own default, which depends on your setup. A spawned claude and the
-coordinator do not read your user settings, so your `tui` setting there does not reach them; it
-reaches one you started yourself and then adopted.
+setting, and else its own default, which depends on your setup. For a claude it starts, the
+coordinator too, the fleet names the renderer itself: the one you saved, and the classic one when
+you saved none. So a saved fullscreen choice reaches the agents, and History then shows one screen.
+How to have the agents alone classic is said where the guide tells what a spawned claude is given.
+A claude you started yourself and then adopted keeps its own rules.
 
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
@@ -2636,7 +2675,14 @@ in its place: `Cursor · profile fast`.
 On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
 with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
 not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
-number of a task's blockers opens their words. On Findings a finding's subject opens that agent,
+number of a task's blockers opens their words. A task's name on either opens the task's own page
+(`#tasks/task=<id>`), also for one with no web address; an issue's or a PR's address is the link
+under the title there. The page shows the task's state, owner and lead, what was asked about it with
+the answers, and a field to write about it. What you write goes to the owner while it is up and the task has not ended, else to the lead,
+else to the coordinator: the line beside **Send** says to whom and where an answer comes, and above
+the field stands how far your words got, for about a day after they were read. An owner or a lead
+answers with a card or in its pane, the coordinator with a report in the Inbox.
+On Findings a finding's subject opens that agent,
 task (`#tasks/task=<id>`), worktree (`#worktrees/<key>`) or resource (`#resources/<key>`). An
 address that names something no longer there says so.
 Tasks calls a task nobody started "Not started" and shows the open ones and the last week's failures;
@@ -2740,7 +2786,10 @@ asks "What should the fleet do?": what you send reaches the root coordinator as 
 A press on one of the three examples puts its text in the field and sends nothing. The window closes
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
-and read. Under it stand the agents started for it, each with its machine and state, linked to the
+and read. Under a report stands the card it speaks of, a link while it waits and with your answer
+after, where the report names the card's id, or the card is of a task of that work and was raised
+before the report; **Reply** opens a field that sends your words on it to the coordinator.
+Under a line stand the agents started for it, each with its machine and state, linked to the
 Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. When the work has ended the coordinator reports once (`agent-fleet tell human:board DONE press:<press> "…"`), also for a task it found done already or needless: the words stand under the line, two lines of them until **Whole report**, and the line reads `Done` or `Failed` as the tasks ended, `Answered` where no task was made or one is still open. It then stays a day unless cleared, also if it had left the list; a report is taken for up to 7 days after that. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
@@ -3234,7 +3283,12 @@ any profile, and then needs `--reason` too.
 
 1. **Issue.** One issue, one branch, one pull request.
 2. **Spawn.** The host makes a worktree and a branch for the agent, runs the `ready` hook,
-   starts the program in a herdr pane and types the brief into it.
+   starts the program in a herdr pane with its brief: claude and codex get it in a file that
+   their first message names; every other program (and T3 Code) has it typed or sent to it once
+   it waits at its prompt. Where no turn of that first message is seen within 150 s the spawn
+   fails and its pane closes, also when the program was only slow to start one or wrote its
+   session file elsewhere: look at the worktree before you give the task out again. After a
+   compaction the agent has only its program's own summary of the brief; the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
 4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead
@@ -3417,7 +3471,15 @@ that agent and resumes its session: the host waits for its turn to end, sends `/
 the program again in the same pane with the arguments it ran with. The conversation, role, lead,
 task and keeps stay. `agent-fleet restart --all` does this host's agents one at a time, without
 the caller, lists the ones it skipped with the reason, and stops at the first that does not come
-back; that agent's lead gets the command to recover it.
+back. That agent's lead gets the command to recover it where the pane is at its shell; where a
+program runs there, or that cannot be told, the message says to look at the pane first.
+
+An agent is back when herdr names its session again. Codex may tell herdr only at its next turn, so
+there its own resume and its empty prompt are enough after 10 seconds, and the answer says that the
+session was read from the program's own arguments.
+
+A Codex can be restarted only where herdr's own hook stands in its settings: without it herdr knows no
+session, nothing is closed, and the answer is "no session id is known".
 
 An agent in a pane herdr has no name for is named by its pane, as `w1:p1`, and herdr starts no
 program under such a name. So it is not restarted (nothing is closed), a bare one is not put
@@ -3450,6 +3512,15 @@ yes does not wait for it.
 
 Agents write links: a goal and a task can carry up to 20, with `agent-fleet goal link <goal> <url>`
 and `task link <task> <url>`; `--source` marks where the work came from, `--remove` takes one away.
+
+### Ending a goal by telling the coordinator
+
+Tell the coordinator clearly that a goal is reached, or to give it up: in its pane, from the board,
+or in an answer on a card. It ends the goal with `agent-fleet goal end <goal> --reached|--given-up
+--said "<your words>"`. The hub takes only whole sentences or lines that you wrote in the last 7
+days, since the goal was made or last reopened; one word, such as "yes", is no order, and two words
+count only when they are all you wrote at once. A question keeps its question mark. Only you open it again,
+with **Reopen** on the goal's page.
 
 ### The order of projects
 

@@ -143,6 +143,11 @@ pub fn started(pid: u32) -> Option<DateTime<Utc>> {
     parse_lstart(String::from_utf8_lossy(&out.stdout).trim())
 }
 
+pub fn terminal_front(pid: u32) -> Option<u32> {
+    let out = output("ps", &["-o", "tpgid=", "-p", &pid.to_string()])?;
+    out.trim().parse::<u32>().ok().filter(|&g| g > 0)
+}
+
 pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
     // Kept as the clock read at the start, to the microsecond.
     started_exact(pid)
