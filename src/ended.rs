@@ -97,6 +97,14 @@ fn same_name(mine: &BTreeMap<String, String>, other: &BTreeMap<String, String>) 
         || (both("TMUX_PANE") && server(mine) == server(other))
 }
 
+/// Whether a process with the environment `env` was started in the herdr pane `pane` of `session`.
+/// It keeps that variable for life, also once its pane was moved or closed.
+pub(crate) fn of_herdr_pane(env: &[u8], pane: &str, session: &str) -> bool {
+    let pane = [("HERDR_PANE_ID", pane), ("HERDR_SESSION", session)];
+    let pane = pane.map(|(k, v)| (k.to_string(), v.to_string()));
+    same_name(&pane.into(), &marks(|k| var(env, k)))
+}
+
 /// Whether the process of `live` carries the marks of `held`'s. What cannot be read does not.
 fn carries(held: &Held, live: &Live) -> bool {
     platform::environ(live.pid).is_some_and(|env| same_name(&held.marks, &marks(|k| var(&env, k))))
