@@ -1276,7 +1276,10 @@ mod tests {
         let mut arrival = None;
         s.arrived_from(0, &[], |_, at| arrival = at).unwrap();
         assert!(arrival.is_some());
-        assert_eq!(s.arrived(&s.all().unwrap()[0].id).unwrap(), arrival);
+        assert_eq!(
+            s.arrived(&s.all().unwrap()[0].id).unwrap(),
+            arrival.and_then(DateTime::from_timestamp_millis)
+        );
         assert_eq!(s.arrived("nobody").unwrap(), None);
         assert!(Store::open(&db).is_ok(), "the column is added once");
     }
