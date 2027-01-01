@@ -622,9 +622,18 @@ HOSTS
             detached.join("\n")
         );
     }
-    for m in s.merges.values() {
+    for (id, m) in &s.merges {
+        let r = &m.request;
+        if let Some(u) = s.untaken.get(id) {
+            let _ = writeln!(
+                out,
+                "\nmerge {}#{} has not begun: {}",
+                r.repo,
+                r.pr,
+                u.says(m)
+            );
+        }
         if let Some(why) = m.waiting() {
-            let r = &m.request;
             let _ = writeln!(
                 out,
                 "\nmerge {}#{} on {} waits: {why}",

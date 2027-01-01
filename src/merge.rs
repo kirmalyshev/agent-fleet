@@ -2852,7 +2852,7 @@ pub fn done(repo: &str, pr: u64, m: Merged, skip_review: Option<&str>) -> crate:
 }
 
 /// How long a `merge.requested` waits for its host: a gate takes minutes.
-pub(crate) const WAIT: Duration = Duration::from_secs(75 * 60);
+pub(crate) const WAIT: Duration = crate::state::MERGE_WAIT;
 
 /// What holds `merge` back, when that is not what `said` holds already.
 fn news(
@@ -2867,12 +2867,29 @@ fn news(
     why
 }
 
+/// That the host says nothing of the merge (#1388), once, and again when what is known of the
+/// host changes; the minutes alone are no news.
+fn no_word(
+    said: &mut Option<crate::state::AskedHost>,
+    s: &crate::state::State,
+    id: &str,
+) -> Option<String> {
+    let untaken = s.untaken.get(id);
+    let host = untaken.map(crate::state::Untaken::host);
+    if *said == host {
+        return None;
+    }
+    *said = host;
+    Some(untaken?.says(s.merges.get(id)?))
+}
+
 /// Follows the hub until the request's `merge.result` arrives.
 pub async fn wait_result(
     client: &crate::client::Client,
     id: &str,
 ) -> Result<crate::event::MergeResult> {
     let mut waits = None;
+    let mut wordless = None;
     let mut left = Unanswered::default();
     let result = |s: crate::state::State| {
         let merge = s.merges.get(id);
@@ -2881,6 +2898,11 @@ pub async fn wait_result(
         // Said when it appears and when it changes, not at each poll.
         if done.is_none()
             && let Some(why) = news(&mut waits, merge)
+        {
+            eprintln!("waiting for the merge result: {why}");
+        }
+        if done.is_none()
+            && let Some(why) = no_word(&mut wordless, &s, id)
         {
             eprintln!("waiting for the merge result: {why}");
         }
@@ -4902,6 +4924,34 @@ esac
         ] {
             assert_eq!(names_another(text, 7), another, "{text}");
         }
+    }
+
+    /// #1388: who waits reads once that the host is silent, and again once it is known to be off.
+    #[test]
+    fn who_waits_reads_once_that_the_host_says_nothing() {
+        let mut s = crate::state::State::default();
+        let merge = serde_json::from_value(json!({
+            "request": {"repo": "o/r", "pr": 7, "sha": "abcdef1", "host": "h"},
+            "by": "a", "project": "p", "since": Utc::now()}))
+        .unwrap();
+        s.merges.insert("m".into(), merge);
+        let mut said = None;
+        let mut at = |asked_s, heard_s| {
+            s.untaken.clear();
+            if let Some(asked_s) = asked_s {
+                let u = crate::state::Untaken {
+                    asked_s,
+                    heard_s: Some(heard_s),
+                };
+                s.untaken.insert("m".into(), u);
+            }
+            no_word(&mut said, &s, "m")
+        };
+        assert_eq!(at(None, 0), None, "under five minutes");
+        assert!(at(Some(300), 10).unwrap().contains("h is up"));
+        assert_eq!(at(Some(360), 20), None, "not at each poll");
+        assert!(at(Some(540), 200).unwrap().contains("h is off or cut off"));
+        assert_eq!(at(None, 0), None, "it took the merge up");
     }
 
     /// #2830: when the asker's time ends first it reads what still runs, never a bare time-out.
