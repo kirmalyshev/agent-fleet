@@ -3262,9 +3262,14 @@ any profile, and then needs `--reason` too.
 2. **Spawn.** The host makes a worktree and a branch for the agent, runs the `ready` hook,
    starts the program in a herdr pane with its brief: claude and codex get it in a file that
    their first message names; every other program (and T3 Code) has it typed or sent to it once
-   it waits at its prompt. Where no turn of that first message is seen within 150 s the spawn
-   fails and its pane closes, also when the program was only slow to start one or wrote its
-   session file elsewhere: look at the worktree before you give the task out again. After a
+   it waits at its prompt. A start whose
+   first message shows no turn within 20 s is left open, and the host's other starts go on; it
+   leaves at most 4 open and begins none meanwhile. After 150 s whoever asked is told that it is
+   not known yet: do not give the task out again, under no other name either, until the answer
+   comes. The spawn ends well when a turn is seen, and fails when the program ends or shows a
+   startup dialog, or after 15 minutes, when the pane is closed: look at the worktree before you
+   give the task out again. After a restart of the host no pane is closed for want of that proof:
+   look at it, and close it before you give the task out again. After a
    compaction the agent has only its program's own summary of the brief; the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
