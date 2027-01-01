@@ -609,7 +609,7 @@ jobs:
       timeout-minutes: 8
       run: |
         tag="linux-$GITHUB_SHA"
-        log=$(mktemp)
+        log=publish.log
         # A 5xx or a lost connection, as `gh` words them.
         passing='HTTP 5[0-9][0-9]|(Get|Post|Patch|Put|Delete) "https://[^"]*": |error connecting to|Something went wrong while executing your query'
         # As in `publish`: a commit whose workflow files are no longer main's may be refused.
