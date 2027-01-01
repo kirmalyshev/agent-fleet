@@ -23,6 +23,7 @@ mod cache;
 mod chat_folder;
 mod checkpoint;
 mod chores;
+mod ci_mark;
 mod ci_time;
 mod cleanup_watch;
 mod cleared;
