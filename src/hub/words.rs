@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::event::{BOARD_ACTOR, GoalOutcome, Speaker};
-use crate::state::{GoalPhase, OPERATOR, PhaseEvent};
+use crate::state::{Asked, GoalPhase, OPERATOR, PhaseEvent};
 
 /// The newest records of the person's that a quote is looked for in, and how old one may be.
 const LOOKED: usize = 2000;
@@ -176,6 +176,82 @@ impl Hub {
                 "{goal} is not open: nothing to end"
             )));
         }
+        // Written since the goal was made and last reopened, and not long ago.
+        let reopened = g.reopened.map_or(g.made, |at| at.max(g.made));
+        self.quoted(
+            by,
+            goal,
+            words,
+            reopened,
+            &format!("{goal} was made or reopened"),
+        )
+    }
+
+    /// The coordinator's answer to new words it proposed itself: on the person's words alone,
+    /// written after the proposal (#3306). A refusal with none is the writer taking it back.
+    pub(super) fn refuses_answer(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
+        let (goal, words, refused) = match &e.body {
+            Known::GoalChangeRefused(d) => (&d.goal, d.words.as_deref(), true),
+            Known::GoalChangeAccepted(d) => (&d.goal, d.said.as_deref(), false),
+            _ => return Ok(()),
+        };
+        if e.actor.kind != ActorKind::Agent {
+            return Ok(());
+        }
+        let words = words.filter(|w| !w.trim().is_empty());
+        let Some(words) = words else {
+            return match refused {
+                true => Ok(()),
+                false => Err(Reject::Conflict(format!(
+                    "new words of {goal} are accepted on the person's words alone"
+                ))),
+            };
+        };
+        let by = e.actor.id.as_str();
+        if !self.state.is_root(by) {
+            return Err(Reject::Forbidden(
+                "only the coordinator answers new words on the person's quoted words; their \
+                 writer takes them back with `agent-fleet goal return`"
+                    .into(),
+            ));
+        }
+        let waiting = self.state.goals.get(goal).map(|g| g.asked());
+        let Some(Asked::Waiting(p)) = waiting else {
+            return Err(Reject::Conflict(format!("no new words of {goal} wait")));
+        };
+        if e.re.as_deref() != Some(p.id.as_str()) {
+            return Err(Reject::Conflict(format!(
+                "other new words of {goal} wait now: read them"
+            )));
+        }
+        if p.by != by {
+            return Err(Reject::Forbidden(format!(
+                "the new words of {goal} are {}'s, not yours: only the person answers them",
+                p.by
+            )));
+        }
+        let proposed = ulid::Ulid::from_string(&p.id)
+            .ok()
+            .and_then(|id| chrono::DateTime::from_timestamp_millis(id.timestamp_ms() as i64))
+            .ok_or_else(|| Reject::Internal(format!("no date in the proposal's id {}", p.id)))?;
+        self.quoted(
+            by,
+            goal,
+            words,
+            proposed,
+            &format!("the new words of {goal} were proposed"),
+        )
+    }
+
+    /// Whether `words` are the person's, written after `from`, which `after` names.
+    fn quoted(
+        &self,
+        by: &str,
+        goal: &str,
+        words: &str,
+        from: chrono::DateTime<chrono::Utc>,
+        after: &str,
+    ) -> Result<(), Reject> {
         let count = words.split_whitespace().count();
         if count < LEAST {
             return Err(Reject::Conflict(format!(
@@ -183,9 +259,7 @@ impl Hub {
                  card (`agent-fleet goal close`), or quote the sentence they wrote"
             )));
         }
-        // Written since the goal was made and last reopened, and not long ago.
-        let reopened = g.reopened.map_or(g.made, |at| at.max(g.made));
-        let since = reopened.max(chrono::Utc::now() - chrono::Duration::days(DAYS));
+        let since = from.max(chrono::Utc::now() - chrono::Duration::days(DAYS));
         let records = self
             .store
             .persons_records(by, since, LOOKED)
@@ -201,7 +275,7 @@ impl Hub {
                     "under {FEW} words prove too little inside a longer text, so {goal} stays as \
                      it is: so short a quote counts only as the whole of what they wrote at once \
                      (a line typed in your pane, a text from the board, an answer on a card) since \
-                     {goal} was made or reopened, in the last {DAYS} days. A question mark is part \
+                     {after}, in the last {DAYS} days. A question mark is part \
                      of it."
                 ))),
             };
@@ -212,8 +286,8 @@ impl Hub {
         match found {
             true => Ok(()),
             false => Err(Reject::Conflict(format!(
-                "no whole sentence or line the person wrote says these words since {goal} was \
-                 made or reopened, in the last {DAYS} days, so it stays as it is. Looked in: the \
+                "no whole sentence or line the person wrote says these words since {after}, \
+                 in the last {DAYS} days, so it stays as it is. Looked in: the \
                  lines they typed in your pane (not what they pasted), their texts from the board \
                  and their answers on cards. Quote whole sentences or lines, as written; a \
                  question keeps its mark."

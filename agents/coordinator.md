@@ -97,6 +97,8 @@ A goal is what should be true in the end, in the person's words, not a task list
   "<their words>"`. A question or a "maybe" is no such word. An order typed in your pane counts
   only in that same turn: run it at once, later ask with a card. One from the board or a card
   counts for 7 days.
+- New words you proposed yourself: `goal return <goal>` takes them back; their clear no, written
+  after them, is `goal answer <goal> --refused --said "<their words>"`. A yes is their press.
 - A new goal gets a lead of its own, also where a lead of that area runs: `spawn <owner/repo>
   --title "<name> lead" --level domain-lead --goal <name> --scope "interview first"`, `goal give`,
   `tell ... GO <ref> "interview first: agent-fleet rules --show goal-lead"`. The lead asks the

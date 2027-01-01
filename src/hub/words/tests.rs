@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::*;
 use crate::event::{Actor, Envelope, GoalCreated, SaidKept};
 use crate::hub::goals::tests::{LEAD, Log, ROOT};
+use crate::state::Asked;
 use crate::store::Store;
 
 const IMPL: &str = "agent:h/s/impl";
@@ -319,4 +320,113 @@ fn the_search_of_the_log_returns_nothing_older_than_it_is_asked_for() {
         .filter_map(|(r, _)| persons_words(r, None, ROOT))
         .collect();
     assert_eq!(answers, ["new"]);
+}
+
+fn new_words(h: &mut Hub, by: &str) -> String {
+    let body = Known::GoalChangeProposed(event::GoalChangeProposed {
+        goal: "goal:a".into(),
+        on: 1,
+        text: Some("B".into()),
+        known: None,
+        again: None,
+        why: "it moved".into(),
+    });
+    agent_says(h, by, body).unwrap();
+    match h.state.goals["goal:a"].asked() {
+        Asked::Waiting(p) => p.id.clone(),
+        Asked::None => panic!("no new words wait"),
+    }
+}
+
+/// The answer `body` of `by` to the proposal `re`.
+fn answers(h: &mut Hub, by: &str, re: &str, body: Known) -> Result<(), String> {
+    let mut e = Envelope::new(agent(by), "project:p", body);
+    e.re = Some(re.into());
+    let raw = serde_json::to_value(e).unwrap();
+    match h.submit_as(&raw, &Scope::Shared(Arc::default())) {
+        Ok(_) => Ok(()),
+        Err(Reject::Forbidden(why) | Reject::Conflict(why)) => Err(why),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+fn refusal(words: Option<&str>) -> Known {
+    Known::GoalChangeRefused(event::GoalChangeRefused {
+        goal: "goal:a".into(),
+        words: words.map(str::to_string),
+    })
+}
+
+fn acceptance(said: Option<&str>) -> Known {
+    Known::GoalChangeAccepted(event::GoalChangeAccepted {
+        goal: "goal:a".into(),
+        said: said.map(str::to_string),
+    })
+}
+
+fn waits(h: &Hub) -> bool {
+    matches!(h.state.goals["goal:a"].asked(), Asked::Waiting(_))
+}
+
+#[test]
+fn a_refusal_of_new_words_rests_on_words_written_after_them() {
+    let said = "Keep the old words.";
+    let mut h = hub(false);
+    // Written before the proposal: it was no answer to it.
+    let at = chrono::Utc::now() - chrono::Duration::seconds(5);
+    let mut e = Envelope::new(board_operator(), "project:p", answered(said));
+    e.id = ulid::Ulid::from_parts(at.timestamp_millis() as u64, 1).to_string();
+    e.ts = at;
+    e.re = Some(e.id.clone());
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    let p = new_words(&mut h, ROOT);
+    let why = answers(&mut h, ROOT, &p, refusal(Some(said))).unwrap_err();
+    assert!(why.contains("were proposed"), "{why}");
+    assert!(waits(&h));
+    person_says(&mut h, answered(said));
+    answers(&mut h, ROOT, &p, refusal(Some(said))).unwrap();
+    assert!(!waits(&h));
+}
+
+#[test]
+fn words_nobody_said_are_kept_for_no_agent() {
+    let said = "Keep the old words.";
+    // A lead's proposal: the coordinator answers it on no words, and no other agent does.
+    let mut h = hub(false);
+    person_says(
+        &mut h,
+        Known::GoalGiven(event::GoalGiven {
+            goal: "goal:a".into(),
+            lead: LEAD.into(),
+        }),
+    );
+    let p = new_words(&mut h, LEAD);
+    person_says(&mut h, answered(said));
+    for (by, body, starts) in [
+        (LEAD, refusal(Some(said)), "only the coordinator"),
+        (IMPL, refusal(Some(said)), "only the coordinator"),
+        (ROOT, refusal(Some(said)), "the new words of goal:a are"),
+        (ROOT, acceptance(Some(said)), "the new words of goal:a are"),
+        (ROOT, acceptance(None), "new words of goal:a are accepted"),
+    ] {
+        let why = answers(&mut h, by, &p, body).unwrap_err();
+        assert!(why.starts_with(starts), "{by}: {why}");
+        assert!(waits(&h));
+    }
+    // A take-back carries none.
+    answers(&mut h, LEAD, &p, refusal(None)).unwrap();
+    assert!(!waits(&h));
+}
+
+/// Read by this hub, written by no command yet (the wire rule).
+#[test]
+fn the_coordinators_own_words_are_accepted_on_the_persons() {
+    let said = "Yes, take the new words.";
+    let mut h = hub(false);
+    let p = new_words(&mut h, ROOT);
+    assert!(answers(&mut h, ROOT, &p, acceptance(Some(said))).is_err());
+    person_says(&mut h, answered(said));
+    answers(&mut h, ROOT, &p, acceptance(Some(said))).unwrap();
+    assert!(!waits(&h));
+    assert_eq!(h.state.goals["goal:a"].words.version, 2);
 }

@@ -198,8 +198,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | goals | `goal.created` | goal (`goal:<slug>` of a-z, 0-9 and `-`, the slug at most 100), project, text, known? (how we will know it), proposed? (written for work already open; only the coordinator) ([limits](#goals)). Its words are version 1. By the person, the coordinator or a lead. A second one with the same `goal` changes nothing: a name is used once in the fleet ([Goals](#goals)) | re = the Start new text it came from: its words and known stand in that text (spaces and line breaks aside), or 409 | agent, human |
 |  | `goal.changed` | goal, on (the version it stands on), text?, known?, again?, why? — a new version. A missing `text` or `known` stays, an empty `known` takes it away, an empty `text` is refused; the same words make no version. With `again`, the older version it takes again, the hub copies that version's words into `text` and `known` (empty when it had none). The fold takes the words as they stand in the event; that they are those of that version is the hub's to check |  | agent, human |
 |  | `goal.change_proposed` | the fields of `goal.changed`, why required — a change of the person's words that the goal's lead or the coordinator asks for, while the goal is Open; a goal has at most one |  | agent |
-|  | `goal.change_accepted` | goal — the person takes the change: its words are the next version | re = the proposal | human |
-|  | `goal.change_refused` | goal, words? — the person keeps the words, or the proposal's writer takes it back | re = the proposal | agent, human |
+|  | `goal.change_accepted` | goal, said? — the change is taken: its words are the next version. By the person; or, for a proposal of its own, by the coordinator with `said`, their quoted words (#3306). Read only: no command writes it yet | re = the proposal | agent, human |
+|  | `goal.change_refused` | goal, words? — the person keeps the words, or the proposal's writer takes it back. An agent's `words` are the person's, quoted by the coordinator about its own proposal (`goal answer --refused`); the hub checks them | re = the proposal | agent, human |
 |  | `goal.accepted` | goal, version — the person makes a lead's words, or a proposed goal, theirs; the time of it is kept on that version as `accepted_at` |  | human |
 |  | `goal.given` | goal, lead — who answers for it; by the coordinator or the person. The hub refuses it (409) for an agent with no lead's role |  | agent, human |
 |  | `goal.confirmed` | goal, version — the goal's lead works to it |  | agent |
@@ -649,6 +649,12 @@ of one such record. The command sends
 the typed lines the turn's end has not sent yet before it writes. The goal keeps who ended it and
 the words; only the person reopens it. This guards against a mistake and against other agents'
 text, not against a coordinator that writes its own `said.kept`.
+
+**The coordinator answers its own new words** the same way (`goal answer`): an agent's
+`goal.change_refused` with `words`, or its `goal.change_accepted`, is taken from the coordinator
+alone, about the proposal it wrote, on words the person wrote after it (and in the last 7 days).
+Before writing, `goal end`, `goal answer` and a taking back of new words ask the hub's schema: an
+older hub would take the event and check nothing.
 
 Who answers: nobody, unconfirmed, or confirmed at a version. `goal.given` to another leaves it
 unconfirmed (a lead that writes its own goal is confirmed at 1), `goal.confirmed` with the current
