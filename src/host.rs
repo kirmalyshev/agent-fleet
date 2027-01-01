@@ -1764,19 +1764,24 @@ impl Host {
         }
     }
 
-    /// The git lock on every tree an agent here has (`treelock::keep`, #1544).
+    /// The git lock on every tree an agent here has (`treelock::keep`, #1544). It reads a view
+    /// of its own: the scan's is as old as its walk of the trees, and a retire asked since then
+    /// lifts the lock and must find it stay off (#2028).
     async fn lock_trees(
         &self,
-        view: &Arc<View>,
         repos: &[String],
         all: &[(String, bool)],
         owners: &HashMap<String, Vec<String>>,
         ground: &crate::connected::Ground,
     ) {
+        let view = match self.view() {
+            Ok(view) => view,
+            Err(e) => return eprintln!("agent-fleet host: worktree locks: {e:#}"),
+        };
         let host = self.cfg.host.clone();
         let mut trees = locked_trees(view.state.assigned_worktrees(&host), all, owners);
         trees.retain(|(_, tree)| ground.may_lock(tree));
-        let (view, repos) = (view.clone(), repos.to_vec());
+        let repos = repos.to_vec();
         let done = tokio::task::spawn_blocking(move || {
             crate::treelock::keep(&view.state, &host, &repos, &trees, Utc::now())
         });
@@ -1915,8 +1920,7 @@ impl Host {
         let mut proved = self.host_proofs(&procs).await;
         let (assigned, up, owners, herdr_root, retired, gone, live, unheld) =
             self.dead_trees(state, known, mine, &all, &herdr, &unanswered, &ground);
-        self.lock_trees(&view, &repo_list, &all, &owners, &ground)
-            .await;
+        self.lock_trees(&repo_list, &all, &owners, &ground).await;
         let in_deleted: HashSet<u32> = groups
             .values()
             .filter(|g| g.orphaned)
@@ -4201,10 +4205,8 @@ pub(crate) mod tests {
         let repos = [co.to_string_lossy().into_owned()];
         let owners = HashMap::from([(tree.clone(), vec!["agent:h/s/a".to_string()])]);
 
-        let before = host.view().unwrap();
-        let ground = host.ground(&before.state);
-        host.lock_trees(&before, &repos, &[], &owners, &ground)
-            .await;
+        let ground = host.ground(&host.view().unwrap().state);
+        host.lock_trees(&repos, &[], &owners, &ground).await;
         assert!(crate::treelock::ours(&wt), "control: an up agent's tree");
 
         let lifted = crate::treelock::lift(&wt);
@@ -4216,8 +4218,7 @@ pub(crate) mod tests {
             replace_lead: None,
         });
         append(host.presence(ask).into_event());
-        host.lock_trees(&before, &repos, &[], &owners, &ground)
-            .await;
+        host.lock_trees(&repos, &[], &owners, &ground).await;
         assert!(!crate::treelock::ours(&wt), "locked again under the retire");
         drop(lifted);
     }

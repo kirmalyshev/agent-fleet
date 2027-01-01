@@ -190,7 +190,18 @@ fn decide(
 /// Up or held, and no retire of it under way: a retire lifts the lock, and must find it off.
 fn holds(s: &State, agent: &str, now: DateTime<Utc>) -> bool {
     (s.agents.contains_key(agent) || crate::doctor::held(s, agent, now).is_some())
-        && !matches!(s.life(agent, now), Life::Retiring | Life::Retired)
+        && !retire_asked(s, agent, now)
+        && s.life(agent, now) != Life::Retired
+}
+
+/// A retire of `agent` is asked and not answered, also once its pane is closed and it is down.
+/// It counts no longer than any host may still run it (`retire::serve::due`), so that one nobody
+/// answers does not leave the tree unlocked.
+fn retire_asked(s: &State, agent: &str, now: DateTime<Utc>) -> bool {
+    let life = s.agents.get(agent).map(|a| a.life.as_str());
+    s.retires_of(agent).any(|r| {
+        r.open() && !r.newer_life(life) && now - r.since <= crate::state::REQUEST_MAX_AGE * 2
+    })
 }
 
 /// Dead on the proof a retire of its tree needs (`tree::may_retire`); an agent the state has
