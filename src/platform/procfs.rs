@@ -22,6 +22,13 @@ pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32, u32)> {
     ))
 }
 
+/// `/proc/<pid>/stat` → the foreground process group of the process's terminal (`tpgid`, -1
+/// without one).
+pub fn parse_tpgid(s: &str) -> Option<u32> {
+    let f = s[s.rfind(')')? + 1..].split_whitespace().nth(5)?;
+    f.parse::<u32>().ok().filter(|&g| g > 0)
+}
+
 /// Whether `/proc/<pid>/stat` says STAT Z (the state is the first field after the command).
 pub fn stat_zombie(s: &str) -> bool {
     s.rfind(')')

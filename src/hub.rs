@@ -31,7 +31,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
 use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
-use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, State};
+use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, SENT_BACK, SENT_BACK_FOR, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -50,6 +50,7 @@ mod panes;
 mod peers;
 mod phones;
 mod said;
+mod say;
 mod unread;
 mod wait;
 
@@ -1139,7 +1140,8 @@ impl Hub {
         let spaced = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match went_to {
             Some((to, said)) if coordinator || self.state.recipient(&to) == Some(writer) => {
-                let said = spaced(&said);
+                // Not the line under them: a title is not what the person wrote there.
+                let said = spaced(say::words_of(&said));
                 if words.all(|w| said.contains(&spaced(w))) {
                     return Ok(());
                 }
@@ -1374,7 +1376,6 @@ impl Hub {
     /// What the board's task field shows: who would get a task now, and what became of the
     /// newest ones sent from the board (the fold keeps an ended tell for a day).
     fn given(&self, now: chrono::DateTime<chrono::Utc>) -> Value {
-        use crate::tell::MailState as S;
         let mail = self.board_tasks();
         // Listed while its tell is kept, and after that while its work is unfinished.
         let ids = self.task_ids(&mail);
@@ -1401,17 +1402,7 @@ impl Hub {
             .filter(|(_, id)| !dismissed.contains(*id) && !is_over(id))
             .map(|(since, id)| {
                 let m = mail.get(id);
-                let state = match m.map(|m| m.state()) {
-                    Some(S::Sent) if now - since >= crate::doctor::UNDELIVERED => "late",
-                    Some(S::Sent) => "sent",
-                    // `Dropped`: rung by a host that asks for no `msg.read`.
-                    Some(S::Delivered { .. } | S::Digested { .. } | S::Dropped { .. }) => {
-                        "delivered"
-                    }
-                    // Agents linked to it: it was read before its tell was let go.
-                    Some(S::Read { .. }) | None => "read",
-                    Some(S::DeadLettered { .. }) => "dead",
-                };
+                let state = say::how_far(m.copied(), since, now);
                 let work = self.state.given_work.get(id);
                 let text = m.map(|m| m.msg.text.as_str());
                 let goal = self.state.goal_of_given(id).and_then(|(goal, is_new)| {
@@ -1426,7 +1417,7 @@ impl Hub {
                 let mut row = json!({
                     "id": id,
                     "press": m.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF)),
-                    "text": text.or_else(|| work.map(|w| w.text.as_str())),
+                    "text": text.or_else(|| work.map(|w| w.text.as_str())).map(say::words_of),
                     // An answer's line counts its age from the answer.
                     "since": answered_at(id).unwrap_or(since),
                     "state": state,
@@ -1437,6 +1428,9 @@ impl Hub {
                     }),
                     "agents": work.map(|w| self.started_for(w)).unwrap_or_default(),
                 });
+                if let Some(card) = work.and_then(|w| self.report_card(id, w)) {
+                    row["card"] = card;
+                }
                 if let Some(goal) = goal {
                     row["goal"] = goal;
                 }
@@ -1445,8 +1439,8 @@ impl Hub {
             .collect();
         let mut sent = sent;
         let older = sent.split_off(sent.len().min(GIVEN_SHOWN));
-        let mut given =
-            json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos });
+        let mut given = json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos,
+            "says": true });
         // Start new offers "Start without questions" only where goals are asked about at all.
         if !self.state.stages_off {
             given["stages"] = json!(true);
@@ -2326,13 +2320,6 @@ impl Hub {
 fn host_of(ask: &crate::state::Ask) -> Option<&str> {
     ask.by.strip_prefix("host:")
 }
-
-/// What "Send it back: the lead decides" answers (#2881); `web/src/inbox.ts` writes the same.
-const SENT_BACK: &str = "Decide this yourself";
-
-/// How the answer of a question passed on begins when its card is sent back: "Sent back: <name>
-/// decides". `web/src/inbox.ts` reads the same.
-const SENT_BACK_FOR: &str = "Sent back: ";
 
 /// The last part of an agent's id.
 fn short_name(agent: &str) -> &str {
@@ -3315,6 +3302,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
         .route("/board/dismiss", post(post_dismiss))
+        .route("/board/say", get(say::get_say).post(say::post_say))
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))

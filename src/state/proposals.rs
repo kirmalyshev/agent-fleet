@@ -90,7 +90,19 @@ impl WorkProposalState {
     }
 }
 
+/// The proposals the Inbox shows: the newest; the rest stand on their project's page.
+pub(crate) const IN_THE_INBOX: usize = 3;
+
 impl State {
+    /// The proposals nobody has decided on, the newest first.
+    pub(crate) fn waiting_proposals(&self) -> Vec<(&String, &WorkProposal)> {
+        let mut made: Vec<_> = (self.proposals.iter())
+            .filter(|(_, p)| p.state == WorkProposalState::Made)
+            .collect();
+        made.sort_by_key(|(_, p)| std::cmp::Reverse(p.at));
+        made
+    }
+
     /// Whom to tell that `by` ("the operator", "the coordinator", a lead) takes or turns down
     /// the proposal `name`, and in what words: who proposed it, the coordinator where that one
     /// is gone. Accepting starts nothing, so without this nobody acts on a yes.
