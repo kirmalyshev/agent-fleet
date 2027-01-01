@@ -1408,7 +1408,7 @@ mod tests {
             "{first}"
         );
 
-        let told = vec![SEEN_TRUST.to_string()];
+        let told = [SEEN_TRUST.to_string()];
         assert!(run(&told, Some(&missing), (false, false)).is_none());
         let at_limit = run(&told, Some(&missing), (false, true)).unwrap();
         assert!(
@@ -1416,7 +1416,7 @@ mod tests {
             "{at_limit}"
         );
         assert!(at_limit.ends_with(&format!("follow {task} --seen trust,unstarted\n")));
-        let both = vec![SEEN_TRUST.to_string(), SEEN_UNSTARTED.to_string()];
+        let both = [SEEN_TRUST.to_string(), SEEN_UNSTARTED.to_string()];
         assert!(
             run(&both, Some(&missing), (false, true))
                 .unwrap()
@@ -1442,7 +1442,7 @@ mod tests {
 
         // An older skill's line names question ids alone.
         let (worked_on, asked) = worked(&mut s, "bb", "agent:h/s/b", "tea or coffee?");
-        let seen = vec![asked, SEEN_TRUST.to_string(), SEEN_UNSTARTED.to_string()];
+        let seen = [asked, SEEN_TRUST.to_string(), SEEN_UNSTARTED.to_string()];
         for seen in [&seen[..1], &seen[..]] {
             assert!(
                 news(&s, &worked_on, seen, None, now, "")
