@@ -2537,6 +2537,10 @@ shapes as in Panes and in the Agents and Tree tables: a spinner while it works, 
 waits for a person, a check when done, a ring when idle, a triangle when stuck. A name whose agent
 has a terminal in Panes is a link to it; Alt+O on the card in focus goes to the lead's when the card
 names one and else the asker's. A Kanban card has **Open pane** for its agent.
+Under an agent's name on the Agents tab a line says what it runs on, and so do a task's
+**Details** on Tasks and its Kanban card, of the agent that works on it: `Claude Code · Opus 5.6`. The model is the one it wrote most with on the
+newest day its host counted [tokens](#tokens) for it, so an agent whose helpers wrote more than it
+did shows theirs. With no count, the profile stands in its place: `Cursor · profile fast`.
 On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
 with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
 not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
