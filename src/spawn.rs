@@ -1255,10 +1255,36 @@ async fn run_spawn(
     } else {
         String::new()
     };
-    if let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
+    // Its own error below: a screen quoted here could hold the brief (#3290).
+    let no_key = matches!(sent, Ok(Brief::Ended { .. } | Brief::Unread { .. }));
+    if !no_key && let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
         bail!("{cause}; the screen:\n{screen}");
     }
     match sent {
+        Ok(stop @ (Brief::Ended { .. } | Brief::Unread { .. })) => {
+            // Once it was typed, never word it as if nothing had happened.
+            const LOOK: &str = "Before you give the task out again, look at the lines below, and at \
+                                the worktree if it is still there (one with changes is kept)";
+            let why = match stop {
+                Brief::Ended { typed: false } => {
+                    "the program ended before it took the brief".to_string()
+                }
+                Brief::Ended { typed: true } => format!(
+                    "the program ended after the brief was typed and may not have read it: the \
+                     shell may have run lines of it. {LOOK}"
+                ),
+                Brief::Unread { typed: false } => {
+                    "the pane's processes cannot be read, so the brief was not typed".to_string()
+                }
+                _ => {
+                    format!("the pane's processes cannot be read after the brief was typed. {LOOK}")
+                }
+            };
+            bail!(
+                "{why}; the pane's last lines:\n{}",
+                without_brief(&screen, &brief).trim_end()
+            );
+        }
         Ok(Brief::Taken { .. }) => {}
         Ok(Brief::Blocked { cause }) => {
             let file = grok_program
@@ -3920,8 +3946,10 @@ pub(crate) mod tests {
                         // A ready claude input box: a spawn's screen reads show it unless scripted.
                         let blank =
                             json!({"result": {"type": "pane_read", "read": {"text": READY_BOX}}});
-                        // herdr names a shell for every live pane; pid 1 holds no session.
-                        let shell = json!({"result": {"process_info": {"shell_pid": 1}}});
+                        // herdr names a shell for every live pane and what is in front of it:
+                        // here a program. Pid 1 holds no session.
+                        let shell = json!({"result": {"process_info": {
+                            "shell_pid": 1, "foreground_process_group_id": 7}}});
                         // A styled read draws the box's suggestion dim, so it is no draft.
                         let styled = req["params"]["format"] == "ansi";
                         let blank = match styled {
@@ -6244,6 +6272,7 @@ profile = "devin"
                 "agent.start",
                 "pane.process_info",
                 "agent.wait",
+                "pane.process_info",
                 "agent.prompt",
                 "pane.read"
             ])
@@ -6482,6 +6511,7 @@ profile = "devin"
                 "agent.start",
                 "pane.process_info",
                 "agent.wait",
+                "pane.process_info",
                 "agent.prompt",
                 "pane.read"
             ])
@@ -6583,6 +6613,7 @@ profile = "devin"
                 "agent.wait",
                 // A claude screen is read before the brief too (#487).
                 "pane.read",
+                "pane.process_info",
                 "agent.prompt",
                 "pane.read"
             ])
@@ -6754,6 +6785,110 @@ profile = "devin"
         }
     }
 
+    /// #3290: no send and no Enter once the program has left the pane's shell alone, and none
+    /// where that cannot be told. The screen's lines of the brief stay out of the error.
+    #[tokio::test]
+    async fn a_brief_is_not_typed_unless_the_program_is_seen_in_front() {
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        let (on, gone, unread) = (front(7), front(1), json!({ "result": {} }));
+        let ended = "the program ended before it took the brief";
+        let after = "the program ended after the brief was typed and may not have read it: the \
+                     shell may have run lines of it. Before you give the task out again, look at \
+                     the lines below, and at the worktree if it is still there (one with changes \
+                     is kept)";
+        // The first look is the one after the start; then one before each key.
+        for (looks, sends, enters, why) in [
+            (vec![on.clone(), gone.clone()], 0, 0, ended),
+            (vec![on.clone(), on.clone(), gone.clone()], 1, 0, after),
+            (
+                vec![on.clone(), on.clone(), on.clone(), gone.clone()],
+                1,
+                1,
+                after,
+            ),
+            (
+                vec![on.clone(), unread.clone()],
+                0,
+                0,
+                "cannot be read, so the brief was not typed",
+            ),
+            (
+                vec![on.clone(), on.clone(), unread],
+                1,
+                0,
+                "cannot be read after the brief was typed. Before you give the task out again, \
+                 look at the lines below, and at the worktree if it is still there (one with \
+                 changes is kept)",
+            ),
+        ] {
+            let (calls, r) = program_spawn(
+                "codex",
+                &[
+                    ("pane.process_info", looks),
+                    (
+                        "pane.read",
+                        vec![pane_read("› Ask Codex\n› do it\ncodex: bye\n$ ")],
+                    ),
+                    ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                    ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                ],
+            )
+            .await;
+            let count = |m: &str| calls.iter().filter(|(c, _)| c == m).count();
+            assert_eq!(count("agent.prompt"), sends, "{calls:?}");
+            assert_eq!(count("agent.send_keys"), enters, "{calls:?}");
+            let error = r.error.unwrap();
+            assert!(!r.ok && error.contains(why), "{error}");
+            assert!(error.contains("codex: bye"), "{error}");
+            assert!(!error.contains("do it"), "{error}");
+        }
+    }
+
+    /// #3290, #487: no input box and a bare shell ends it there. A program seen in front by
+    /// a later look gets no key: its box was never seen.
+    #[tokio::test]
+    async fn no_box_and_a_bare_shell_types_nothing_whatever_is_seen_later() {
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        let (on, gone) = (front(7), front(1));
+        let (with_box, none) = (pane_read(READY_BOX), pane_read("$ "));
+        // The first look is the one after the start.
+        for (looks, reads, sends, why) in [
+            (
+                vec![on.clone(), gone.clone(), on.clone()],
+                vec![none.clone()],
+                0,
+                "ended before it took the brief",
+            ),
+            (
+                vec![on.clone(), on.clone(), gone, on.clone()],
+                vec![with_box, none],
+                1,
+                "ended after the brief was typed",
+            ),
+        ] {
+            let (calls, r) = program_spawn(
+                "claude",
+                &[
+                    ("pane.process_info", looks),
+                    ("pane.read", reads),
+                    ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ],
+            )
+            .await;
+            let count = |m: &str| calls.iter().filter(|(c, _)| c == m).count();
+            assert_eq!(count("agent.prompt"), sends, "{calls:?}");
+            assert_eq!(count("agent.send_keys"), 0, "{calls:?}");
+            let error = r.error.unwrap();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn a_stalled_prompt_gets_one_enter_and_no_resend() {
         let dir = tempfile::tempdir().unwrap();
@@ -6795,9 +6930,11 @@ profile = "devin"
                 "agent.start",
                 "pane.process_info",
                 "agent.wait",
+                "pane.process_info",
                 "agent.prompt",
                 // the screen is read before the Enter (#489)
                 "pane.read",
+                "pane.process_info",
                 "agent.send_keys",
                 "agent.wait",
                 "pane.read"
@@ -8410,7 +8547,8 @@ profile = "devin"
         std::fs::create_dir(&wt).unwrap();
         let got = json!({"result": {"agent":
             {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
-        let shell = json!({"result": {"process_info": {"shell_pid": records.shells[0].id()}}});
+        let shell = json!({"result": {"process_info": {
+            "shell_pid": records.shells[0].id(), "foreground_process_group_id": 7}}});
         let (host, stub) = run_hubbed(
             dir,
             &[
@@ -12608,6 +12746,7 @@ profile = "devin"
                 "agent.wait",
                 // A claude screen is read before the brief too (#487).
                 "pane.read",
+                "pane.process_info",
                 "agent.prompt",
                 "pane.read"
             ])
