@@ -3841,6 +3841,7 @@ fn board_json(
         .filter_map(|(id, t)| Some((id, s.task_wait(id, t)?)))
         .collect();
     put(&mut body, b",\"waits\":", &waits)?;
+    put(&mut body, b",\"running_on\":", &crate::ui::running_on(s))?;
     put(&mut body, b",\"heavy\":", &crate::broadcast::queues(s))?;
     let rest = crate::idle_work::page::page(
         s,
@@ -7095,6 +7096,7 @@ mod tests {
             .await
             .unwrap();
         assert!(board["state"]["agents"].is_object() && board["findings"].is_array());
+        assert!(board["running_on"].is_object());
     }
 
     /// One more line in the log: a task write on the same task, so a long log does not mean a
@@ -8791,6 +8793,20 @@ console.log("ok");
         let _ = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
         h.hand_on(chrono::Utc::now() + chrono::Duration::minutes(10));
         assert_eq!(told(&h, &ask).len(), 2);
+    }
+
+    /// #3260: what a person types on the card of a refused coordinator is its next message.
+    #[test]
+    fn words_on_the_card_of_a_refusal_are_told_to_the_coordinator() {
+        let mut h = hub();
+        let ask = host_escalates(&mut h);
+        h.answer(&ask, "try again", false, None).unwrap();
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 1);
+        let (to, kind, text) = &tells[0];
+        assert_eq!((to.as_str(), kind.as_str()), ("coordinator", "ANSWER"));
+        assert!(text.starts_with("try again ["), "{text}");
+        assert_eq!(h.state.pending_for(event::COORDINATOR).0, 1);
     }
 
     /// #2968: a person who types "Delete" on the one card about the old worktrees is told that

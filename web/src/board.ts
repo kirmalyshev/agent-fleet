@@ -46,6 +46,8 @@ export type Board = {
   waits?: Record<string, TaskWait>;
   /** The coordinator or domain lead each other agent stands under (#1718). */
   under?: Record<string, string>;
+  /** Each agent's program and model in words (#3258); a hub from before sends none. */
+  running_on?: Record<string, string>;
   /** Each machine's heavy queue (#2598); a hub from before sends none. */
   heavy?: HeavyQueue[];
   /** Why each agent at rest rests, and the work nobody has (#2576); a hub from before sends none. */

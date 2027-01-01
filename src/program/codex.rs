@@ -73,6 +73,7 @@ pub(super) const CODEX: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: Some(model_words),
     asking: super::Asking {
         levels: &[
             &["--approve-for-me"],
@@ -95,6 +96,19 @@ pub(super) const LINES: Lines = Lines {
     context_full: |l| codex_context_pct(l).is_some_and(|p| p <= 10.0),
     ..USUAL
 };
+
+/// `gpt-6.1-sol` is `GPT-6.1 Sol`.
+fn model_words(id: &str) -> Option<String> {
+    let mut parts = id.strip_prefix("gpt-")?.split('-');
+    let version = parts.next()?;
+    version.starts_with(|c: char| c.is_ascii_digit()).then(|| {
+        parts.fold(format!("GPT-{version}"), |out, word| {
+            let mut chars = word.chars();
+            let first = chars.next().map(|c| c.to_ascii_uppercase());
+            out + " " + &first.into_iter().chain(chars).collect::<String>()
+        })
+    })
+}
 
 /// Its box has no rule around it: it ends at the first blank line.
 fn typed(ansi: &str) -> Option<String> {
@@ -154,7 +168,8 @@ fn switch_picker(tail: &[String]) -> bool {
 /// A Codex screen: its usage-limit notice (`■ You've hit your usage limit. … try again at
 /// 9:26 PM.`) as the last block above an empty input box is `Blocked` on quota until the
 /// local clock time it names; past it, or with anything else above the box, `Idle`; the
-/// working line (`esc to interrupt`) is `Working`. `None`: no box found, or text typed in it.
+/// working line (`esc to interrupt`) is `Working`. The line codex draws over the box is no
+/// block. `None`: no box found, or text typed in it.
 pub(crate) fn codex_screen(
     screen: &str,
     now: DateTime<Utc>,
@@ -179,7 +194,14 @@ pub(crate) fn codex_screen(
         fixed,
         signal: "quota",
     };
-    let above: Vec<&str> = lines[..top]
+    // codex from 0.174 on draws a line across the screen above and below the box where the
+    // terminal gives it no background colour (#3287). The one above is skipped only with its twin
+    // right under the box: a line that closes an answer has none.
+    let rule = |l: &str| !l.is_empty() && l.chars().all(|c| c == '─');
+    let under = lines.get(top + 1).map(|l| l.trim_end());
+    let framed =
+        top > 0 && rule(lines[top - 1].trim_end()) && under == Some(lines[top - 1].trim_end());
+    let above: Vec<&str> = lines[..top - usize::from(framed)]
         .iter()
         .rev()
         .skip_while(|l| l.trim().is_empty())
@@ -455,6 +477,76 @@ mod tests {
                 "{above}"
             );
         }
+    }
+
+    /// #3287: a screen as 0.161 draws it, and as 0.180 does where the terminal gives it no
+    /// background colour: a line across the screen above the box and the same one below it.
+    fn drawn(above: &str, framed: bool) -> String {
+        let line = if framed {
+            "─".repeat(119) + "\n"
+        } else {
+            "\n".to_string()
+        };
+        format!(
+            "• Ran echo done\n  └ (no output)\n\n{above}\n\n{line}› Ask Codex to do anything\n{line}  model default · ~/work/repo\n  ← for agents · ? for shortcuts      ⚠ 1 warning · f2 to view\n"
+        )
+    }
+
+    #[test]
+    fn the_box_of_either_layout_reads_working_at_rest_and_at_the_usage_limit() {
+        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
+        for (version, framed) in [("0.161", false), ("0.180", true)] {
+            for (above, want) in [
+                ("• Working (4s • esc to interrupt)", AgentState::Working),
+                ("• trial done\n\n  Worked for 32s • 15:46", AgentState::Idle),
+                (CODEX_LIMIT, AgentState::Blocked),
+            ] {
+                let read = codex_screen(&drawn(above, framed), utc(17, 15), cet).unwrap();
+                assert_eq!(read.state, want, "{version}: {above}");
+            }
+        }
+    }
+
+    /// #3287: codex 0.180.0 at its usage limit, as captured, an older notice further up: the
+    /// last block alone counts.
+    #[test]
+    fn the_notice_above_a_drawn_box_is_the_last_one() {
+        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
+        let notice = |at: &str| {
+            format!(
+                "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at {at}."
+            )
+        };
+        let (old, new) = (notice("6:00 PM"), notice("7:05 PM"));
+        let screen = drawn(&format!("{old}\n\n\n{new}"), true);
+        let read = codex_screen(&screen, utc(16, 0), cet).unwrap();
+        assert_eq!(
+            (read.state, read.until),
+            (AgentState::Blocked, Some(utc(18, 5)))
+        );
+        let screen = drawn(&format!("{old}\n\n• trial done"), true);
+        let read = codex_screen(&screen, utc(16, 0), cet).unwrap();
+        assert_eq!(read.state, AgentState::Idle, "{screen}");
+    }
+
+    /// #3287: a line across the screen that an answer drew is not the box's: it has no twin
+    /// under the box, so an old `esc to interrupt` before it makes nothing work.
+    #[test]
+    fn a_line_of_an_answer_above_the_box_is_not_skipped() {
+        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
+        let line = "─".repeat(119);
+        let answer = format!("• The screen said (esc to interrupt) then.\n\n{line}");
+        for framed in [false, true] {
+            let screen = drawn(&answer, framed);
+            let read = codex_screen(&screen, utc(17, 15), cet).unwrap();
+            assert_eq!(read.state, AgentState::Idle, "{screen}");
+        }
+        // Touching the box, as no captured screen has it: still no twin under it.
+        let close = format!(
+            "• It said (esc to interrupt).\n\n{line}\n› Ask Codex to do anything\n\n  footer\n"
+        );
+        let read = codex_screen(&close, utc(17, 15), cet).unwrap();
+        assert_eq!(read.state, AgentState::Idle, "{close}");
     }
 
     #[test]

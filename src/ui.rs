@@ -242,6 +242,58 @@ pub fn kind_profile(s: &State, id: &str, kind: Option<&str>) -> String {
     }
 }
 
+/// What each agent runs on, in the board's words (#3258): `Claude Code · Opus 5.6`. Where the
+/// model is not known its profile, the one `ps` shows, stands in the model's place:
+/// `Cursor · profile fast`. What is not known is left out, never guessed.
+pub fn running_on(s: &State) -> BTreeMap<&str, String> {
+    s.agents
+        .iter()
+        .filter_map(|(id, a)| {
+            let kind = a.kind.as_deref();
+            let program = kind.and_then(crate::program::Program::of);
+            let title = program.map(|p| p.title).or(kind);
+            let words = |m: &str| {
+                let words = program.and_then(|p| p.model_words).and_then(|f| f(m));
+                words.unwrap_or_else(|| m.to_string())
+            };
+            let profile = s.profile_of(id).map(|p| format!("profile {p}"));
+            let rest = model_of(s, id, a).map(words).or(profile);
+            let line = match (title, rest) {
+                (Some(title), Some(rest)) => format!("{title} · {rest}"),
+                (Some(title), None) => title.to_string(),
+                (None, rest) => rest?,
+            };
+            Some((id.as_str(), line))
+        })
+        .collect()
+}
+
+/// The model the agent wrote most with on the newest day its host counted tokens for it, since
+/// this incarnation began: a report names every model of a session, its helpers' too.
+fn model_of<'s>(s: &'s State, id: &str, a: &crate::state::Agent) -> Option<&'s str> {
+    let began = ulid::Ulid::from_string(&a.life)
+        .ok()
+        .and_then(|u| DateTime::from_timestamp_millis(u.timestamp_ms() as i64))
+        .map(|t| t.date_naive());
+    s.tokens
+        .days
+        .iter()
+        .rev()
+        .take_while(|(day, _)| began.is_none_or(|b| **day >= b))
+        .find_map(|(_, entries)| {
+            let mut output: BTreeMap<&str, u64> = BTreeMap::new();
+            for e in entries.iter().filter(|e| e.agent == id && e.host == a.host) {
+                for m in &e.models {
+                    *output.entry(&m.model).or_default() += m.output.unwrap_or(0);
+                }
+            }
+            output
+                .into_iter()
+                .max_by_key(|(_, out)| *out)
+                .map(|(m, _)| m)
+        })
+}
+
 /// The fleet's hosts for `ps`: machine load, memory and disk, with the pressure reason when
 /// either default spawn limit is exceeded. Detailed limits live in fleet.toml; this compact view
 /// marks the defaults so an operator sees the same red flag the board and doctor show.
@@ -1520,6 +1572,118 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_id_reads_in_words_and_any_other_stays() {
+        for (kind, id, words) in [
+            ("claude", "claude-opus-5-6", "Claude Code · Opus 5.6"),
+            ("claude", "claude-sonnet-5", "Claude Code · Sonnet 5"),
+            (
+                "claude",
+                "claude-haiku-4-5-20251001",
+                "Claude Code · Haiku 4.5",
+            ),
+            ("codex", "gpt-6.1-sol", "Codex · GPT-6.1 Sol"),
+            ("codex", "gpt-5.5", "Codex · GPT-5.5"),
+            ("claude", "claude-next", "Claude Code · claude-next"),
+            (
+                "claude",
+                "claude-3-5-haiku",
+                "Claude Code · claude-3-5-haiku",
+            ),
+            ("claude", "house-model", "Claude Code · house-model"),
+            ("cursor", "gpt-5.5", "Cursor · gpt-5.5"),
+        ] {
+            let mut s = with_agent(Some(kind));
+            counted(&mut s, "2026-03-02", "h", &[(id, 1)]);
+            assert_eq!(line(&s).as_deref(), Some(words));
+        }
+    }
+
+    // Born on 2026-03-02.
+    const BORN: u64 = 1_772_445_600_000;
+
+    /// A state with one agent of `kind`, born at [`BORN`].
+    fn with_agent(kind: Option<&str>) -> State {
+        let mut s = State::default();
+        let agent = serde_json::from_value(serde_json::json!({
+            "host": "h", "kind": kind, "pane": null, "state": "working",
+            "since": "2026-03-02T10:00:00Z",
+            "life": ulid::Ulid::from_parts(BORN, 1).to_string(),
+        }))
+        .unwrap();
+        s.agents.insert("agent:h/s/a".into(), agent);
+        s
+    }
+
+    /// What `host` counted for the agent on `day`: each model with its output.
+    fn counted(s: &mut State, day: &str, host: &str, models: &[(&str, u64)]) {
+        let models: Vec<_> = models
+            .iter()
+            .map(|(m, out)| serde_json::json!({ "model": m, "output": out }))
+            .collect();
+        let entry = serde_json::json!({ "agent": "agent:h/s/a", "host": host, "models": models });
+        let entry = serde_json::from_value(entry).unwrap();
+        s.tokens
+            .days
+            .entry(day.parse().unwrap())
+            .or_default()
+            .push(entry);
+    }
+
+    fn line(s: &State) -> Option<String> {
+        running_on(s).get("agent:h/s/a").cloned()
+    }
+
+    #[test]
+    fn a_known_model_stands_beside_the_program() {
+        let mut s = with_agent(Some("claude"));
+        counted(&mut s, "2026-03-02", "h", &[("claude-opus-5-6", 9)]);
+        // Another host's count of the same name is not this agent's.
+        counted(&mut s, "2026-03-03", "other", &[("claude-fable-5-2", 500)]);
+        assert_eq!(line(&s).as_deref(), Some("Claude Code · Opus 5.6"));
+    }
+
+    #[test]
+    fn two_models_on_one_day_show_the_one_that_wrote_most() {
+        let mut s = with_agent(Some("claude"));
+        counted(
+            &mut s,
+            "2026-03-02",
+            "h",
+            &[("claude-haiku-5-5", 10), ("claude-opus-5-6", 90)],
+        );
+        assert_eq!(line(&s).as_deref(), Some("Claude Code · Opus 5.6"));
+        // A later day says what it runs on now.
+        counted(&mut s, "2026-03-03", "h", &[("claude-sonnet-5-6", 1)]);
+        assert_eq!(line(&s).as_deref(), Some("Claude Code · Sonnet 5.6"));
+    }
+
+    #[test]
+    fn an_unknown_model_is_never_guessed() {
+        let mut s = with_agent(Some("cursor"));
+        // A day before this incarnation says nothing of it.
+        counted(&mut s, "2026-03-01", "h", &[("claude-sonnet-5-6", 9)]);
+        assert_eq!(line(&s).as_deref(), Some("Cursor"));
+        // The profile its spawn named stands in the model's place.
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "fast", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: "agent:h/s/lead".into(),
+        };
+        let known = crate::event::Known::SpawnRequested(Box::new(request));
+        s.apply(&crate::event::Envelope::new(actor, "p", known).into_event());
+        assert_eq!(line(&s).as_deref(), Some("Cursor · profile fast"));
+        // A program this machine does not know keeps its own name, and none says nothing of one.
+        let mut s = with_agent(Some("nobodys"));
+        assert_eq!(line(&s).as_deref(), Some("nobodys"));
+        s.agents.get_mut("agent:h/s/a").unwrap().kind = None;
+        assert_eq!(line(&s), None);
+    }
 
     /// Run by the test below, in a process of its own: `$BROWSER` and the keys are the process's.
     #[test]

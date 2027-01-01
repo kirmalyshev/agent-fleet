@@ -44,4 +44,4 @@ tui/goals 1
 tui/going 1
 tui/help 1
 tui/rows 3
-ui 2
+ui 3

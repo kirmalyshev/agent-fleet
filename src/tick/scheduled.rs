@@ -133,7 +133,11 @@ pub async fn loop_on(host: Arc<crate::host::Host>, hub_db: std::path::PathBuf, a
             continue;
         }
         let run = match crate::cmdline::this_exe() {
-            Ok(exe) => one(&exe, &host.cfg.data_dir, &dir, &args, &mut tried).await,
+            Ok(exe) => {
+                // Only a sealed host has a right its tick lacks (#3239).
+                let sealed = crate::hostseal::held().map(|_| &*host);
+                one(&exe, &host.cfg.data_dir, &dir, &args, &mut tried, sealed).await
+            }
             Err(e) => Err(e),
         };
         if let Err(e) = run {
@@ -149,13 +153,14 @@ pub async fn loop_on(host: Arc<crate::host::Host>, hub_db: std::path::PathBuf, a
     }
 }
 
-/// Runs `exe args` when a tick is due.
-async fn one(
+/// Runs `exe args` when a tick is due. `sealed`: the host that posts what the tick writes.
+pub(super) async fn one(
     exe: &Path,
     data_dir: &Path,
     dir: &Path,
     args: &[String],
     tried: &mut Option<DateTime<Utc>>,
+    sealed: Option<&crate::host::Host>,
 ) -> anyhow::Result<()> {
     if !crate::fleet_config::host_tick(dir)? {
         return Ok(());
@@ -170,7 +175,10 @@ async fn one(
     *tried = Some(now);
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args(args);
-    let out = crate::kill::limited(cmd, LIMIT).await?;
+    let out = match sealed {
+        Some(host) => super::handed::run(host, cmd, LIMIT).await?,
+        None => crate::kill::limited(cmd, LIMIT).await?,
+    };
     anyhow::ensure!(
         out.status.success(),
         "{}",
@@ -219,18 +227,18 @@ mod tests {
         let runs = || std::fs::read_to_string(&ran).map_or(0, |t| t.lines().count());
         let sh = Path::new("/bin/sh");
         let mut tried = None;
-        one(sh, dir.path(), dir.path(), &args, &mut tried)
+        one(sh, dir.path(), dir.path(), &args, &mut tried, None)
             .await
             .unwrap();
         // The stand-in wrote no completion, as a tick that fails writes none.
-        one(sh, dir.path(), dir.path(), &args, &mut tried)
+        one(sh, dir.path(), dir.path(), &args, &mut tried, None)
             .await
             .unwrap();
         assert_eq!(runs(), 1);
         // A cron job's tick completed lately; this host has tried none.
         let stamp = completed_path(dir.path());
         super::super::write_completed(&stamp, Utc::now()).unwrap();
-        one(sh, dir.path(), dir.path(), &args, &mut None)
+        one(sh, dir.path(), dir.path(), &args, &mut None, None)
             .await
             .unwrap();
         assert_eq!(runs(), 1);
@@ -240,17 +248,17 @@ mod tests {
             "[vars]\nhost_tick = \"off\"\n",
         )
         .unwrap();
-        one(sh, dir.path(), dir.path(), &args, &mut None)
+        one(sh, dir.path(), dir.path(), &args, &mut None, None)
             .await
             .unwrap();
         assert_eq!(runs(), 1);
         std::fs::remove_file(dir.path().join("fleet.toml")).unwrap();
-        one(sh, dir.path(), dir.path(), &args, &mut None)
+        one(sh, dir.path(), dir.path(), &args, &mut None, None)
             .await
             .unwrap();
         assert_eq!(runs(), 2);
         let bad: Vec<String> = ["-c".into(), "echo no hub >&2; exit 1".into()].into();
-        let err = one(sh, dir.path(), dir.path(), &bad, &mut None)
+        let err = one(sh, dir.path(), dir.path(), &bad, &mut None, None)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "no hub");

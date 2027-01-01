@@ -708,7 +708,7 @@ pub(crate) enum Cmd {
         recommendation: Option<String>,
         /// Context shown under the question. A line holds at most 280 characters (links not
         /// counted) and one link. http(s) URLs and owner/repo#n become links, and a
-        /// "Label: <url>" line becomes an "Open <label>" link. Write one item per line:
+        /// "Label: <url>" line becomes a link named by the label as written. Write one item per line:
         ///
         /// - owner/repo#101 developer tool: also deletes old test databases
         /// - owner/repo#102 two-way sync: users edit fields, the other side gets the change

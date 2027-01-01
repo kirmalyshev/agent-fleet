@@ -1470,7 +1470,8 @@ hub address in the unit (the host never reads it from a data directory its agent
 writes `/etc/systemd/system/agent-fleet-host.service`. At each start the launcher puts the token in a new session
 keyring as a possessor-only key, drops to your user and starts your `agent-fleet host`; the host takes
 the key once, revokes it and turns non-dumpable, so a same-uid process can neither read the key nor the
-host's memory. Then stop and disable the host's user unit, delete the host token file you passed (only
+host's memory. The `coordinator tick` the host starts gets no token either: it hands what it writes
+to the host, which posts only what a tick writes. Then stop and disable the host's user unit, delete the host token file you passed (only
 that one), and `systemctl daemon-reload && systemctl enable --now agent-fleet-host`. To pick up a new
 launcher, run `host-install` again. Install it only after every host runs a binary that has
 `host-install`. Limit: the host binary the launcher starts is the user's, which self-update
@@ -2133,7 +2134,9 @@ A named instance adds `--instance <name>` after `tick` (in the plist, one more `
 
 `agent-fleet doctor`, run on the host where the root coordinator is up, shows a `tick` finding
 when no tick ever completed there, or the last one did more than 30 minutes ago: the host is not
-running, or the command fails. A `--dry-run` or a failed tick does not count.
+running, or the command fails. A `--dry-run` or a failed tick does not count, and neither does one
+whose tell or `pr.state` was refused or could not be kept (a 409 is no such refusal: the fleet moved on
+meanwhile). The host's log has the reason.
 Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
@@ -2537,6 +2540,11 @@ shapes as in Panes and in the Agents and Tree tables: a spinner while it works, 
 waits for a person, a check when done, a ring when idle, a triangle when stuck. A name whose agent
 has a terminal in Panes is a link to it; Alt+O on the card in focus goes to the lead's when the card
 names one and else the asker's. A Kanban card has **Open pane** for its agent.
+Under an agent's name on the Agents tab a line says what it runs on, and so do a task's
+**Details** on Tasks and its Kanban card, of the agent that works on it: `Claude Code · Opus 5.6`.
+The model is the one it wrote most with on the newest day its host counted [tokens](#tokens) for
+it, so an agent whose helpers wrote more than it did shows theirs. With no count, the profile stands
+in its place: `Cursor · profile fast`.
 On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
 with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
 not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
@@ -2854,10 +2862,17 @@ the key file, `key@<path>`, shared by every profile that names it. For an OpenRo
 host that has the file asks OpenRouter every 5 minutes what the key may still spend; the quota
 list and the board say `$12.34 left`, or `no limit set` for a key without a cap. With nothing
 left, or when claude reports `API Error: 402`, the profile takes no spawn and a stopped agent
-moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. The
+moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. An
+agent refused like this with nobody above it and no `on_quota` to move to, as a coordinator, is a card in your Inbox with the
+refusal's own words; it goes once a turn of the agent ends. The
 balance of the OpenRouter account itself is not readable with an ordinary key: a capped key on
 an empty account shows money left until a request is refused. For another provider the account
 is separate, and no balance is read.
+
+A key with money left can still be refused, when what is left is less than a request may cost
+(`you requested up to N tokens, but can only afford M`). The fleet sees that at the refusal, not
+before it. The key of a coordinator started by `agent-fleet coordinator claude` is read by no
+host: only a profile's `env_file` names a key to the fleet.
 
 ### Run on Orca
 
