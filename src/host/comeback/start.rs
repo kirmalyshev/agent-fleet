@@ -501,7 +501,7 @@ impl Host {
 
     /// What those back held goes back to them: each task still left by them, and its blockers
     /// that were not resolved. Then a turn for the one this host started, if it has work to go
-    /// on with and nothing else wakes it.
+    /// on with.
     async fn comeback_give_back(&self) {
         let Some(list) = load::<List>(&self.cfg.data_dir, LIST) else {
             return;
