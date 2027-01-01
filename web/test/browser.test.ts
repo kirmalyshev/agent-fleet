@@ -284,8 +284,9 @@ test('Agents and Tasks are tables with the old columns; a phone drops Branch and
       await tab.getByRole('link', {name: /^Tasks\b/}).click();
       await tab.getByRole('heading', {level: 2, name: 'Release gates'}).waitFor();
       await tab.getByRole('heading', {level: 2, name: 'Tasks'}).waitFor();
-      assert.equal(await tab.getByRole('link', {name: /Cart totals/}).getAttribute('href'), 'https://github.com/acme/shop/issues/7');
-      assert.equal(await tab.getByRole('link', {name: /not a web address/}).count(), 0);
+      assert.equal(await tab.getByRole('link', {name: /Cart totals/}).getAttribute('href'), '#tasks/task=task%3Aacme%2Fshop%237');
+      // Its own address is no link, on the list or on its page.
+      assert.match((await tab.getByRole('link', {name: /not a web address/}).getAttribute('href'))!, /^#tasks\/task=/);
       assert.equal(await tab.getByText('Ended long ago').count(), 0);
       await tab.getByRole('button', {name: 'Show ended'}).click();
       await tab.getByRole('button', {name: 'show all 3'}).click();

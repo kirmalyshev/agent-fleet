@@ -30,10 +30,21 @@ esac
 case "$*" in *"agent-fleet role me root-coordinator"*)
   (for i in $(seq 1 30); do agent-fleet role me root-coordinator && break; sleep 2; done) >>"$HOME/coordinator.log" 2>&1 & ;;
 esac
+# A first message may name the brief's file (#3290): as the real one, it reads that file and
+# keeps the line in its session file.
+briefed() {
+  case $1 in 'The file '*' is the brief the fleet gives you'*) ;; *) return 1 ;; esac
+  brief=${1#The file }; brief=${brief%% is the brief the fleet gives you*}
+  [ -r "$brief" ] || return 1
+  sessions=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | tr -c 'A-Za-z0-9\n' '-')
+  mkdir -p "$sessions" && printf '{"type":"user","timestamp":"%s","message":{"role":"user","content":"%s"}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$sessions/stand-in.jsonl"
+}
+for message; do :; done
 box() { printf '%s\n──────────────────────────────\n❯ \n──────────────────────────────\n' "$1"; }
 stty -echo -icanon
 box ''
-head -c 1 >/dev/null
+briefed "$message" || head -c 1 >/dev/null
 box '✻ Working…'
 # Not `exec`: the multiplexer knows the agent by this process's name.
 cat >/dev/null
