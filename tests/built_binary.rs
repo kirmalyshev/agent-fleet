@@ -240,9 +240,17 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
         rest.len() > 1 && !rest.last().unwrap().starts_with("--"),
         "{argv}"
     );
-    let out = go(&["coordinator", "codex"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
+    for (other, why) in [
+        ("grok", "does not reach `grok` there"),
+        ("no-such", "not supported"),
+        // None on this PATH to ask about the guard, so none is started.
+        ("codex", "codex is not found"),
+    ] {
+        let out = go(&["coordinator", other]);
+        assert!(!out.status.success(), "{other}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(why), "{other}: {said}");
+    }
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
 }
 

@@ -2,7 +2,7 @@
 //! config, before any context), `coordinator rotate` (hand the role to a fresh session) and
 //! `coordinator tick` (wake the coordinator only on change).
 
-use crate::program::start::{Coordinator, Fit, coordinates, proved};
+use crate::program::start::{Coordinator, Fit, coordinates, found, proved};
 use crate::*;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -167,12 +167,19 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 let line = super::onboard::typed_command(instance, &["coordinator", program])?;
                 let sock = mux::Mux::herdr(herdr_socket()?);
                 let wait = &super::coordinator_pane::WAIT;
+                let session = crate::agent_id::session_here(|k| std::env::var(k).ok());
+                let session = session.context("no herdr session here")?;
+                let id = format!("agent:{}/{session}/{COORDINATOR}", host_name(cli));
+                let bin = crate::tmpdir::bin(&id).context("no scratch folder for the agent")?;
+                let file = found(program, &Default::default(), None);
+                let file = file.with_context(|| format!("{program} is not on this PATH"))?;
                 return super::coordinator_pane::start(
                     &sock,
                     pane,
                     program,
                     &line,
                     COORDINATOR,
+                    (&file, &bin),
                     wait,
                 )
                 .await;
@@ -180,7 +187,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             // Where it will work: the folder of the machine's file, else this one.
             let here = || std::env::current_dir().unwrap_or_default();
             let works_in = folder.clone().unwrap_or_else(here);
-            let argv = setup::coordinator_argv(
+            let mut argv = setup::coordinator_argv(
                 program,
                 &dir,
                 prompt,
@@ -196,15 +203,19 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             if let Fit::Warned(why) = coordinates(program) {
                 eprintln!("warning: {why}");
             }
+            if asks {
+                // What was asked is what starts: the same file, by its full path.
+                let file = found(program, &Default::default(), None);
+                let own = before_prompt(own_args(&argv, false));
+                let (at, env) = (works_in.to_string_lossy(), Default::default());
+                let more = proved(program, file.clone(), own, &at, &env, &[]).await?;
+                let end = own.len() + 1;
+                argv.splice(end..end, more);
+                if let Some(file) = file {
+                    argv[0] = file.to_string_lossy().into_owned();
+                }
+            }
             let own = own_args(&argv, pane.is_some());
-            proved(
-                program,
-                before_prompt(own),
-                &works_in.to_string_lossy(),
-                &Default::default(),
-                &[],
-            )
-            .await?;
             if crate::fleet_config::registered(&dir)?.is_empty() {
                 eprintln!(
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
@@ -1770,8 +1781,8 @@ mod tests {
             let (own, kept) = start("claude");
             assert_eq!(own[..2], ["--name", COORDINATOR]);
             assert_eq!(kept, own);
-            assert!(start("omp").1.is_empty());
             if pane.is_none() {
+                assert!(start("omp").1.is_empty());
                 let (own, kept) = start("codex");
                 assert_eq!(kept, crate::program::codex_guard_args());
                 assert_eq!(kept[..], own[..own.len() - 2]);

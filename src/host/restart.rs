@@ -481,12 +481,15 @@ impl Host {
         })
     }
 
-    /// What the program must say before it is started again: it may be another version by now.
-    async fn restart_asked(&self, plan: &Plan) -> Result<(), Stop> {
+    /// What the program must say before it is started again, since it may be another version by now,
+    /// and the arguments that version needs beside the plan's.
+    async fn restart_asked(&self, agent: &str, plan: &Plan) -> Result<Vec<String>, Stop> {
         let Plan {
             kind, args, cwd, ..
         } = plan;
-        crate::program::start::proved(kind, args, cwd, &plan.env, &plan.unset)
+        let bin = crate::tmpdir::bin(agent);
+        let program = crate::program::start::found(kind, &plan.env, bin.as_deref());
+        crate::program::start::proved(kind, program, args, cwd, &plan.env, &plan.unset)
             .await
             .map_err(|e| Stop::Refuse(format!("{e:#}. Nothing was closed")))
     }
@@ -537,13 +540,13 @@ impl Host {
         }
         // What can never work is said at once, not after the wait.
         let plan = self.restart_plan(agent, pane, &mcp).await?;
-        self.restart_asked(&plan).await?;
+        self.restart_asked(agent, &plan).await?;
         let deadline = tokio::time::Instant::now() + WAITS.idle;
         let (plan, _busy) = loop {
             let got = self.restart_agent(pane).await?;
             if resting(&got) {
                 // Again: the wait may have been long. Before the typing lock, never under it.
-                self.restart_asked(&plan).await?;
+                let more = self.restart_asked(agent, &plan).await?;
                 let Some(_typing) = self.typing_lock().await else {
                     return refuse("another program is typing into a pane; nothing was sent");
                 };
@@ -552,7 +555,8 @@ impl Host {
                     let Some(busy) = self.busy_guard(format!("restart of {agent}")) else {
                         return Err(Stop::Later);
                     };
-                    let plan = self.restart_plan(agent, pane, &mcp).await?;
+                    let mut plan = self.restart_plan(agent, pane, &mcp).await?;
+                    plan.args.extend(more);
                     self.restart_screen(pane, &plan.kind).await?;
                     // Before `/exit`, so a failed write leaves the agent as it is; claude reads
                     // the file only as it starts.
@@ -774,13 +778,6 @@ impl Host {
 
 /// The `kind` processes in the foreground of a pane's `process_info`, with the arguments each
 /// was given, the group's leader first.
-/// A process's variables, as `platform::environ` reads them.
-fn variables(environ: &[u8]) -> BTreeMap<String, String> {
-    let text = String::from_utf8_lossy(environ);
-    let pairs = text.split('\0').filter_map(|v| v.split_once('='));
-    pairs.map(|(k, v)| (k.into(), v.into())).collect()
-}
-
 pub(super) fn procs_of(info: &Value, kind: &str) -> Vec<(Value, Vec<String>)> {
     let mut procs: Vec<(Value, Vec<String>)> = info["foreground_processes"]
         .as_array()
@@ -794,6 +791,13 @@ pub(super) fn procs_of(info: &Value, kind: &str) -> Vec<(Value, Vec<String>)> {
         .collect();
     procs.sort_by_key(|(p, _)| p["pid"] != info["foreground_process_group_id"]);
     procs
+}
+
+/// A process's variables, as `platform::environ` reads them.
+fn variables(environ: &[u8]) -> BTreeMap<String, String> {
+    let text = String::from_utf8_lossy(environ);
+    let pairs = text.split('\0').filter_map(|v| v.split_once('='));
+    pairs.map(|(k, v)| (k.into(), v.into())).collect()
 }
 
 /// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
@@ -3031,6 +3035,15 @@ mod tests {
         let none = json!({ "id": 2, "result": { "data": [] } });
         for (args, said, done) in [
             (guard.clone(), None, true),
+            (
+                guard
+                    .iter()
+                    .cloned()
+                    .chain(["--no-daemon".into()])
+                    .collect(),
+                None,
+                true,
+            ),
             (guard, Some(none.clone()), false),
             (
                 vec!["--model".to_string(), "x".to_string()],
@@ -3048,7 +3061,13 @@ mod tests {
             let fake = f.fake.lock().unwrap();
             if done {
                 assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
-                assert_eq!(args_of(&fake.starts[0])[2..], args[..]);
+                // One from before the switch gets it now; one with no guard stays as it was.
+                let started = args_of(&fake.starts[0])[2..].to_vec();
+                let mut want = args.clone();
+                if args.len() == 4 {
+                    want.push("--no-daemon".into());
+                }
+                assert_eq!(started, want);
             } else {
                 assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
                 assert!(

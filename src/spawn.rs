@@ -1102,9 +1102,21 @@ async fn run_spawn(
         }
         _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
-    // Last, with every argument it will have.
+    // Last, with every argument it will have. The file that answers is the one the pane starts.
     let (env, unset) = (&prof.env, &prof.unset_env);
-    crate::program::start::proved(&prof.kind, &prof.args, &wt, env, unset).await?;
+    let mut program = crate::program::start::found(&prof.kind, env, None);
+    if let Some(p) = Program::of(&prof.kind).filter(|p| shell && p.start.proof.is_some())
+        && let Some(file) = &program
+    {
+        let bin = crate::tmpdir::bin(&r.agent);
+        let bin = bin.with_context(|| format!("{}: no folder for its link", prof.kind))?;
+        let pane = made.pane.as_deref().unwrap_or_default();
+        starts_file(&host.cfg.mux, pane, &r.name, p.process, file, &bin).await?;
+        program = Some(bin.join(p.process));
+    }
+    let more =
+        crate::program::start::proved(&prof.kind, program, &prof.args, &wt, env, unset).await?;
+    prof.args.extend(more);
     let pane = made.pane.as_deref().unwrap_or_default();
     // A coordinator or a lead (#1538), whichever brief file it was rendered from.
     let brief = match r.level {
@@ -3365,27 +3377,8 @@ async fn grok_prepare(
     )
     .await
     .context("grok HOME export")?;
-    // The pane has a `PATH` of its own: it must start the file that was checked, not the first
-    // `grok` it finds.
-    let bin = scratch.join("bin");
-    let link = bin.join(crate::kill::GROK);
-    std::fs::create_dir_all(&bin).context("grok: make the agent's bin")?;
-    if let Err(e) = std::fs::remove_file(&link)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e).context("grok: replace the link");
-    }
-    std::os::unix::fs::symlink(program, &link).context("grok: link the checked program")?;
-    pane_run_confirmed(
-        &host.cfg.mux,
-        pane,
-        &r.name,
-        "grok PATH export",
-        &path_first_line(&bin),
-        &resolves_guard(crate::kill::GROK, &link),
-    )
-    .await
-    .context("grok PATH export")
+    let (mux, bin) = (&host.cfg.mux, scratch.join("bin"));
+    starts_file(mux, pane, &r.name, crate::kill::GROK, program, &bin).await
 }
 
 #[cfg(test)]
@@ -3535,6 +3528,7 @@ pub(crate) mod tests {
     }
 
     use super::*;
+    use crate::pane_setup::{path_first_line, resolves_guard};
     use crate::program::{cursor::CURSOR_LOGIN_CAUSE, grok::GROK_SIGNIN_CAUSE};
     use crate::retire::run_retire;
     use std::collections::BTreeMap;
@@ -7745,11 +7739,16 @@ profile = "devin"
         assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
         // The codex on the profile's PATH is the one that starts, so it is the one asked.
         let elsewhere = tempfile::tempdir().unwrap();
-        let old = "#!/bin/sh\nread a; read b; read c\necho '{\"id\":2,\"result\":{\"data\":[]}}'\n";
+        let old = "#!/bin/sh\n[ $1 = --help ] && echo ' --no-daemon' && exit\nread a; read b; read c\n\
+                   echo '{\"id\":2,\"result\":{\"data\":[]}}'\n";
         crate::write_script(&elsewhere.path().join("codex"), old);
         let path = format!("env = {{ PATH = {:?} }}", elsewhere.path());
         let (e, started) = guarded_codex("", &path).await;
         assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
+        let none = "#!/bin/sh\n[ $1 = --version ] && echo codex-cli 0.155.0\n";
+        crate::write_script(&elsewhere.path().join("codex"), none);
+        let (e, started) = guarded_codex("", &path).await;
+        assert!(!started && e.as_ref().unwrap().contains("0.155.0"), "{e:?}");
         let (e, started) = guarded_codex("", "args = [\"--profile\", \"work\"]").await;
         assert!(
             !started && e.as_ref().unwrap().contains("--profile"),

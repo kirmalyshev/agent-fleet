@@ -383,9 +383,11 @@ impl Host {
         {
             return Outcome::NotTyped(why);
         }
-        let plan = start.plan();
-        if let Err(Stop::Fail(why) | Stop::Refuse(why)) = self.restart_asked(&plan).await {
-            return Outcome::NotTyped(why);
+        let mut plan = start.plan();
+        match self.restart_asked(agent, &plan).await {
+            Ok(more) => plan.args.extend(more),
+            Err(Stop::Fail(why) | Stop::Refuse(why)) => return Outcome::NotTyped(why),
+            Err(Stop::Later) => {}
         }
         // Again, right before the line: the setup takes seconds, and the multiplexer or a
         // person may have started the program meanwhile.
@@ -607,7 +609,7 @@ impl Host {
         let (start, plan, shell, _busy, _permit) = loop {
             if resting(&self.restart_agent(pane).await?) {
                 let plan = self.right_proof(agent, pane).await?.plan();
-                self.restart_asked(&plan).await?;
+                let more = self.restart_asked(agent, &plan).await?;
                 // Before the typing lock, never while holding it.
                 let Ok(permit) = permits.clone().acquire_owned().await else {
                     return refuse("no turn to start it");
@@ -629,7 +631,8 @@ impl Host {
                     if let Err(e) = crate::lean::refresh_status_line(&start.settings) {
                         eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
                     }
-                    let plan = start.plan();
+                    let mut plan = start.plan();
+                    plan.args.extend(more);
                     self.restart_exit(id, agent, pane, &plan).await?;
                     break (start, plan, shell, busy, permit);
                 }

@@ -126,6 +126,56 @@ pub(crate) fn resolves_guard(name: &str, file: &Path) -> String {
     )
 }
 
+/// Makes `word` start `file` in the pane, and no other program of that name: the pane has a `PATH`
+/// and start-up files of its own. `file` is linked as it was found in `bin`, the agent's own
+/// folder, which goes first on that `PATH`; the pane's shell then proves the word. The proof fails
+/// with what the word means there. Call it after every other setup line.
+pub(crate) async fn starts_file(
+    sock: &Mux,
+    pane: &str,
+    agent: &str,
+    word: &str,
+    file: &Path,
+    bin: &Path,
+) -> Result<()> {
+    let link = bin.join(word);
+    std::fs::create_dir_all(bin).with_context(|| format!("make {}", bin.display()))?;
+    if let Err(e) = std::fs::remove_file(&link)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e).with_context(|| format!("replace {}", link.display()));
+    }
+    std::os::unix::fs::symlink(file, &link).with_context(|| format!("link {}", file.display()))?;
+    let use_ = format!("{word} PATH export");
+    let (setup, guard) = (path_first_line(bin), resolves_guard(word, &link));
+    let Err(e) = pane_run_confirmed(sock, pane, agent, &use_, &setup, &guard).await else {
+        return Ok(());
+    };
+    let said = bin.join(format!(".{word}-means"));
+    let _ = std::fs::remove_file(&said);
+    let ask = format!(
+        "{{ type {word} 2>&1 || :; }} > {}",
+        crate::cmdline::sh_quote(&said.to_string_lossy())
+    );
+    let asked = async {
+        pane_interrupt(sock, pane, agent).await?;
+        pane_run_confirmed(sock, pane, agent, &format!("what {word} is"), &ask, "").await
+    };
+    let means = asked.await.is_ok().then(|| std::fs::read_to_string(&said));
+    let means = means.and_then(Result::ok).unwrap_or_default();
+    let _ = std::fs::remove_file(&said);
+    Err(match means.lines().next().map(str::trim) {
+        Some(line) if !line.is_empty() && !line.contains(&*link.to_string_lossy()) => anyhow!(
+            "`{word}` in the pane's shell is not the program that was checked ({}). There it \
+             means: {}. A start-up file of that shell sets it: take it out there, or leave it \
+             out where the shell is not a person's own",
+            file.display(),
+            line.chars().take(200).collect::<String>()
+        ),
+        _ => e,
+    })
+}
+
 /// Compares what `command` prints, as hex, with `said`; see [`env_arithmetic_guard`].
 pub(crate) fn output_guard(command: &str, said: &str) -> String {
     let expr = crate::platform::FACTS.expr;
@@ -419,6 +469,92 @@ pub fn cargo_debuginfo_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pane with a real shell in it, which has run `startup`.
+    fn pane(dir: &Path, startup: &str) -> Mux {
+        use std::io::{Read, Write};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut shell = std::process::Command::new("/bin/sh")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut keys = shell.stdin.take().unwrap();
+        let mut out = shell.stdout.take().unwrap();
+        writeln!(keys, "{startup}").unwrap();
+        let screen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let shown = screen.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                shown.lock().unwrap().push_str(&text);
+            }
+            let _ = shell.wait();
+        });
+        let sock = dir.join("s");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let call: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let mut answer = serde_json::json!({ "id": call["id"], "result": {} });
+                    if let Some(text) = call["params"]["text"].as_str() {
+                        // An error in the sum ends a shell that has no terminal, so each line is
+                        // tried in one of its own first.
+                        writeln!(keys, "( {text} ) > /dev/null 2>&1 && {{ {text}\n}}").unwrap();
+                    }
+                    if let Some(want) = call["params"]["match"]["value"].as_str() {
+                        let until = std::time::Instant::now() + Duration::from_millis(300);
+                        while !screen.lock().unwrap().contains(want) {
+                            if std::time::Instant::now() > until {
+                                answer = serde_json::json!({ "id": call["id"],
+                                    "error": { "code": "timeout", "message": "timeout" } });
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                }
+            }
+        });
+        Mux::herdr(sock)
+    }
+
+    /// In a real shell: another program of the name on its `PATH` gives way to the checked one; a
+    /// function of a start-up file does not, and the refusal says so.
+    #[tokio::test]
+    async fn a_word_starts_the_checked_file_or_the_refusal_says_what_it_is() {
+        let d = tempfile::tempdir().unwrap();
+        let (bin, other) = (d.path().join("a bin"), d.path().join("other"));
+        std::fs::create_dir(&other).unwrap();
+        crate::write_script(&other.join("codex"), "#!/bin/sh\n");
+        // As it was found, a link itself: an update swaps what lies behind it.
+        let file = d.path().join("found");
+        std::os::unix::fs::symlink(other.join("codex"), &file).unwrap();
+        let first = format!("PATH='{}':\"$PATH\"", other.display());
+        for (startup, means) in [
+            (first.clone(), None),
+            (format!("{first}; codex() {{ :; }}"), Some("function")),
+        ] {
+            let _ = std::fs::remove_file(d.path().join("s"));
+            let mux = pane(d.path(), &startup);
+            let done = starts_file(&mux, "w:1", "cx-1", "codex", &file, &bin).await;
+            let Some(means) = means else {
+                done.unwrap();
+                assert_eq!(std::fs::read_link(bin.join("codex")).unwrap(), file);
+                continue;
+            };
+            let why = done.unwrap_err().to_string();
+            for said in [means, "start-up file", &*file.to_string_lossy()] {
+                assert!(why.contains(said), "{said}: {why}");
+            }
+        }
+    }
 
     /// #2481: macOS asks this program by its full path for the shell's own pid; Linux asks
     /// `nice`, as before.

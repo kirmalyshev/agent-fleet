@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::fleet_config::{
     MuxKind, coordinator_config, coordinator_model, coordinator_rules, registered, repos_of,
 };
+pub(crate) use crate::program::start::on;
 use crate::program::start::{At, Coordinator, Fit, Guard, coordinates, coordinator_args};
 use crate::program::{self, Offer, Program};
 use anyhow::{Context, Result, bail};
@@ -31,14 +32,6 @@ fn version_of(program: &Path) -> std::process::Command {
         .stdin(std::process::Stdio::null())
         .env("GROK_DISABLE_AUTOUPDATER", "1");
     c
-}
-
-/// `path`'s `name`, the one a shell would start.
-pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
 }
 
 /// A program the fleet needs that this machine lacks, or a `gh` that cannot do its work: its
@@ -1074,10 +1067,6 @@ pub fn coordinator_argv(
         bail!("{why}");
     }
     let p = Program::of(program).context("a program that coordinates is known")?;
-    // The pane's shell has an environment of its own: it asks there itself (`coordinator_pane`).
-    if pane.is_some() && p.start.proof.is_some() {
-        bail!("coordinator {program}: a pane starts it by its own shell");
-    }
     let file = |prompt| write_prompt(cfg_dir, PROMPT_FILE, &with_rules(cfg_dir, prompt)?);
     let (args, by_path) = match p.start.coordinator {
         Coordinator::PromptFile => {
@@ -1089,7 +1078,11 @@ pub fn coordinator_argv(
                 &lean_args(cfg_dir)?,
             ));
         }
-        Coordinator::Args(args) => (args, pane.is_some()),
+        // One whose guard is asked about starts in a pane by `coordinator_pane`.
+        _ if pane.is_some() => {
+            bail!("coordinator {program}: --pane is not supported; run it in the current terminal")
+        }
+        Coordinator::Args(args) => (args, false),
         Coordinator::ByPath(args) => (args, true),
     };
     if !by_path && prompt.len() >= ARG_STRLEN_MAX {
@@ -1098,10 +1091,7 @@ pub fn coordinator_argv(
             prompt.len()
         );
     }
-    let mut argv = match pane {
-        Some((pane, name)) => herdr_start(program, pane, name),
-        None => vec![executable(program).to_string()],
-    };
+    let mut argv = vec![executable(program).to_string()];
     if let Guard::OnStart(Some(guard)) = p.start.guard {
         argv.extend(guard(&At {
             tree: &folder.to_string_lossy(),
@@ -1117,18 +1107,7 @@ pub fn coordinator_argv(
         true => read_first(&file(prompt)?),
         false => prompt,
     };
-    let filled = coordinator_args(args, &prompt, COORDINATOR_OPENING);
-    // herdr types the command into a shell, and refuses an argument of more than one line.
-    argv.extend(filled.into_iter().map(|a| {
-        match pane {
-            Some(_) => a
-                .split('\n')
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
-            None => a,
-        }
-    }));
+    argv.extend(coordinator_args(args, &prompt, COORDINATOR_OPENING));
     Ok(argv)
 }
 
@@ -2289,38 +2268,10 @@ digest_sec = 0
         );
         assert!(last[1].ends_with(COORDINATOR_OPENING), "{last:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "P\nQ\n\nRULES");
-        // In a pane it would be asked about outside the shell that starts it.
-        let pane = Some(("p1", "coordinator"));
-        assert!(coordinator_argv("codex", d.path(), "P".into(), pane, d.path()).is_err());
-    }
-
-    /// herdr types one line into the pane, so the prompt goes there by its file's name.
-    #[test]
-    fn a_program_that_takes_its_prompt_as_an_argument_starts_in_a_pane_too() {
-        let d = tempfile::tempdir().unwrap();
-        let at = Some(("p1", "coordinator"));
-        let huge = "x\n".repeat(128 * 1024);
-        for (program, flag) in [("omp", Some("--append-system-prompt")), ("cursor", None)] {
-            let got = coordinator_argv(program, d.path(), huge.clone(), at, d.path()).unwrap();
-            assert_eq!(
-                got[..9].join(" "),
-                format!("herdr agent start coordinator --kind {program} --pane p1 --")
-            );
-            assert_eq!(
-                got.get(9)
-                    .map(String::as_str)
-                    .filter(|a| a.starts_with("--")),
-                flag
-            );
-            assert!(
-                got.iter().all(|a| !a.contains('\n') && a.len() < 4096),
-                "{got:?}"
-            );
-            assert!(
-                got.last().unwrap().ends_with(COORDINATOR_OPENING),
-                "{got:?}"
-            );
-            assert!(got.concat().contains(PROMPT_FILE), "{got:?}");
+        for other in ["codex", "omp", "cursor"] {
+            let pane = Some(("p1", "coordinator"));
+            let e = coordinator_argv(other, d.path(), "P".into(), pane, d.path()).unwrap_err();
+            assert!(e.to_string().contains("--pane is not supported"), "{e}");
         }
     }
 

@@ -2,9 +2,9 @@
 //! person's config. Codex is asked before the start whether it takes the guard; any answer but a
 //! plain yes keeps it from starting, since it would skip the guard and run on.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -39,17 +39,43 @@ pub(super) fn start(at: &At<'_>) -> Result<Vec<String>> {
     Ok(args(&command(&crate::tree_hook::guard_program()?)))
 }
 
-/// Codex's own word that it runs the guard `start`'s arguments hold. One that has none is an
-/// agent from before the guard, or one on T3 Code.
-pub(super) fn proof(start: &Final) -> Result<()> {
+/// Codex's own word that it runs the guard `start`'s arguments hold, and what the start needs
+/// beside them. One that has no guard is an agent from before it, or one on T3 Code.
+pub(super) fn proof(start: &Final) -> Result<Vec<String>> {
     let [hook, _] = GUARD;
     let Some(ours) = start.args.iter().find(|a| a.starts_with(hook)) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let ours: toml::Table = toml::from_str(ours).context("read the guard's argument")?;
     let command = ours["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str();
     let command = command.context("the guard's argument names no command")?;
-    taken(&ask(start, ASKED)?, command)
+    file(start)?;
+    let more = alone(start)?;
+    taken(&ask(start, ASKED)?, command)?;
+    Ok(more)
+}
+
+/// Keeps codex's screen off a server of its own that runs in the background: the hooks would be
+/// that server's, not those of this start.
+const ALONE: &str = "--no-daemon";
+
+/// `ALONE`, unless the start has it. Whether this codex knows the switch is read in its own help,
+/// never told by a version: one that does not name it is not started.
+fn alone(start: &Final) -> Result<Vec<String>> {
+    let help = words(start, "--help").unwrap_or_default();
+    let names = |w: &str| w.trim_end_matches(',') == ALONE;
+    if !help.split_whitespace().any(names) {
+        let version = words(start, "--version").ok();
+        let version = version.as_deref().and_then(|v| v.split_whitespace().last());
+        bail!(
+            "this codex (version {}) does not name {ALONE} in its help, so the fleet's guard is \
+             not certain to run in it, and it is not started. An agent needs a codex with \
+             {ALONE}, 0.156 or newer: run `codex update`",
+            version.unwrap_or("unknown")
+        );
+    }
+    let has = start.args.iter().any(|a| a == ALONE);
+    Ok(if has { Vec::new() } else { vec![ALONE.into()] })
 }
 
 /// Codex's switches that touch no hook: with a value, and without.
@@ -170,7 +196,7 @@ fn taken(answer: &Value, command: &str) -> Result<()> {
         let why: String = why.chars().take(120).collect();
         format!(
             "codex does not say which hooks it runs ({why}), so it is not started without the \
-             guard: 0.130 was seen to, update an older one"
+             guard: run `codex update`"
         )
     })?;
     let mut hooks = folders
@@ -195,20 +221,30 @@ fn taken(answer: &Value, command: &str) -> Result<()> {
     Ok(())
 }
 
-/// Asks the codex the pane will start, as it will start, for its hooks. No model runs.
-fn ask(start: &Final, limit: Duration) -> Result<Value> {
+/// The codex the pane will start.
+fn file(start: &Final) -> Result<&Path> {
+    let program = start.program.as_deref();
+    let program = program.context("codex is not found on the PATH it would be started with")?;
+    if !program.exists() {
+        let to = std::fs::read_link(program).unwrap_or_else(|_| program.into());
+        bail!(
+            "the agent's codex was {}, and there is none any more: install codex there again, or \
+             start a new agent in this one's place",
+            to.display()
+        );
+    }
+    Ok(program)
+}
+
+/// The codex the pane will start, in its folder and environment, with `args`.
+fn child(start: &Final, args: &[String]) -> Result<Child> {
     use std::os::unix::process::CommandExt;
-    let program = std::env::split_paths(&start.path)
-        .map(|d| d.join(super::CODEX.process))
-        .find(|p| p.is_file())
-        .context("codex is not found on the PATH it would be started with")?;
-    let mut codex = Command::new(program);
+    let mut codex = Command::new(file(start)?);
     for name in &start.unset {
         codex.env_remove(name);
     }
-    let mut child = codex
-        .args(carried(&start.args)?)
-        .arg("app-server")
+    codex
+        .args(args)
         .envs(&start.env)
         .current_dir(&start.folder)
         .stdin(Stdio::piped())
@@ -217,7 +253,52 @@ fn ask(start: &Final, limit: Duration) -> Result<Value> {
         // npm's codex is a wrapper: a hung one is ended with its child.
         .process_group(0)
         .spawn()
-        .context("ask codex for its hooks")?;
+        .context("ask codex before its start")
+}
+
+/// Waits a moment for `child`, whose input has ended; a hung one is ended.
+fn end(mut child: Child) {
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        // SAFETY: kill(2) only sends a signal, to the group this child was started as the leader of.
+        // lint-allow(proof): that group alone: just above the child was neither over nor reaped,
+        // so its number is still its own.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+    }
+}
+
+/// What codex prints for `switch`, which starts no screen, no server and no model.
+fn words(start: &Final, switch: &str) -> Result<String> {
+    let mut child = child(start, &[switch.to_string()])?;
+    drop(child.stdin.take());
+    let mut from = child.stdout.take().context("codex's output")?;
+    let (said, hear) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let read = from.read_to_end(&mut text);
+        let _ = said.send(read.map(|_| String::from_utf8_lossy(&text).trim().to_string()));
+    });
+    let answer = hear.recv_timeout(ASKED);
+    end(child);
+    answer
+        .ok()
+        .and_then(Result::ok)
+        .filter(|text| !text.is_empty())
+        .with_context(|| {
+            format!("codex did not say `{switch}`, so it is not started without the guard")
+        })
+}
+
+/// Asks codex as it will start for its hooks. No model runs. The question is a server of its own:
+/// it joins none in the background.
+fn ask(start: &Final, limit: Duration) -> Result<Value> {
+    let mut args = carried(&start.args)?;
+    args.push("app-server".into());
+    let mut child = child(start, &args)?;
     let mut to = child.stdin.take().context("codex's input")?;
     let from = child.stdout.take().context("codex's output")?;
     let (said, hear) = std::sync::mpsc::channel();
@@ -242,19 +323,9 @@ fn ask(start: &Final, limit: Duration) -> Result<Value> {
     // One that ends at once has read nothing: what it did not say is the error.
     let _ = asked.iter().try_for_each(|m| writeln!(to, "{m}"));
     let answer = hear.recv_timeout(limit);
-    // Its input ends, and so does it; a hung one is ended.
+    // Its input ends, and so does it.
     drop(to);
-    let until = std::time::Instant::now() + Duration::from_secs(2);
-    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if matches!(child.try_wait(), Ok(None)) {
-        // SAFETY: kill(2) only sends a signal, to the group this child was started as the leader of.
-        // lint-allow(proof): that group alone: just above the child was neither over nor reaped,
-        // so its number is still its own.
-        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-        let _ = child.wait();
-    }
+    end(child);
     answer.context("codex did not say which hooks it runs, so it is not started without the guard")
 }
 
@@ -268,6 +339,12 @@ pub(crate) fn test_args() -> Vec<String> {
 /// the repository's there switches hooks off.
 #[cfg(test)]
 pub(crate) fn stand_in(answer: Option<Value>) {
+    stand_in_of(answer, "0.161.0", true);
+}
+
+/// [`stand_in`] of a `version`, which knows `ALONE` or does not.
+#[cfg(test)]
+fn stand_in_of(answer: Option<Value>, version: &str, knows: bool) {
     let ours = command(&crate::tree_hook::guard_program().unwrap());
     let answer = answer.unwrap_or_else(|| tests::list(&ours, true, "trusted"));
     let bin = crate::tmpdir::base().unwrap().join("bin");
@@ -275,9 +352,12 @@ pub(crate) fn stand_in(answer: Option<Value>) {
     let answer = crate::cmdline::sh_quote(&answer.to_string());
     let (asked, body) = (bin.join("codex.args"), bin.join("codex"));
     let asked = asked.display();
+    let switch = if knows { "      --no-daemon" } else { "" };
     let off = r#"echo '{"id":2,"result":{"data":[{"cwd":"/w","hooks":[]}]}}'"#;
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{asked}'\nread a; read b; read c\n\
+        "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'codex-cli {version}'; exit; }}\n\
+         [ \"$1\" = --help ] && {{ echo '  -m, --model <MODEL>'; echo '{switch}'; exit; }}\n\
+         printf '%s\\n' \"$@\" > '{asked}'\nread a; read b; read c\n\
          echo '{{\"id\":1,\"result\":{{}}}}'\n\
          case \"$*\" in *'projects={{'*) grep -qs 'hooks = false' .codex/config.toml && {{ {off}; cat > /dev/null; exit; }};; esac\n\
          printf '%s\\n' {answer}\ncat > /dev/null\n"
@@ -288,6 +368,7 @@ pub(crate) fn stand_in(answer: Option<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::start::on;
 
     pub(super) fn list(command: &str, enabled: bool, trust: &str) -> Value {
         // A hook of the person's beside it.
@@ -323,7 +404,7 @@ mod tests {
         stand_in(answer);
         let mut args = words(profile);
         args.extend(start(&at(&args, true))?);
-        proof(&made(&args))?;
+        args.extend(proof(&made(&args))?);
         Ok(args)
     }
 
@@ -333,7 +414,7 @@ mod tests {
             folder: "/".into(),
             env: Default::default(),
             unset: Vec::new(),
-            path: bin().into(),
+            program: on(bin().as_os_str(), "codex"),
         }
     }
 
@@ -373,7 +454,11 @@ mod tests {
             "-cb=1",
         ];
         let got = started(None, &all).unwrap();
-        assert_eq!(got[all.len()..], args(&ours));
+        let (guard, more) = got[all.len()..].split_at(4);
+        assert_eq!(
+            (guard, more),
+            (args(&ours).as_slice(), &words(&[ALONE])[..])
+        );
         let asked = std::fs::read_to_string(bin().join("codex.args")).unwrap();
         let mut want = words(&["-c", "projects={}", "--disable", "hooks", "-cb=1"]);
         want.extend(args(&ours));
@@ -392,7 +477,7 @@ mod tests {
                 "does not run the fleet's guard",
             ),
             (off, "does not run the fleet's guard"),
-            (old, "update an older one"),
+            (old, "run `codex update`"),
         ] {
             let e = started(Some(answer), &[]).unwrap_err().to_string();
             assert!(e.contains(why), "{e}");
@@ -405,13 +490,26 @@ mod tests {
         let e = proof(&given).unwrap_err().to_string();
         assert!(e.contains("not found"), "{e}");
         std::fs::create_dir_all(bin()).unwrap();
-        crate::write_script(&bin().join("codex"), "#!/bin/sh\nexit 1\n");
+        given.program = Some(bin().join("codex"));
+        // No help, a strange one, and no answer to the question after it.
+        for (silent, why) in [
+            ("exit 1", "version unknown"),
+            ("echo x--no-daemon", "0.156 or newer"),
+            ("[ \"$1\" = --help ] && echo ' --no-daemon'", "did not say"),
+        ] {
+            crate::write_script(
+                &bin().join("codex"),
+                &format!("#!/bin/sh\n{silent}\nexit 0\n"),
+            );
+            let e = proof(&given).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
+        // An update took away what the agent's link leads to.
+        let link = bin().join("link");
+        std::os::unix::fs::symlink("/nonexistent/codex", &link).unwrap();
+        given.program = Some(link);
         let e = proof(&given).unwrap_err().to_string();
-        assert!(e.contains("did not say"), "{e}");
-        // The one on the start's own PATH is asked, no other.
-        given.path = "/nonexistent".into();
-        let e = proof(&given).unwrap_err().to_string();
-        assert!(e.contains("not found"), "{e}");
+        assert!(e.contains("/nonexistent/codex, and there is none"), "{e}");
     }
 
     /// npm's codex is a wrapper around the program.
@@ -442,6 +540,67 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(gone());
+    }
+
+    /// The switch is given once, and a codex that does not name it in its help is not started,
+    /// whatever its version.
+    #[test]
+    fn codex_is_kept_off_a_server_in_the_background_or_not_started() {
+        let more = |version: &str, knows: bool, profile: &[&str]| {
+            stand_in_of(None, version, knows);
+            let mut given = made(&self::words(profile));
+            given.args.extend(start(&at(&given.args, true)).unwrap());
+            proof(&given).map_err(|e| e.to_string())
+        };
+        assert_eq!(more("0.161.0", true, &[]), Ok(self::words(&[ALONE])));
+        assert_eq!(more("0.161.0", true, &[ALONE]), Ok(Vec::new()));
+        for (version, named) in [
+            ("0.155.0", "0.155.0"),
+            ("0.999.0", "0.999.0"),
+            ("", "codex-cli"),
+        ] {
+            for profile in [&[][..], &[ALONE]] {
+                let e = more(version, false, profile).unwrap_err();
+                for said in [named, "0.156 or newer", "`codex update`"] {
+                    assert!(e.contains(said), "{said}: {e}");
+                }
+            }
+        }
+    }
+
+    /// A version manager's shim puts the folder of the version it picked before the agent's link,
+    /// and the running codex has that `PATH`. What starts again is the link.
+    #[test]
+    fn a_wrapper_that_changes_path_does_not_change_who_is_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let (own, inner) = (d.path().join("own"), d.path().join("inner"));
+        for dir in [&own, &inner] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        // What the running codex has, as a restart reads it.
+        let has = d.path().join("has");
+        let running = format!("#!/bin/sh\necho \"$PATH\" > '{}'\n", has.display());
+        crate::write_script(&inner.join("codex"), &running);
+        let wrapper = d.path().join("wrapper");
+        let script = format!(
+            "#!/bin/sh\nPATH='{}':\"$PATH\" exec codex\n",
+            inner.display()
+        );
+        crate::write_script(&wrapper, &script);
+        let link = own.join("codex");
+        std::os::unix::fs::symlink(&wrapper, &link).unwrap();
+        let path = format!("{}:/usr/bin:/bin", own.display());
+        let run = Command::new(&link).env("PATH", path).status().unwrap();
+        assert!(run.success());
+        let path = std::fs::read_to_string(has).unwrap().trim().to_string();
+        assert!(path.starts_with(&*inner.to_string_lossy()), "{path}");
+        let env = [("PATH".to_string(), path)].into();
+        let found = |bin| crate::program::start::found("codex", &env, bin);
+        assert_eq!(found(Some(&*own)), Some(link));
+        // An agent from before the link: the first on its PATH.
+        assert_eq!(found(None), Some(inner.join("codex")));
+        let other = d.path().join("other");
+        assert_eq!(found(Some(&*other)), Some(inner.join("codex")));
     }
 
     /// T3 Code starts codex with a model alone: no guard is claimed there. Nor is one for an

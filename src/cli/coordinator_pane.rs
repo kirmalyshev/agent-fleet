@@ -1,15 +1,20 @@
 //! `agent-fleet coordinator <program> --pane` for a program that is asked about its guard before the
 //! start (#3246). The question and the start must see one environment, and nobody outside a shell
 //! can read what its start-up files set. So the pane's own shell runs the command, which asks and
-//! then becomes the program; here it is typed and waited for.
+//! then becomes the program; here it is typed and waited for. First the program's word is made to
+//! mean one file in that shell, as at a spawn (`starts_file`): that file is asked and started, and a
+//! restart, which types the word, starts it again.
 
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::mux::{Mux, herdr_call};
+use crate::pane_setup::starts_file;
 use crate::pane_shell::{not_started, pane_input};
+use crate::program::Program;
 
 pub(super) struct Wait {
     pub between: Duration,
@@ -50,12 +55,14 @@ fn shows(info: &Value, kind: &str) -> Shows {
 }
 
 /// Types `line`, which starts a `kind`, at the prompt of `pane`, waits for it and names it `name`.
+/// `file` is the program, linked in the agent's own folder `bin`.
 pub(super) async fn start(
     mux: &Mux,
     pane: &str,
     kind: &str,
     line: &str,
     name: &str,
+    (file, bin): (&Path, &Path),
     wait: &Wait,
 ) -> Result<()> {
     let look = async || {
@@ -65,6 +72,8 @@ pub(super) async fn start(
     if look().await? != Shows::Prompt {
         bail!("{pane} is not at a shell prompt; nothing was typed there");
     }
+    let word = Program::of(kind).map_or(kind, |p| p.process);
+    starts_file(mux, pane, name, word, file, bin).await?;
     pane_input(mux, pane, line)
         .await
         .with_context(|| format!("type `{line}` into {pane}"))?;
@@ -157,7 +166,8 @@ mod tests {
         });
         let mux = Mux::herdr(sock);
         let line = "agent-fleet coordinator codex";
-        let done = start(&mux, "w:1", "codex", line, "coordinator", &QUICK).await;
+        let file = (Path::new("/opt/codex"), &*d.path().join("bin"));
+        let done = start(&mux, "w:1", "codex", line, "coordinator", file, &QUICK).await;
         let calls = calls.lock().unwrap().clone();
         (done, calls)
     }
@@ -172,11 +182,17 @@ mod tests {
             let of = calls.iter().filter(|(m, _)| m == name);
             of.map(|(_, p)| p).collect()
         };
-        assert_eq!(of("pane.send_input").len(), 1);
-        assert_eq!(
-            of("pane.send_input")[0]["text"],
-            "agent-fleet coordinator codex"
+        // The word is proven before the command is typed.
+        let typed: Vec<&str> = of("pane.send_input")
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect();
+        assert_eq!(typed.len(), 2, "{typed:?}");
+        assert!(
+            typed[0].contains("/bin:\"$PATH\"") || typed[0].contains("command -v codex"),
+            "{typed:?}"
         );
+        assert_eq!(typed[1], "agent-fleet coordinator codex");
         assert_eq!(of("agent.rename")[0]["name"], "coordinator");
     }
 
