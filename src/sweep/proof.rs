@@ -1102,7 +1102,15 @@ pub(crate) async fn left(
     for folder in &folders {
         // The temp dir is emptied at the pane's close; a scratchpad elsewhere by the sweep.
         let goes = match Some(folder) == temp.as_ref() {
-            true => "goes",
+            // A folder with a `keep` stays whole (#3235).
+            true => {
+                let at = folder.clone();
+                let keep = tokio::task::spawn_blocking(move || crate::scratch_files::keep_of(&at));
+                match keep.await {
+                    Ok(crate::scratch_files::Keeping::No) => "goes",
+                    _ => "stays",
+                }
+            }
             false => "goes with the sweep",
         };
         lines.push(stays(folder, checkouts, pr_head, until, goes).await);
@@ -1740,6 +1748,34 @@ mod tests {
         for f in ["", ".git", ".git/HEAD", ".git/index", ".git/logs/HEAD"] {
             run("touch", &["-c", "-t", "202001010000"], &clone.join(f));
         }
+    }
+
+    /// #3235: of a scratch folder with a `keep` the retire does not say that it goes.
+    #[tokio::test]
+    async fn a_scratch_folder_with_a_keep_is_said_to_stay() {
+        let f = Fixture::new();
+        put(&f.clone_of("proven").join(".env"), "K=1");
+        let said = async || {
+            let checkouts = std::slice::from_ref(&f.checkout);
+            let temp = Some(f.scratch.clone());
+            let data = f.base.join("data");
+            left(
+                "agent:h/s/dv-1",
+                None,
+                &data,
+                temp,
+                BTreeSet::new(),
+                checkouts,
+                no_pr,
+            )
+            .await
+            .unwrap()
+        };
+        let before = said().await;
+        assert!(before.contains("proven goes:"), "{before}");
+        put(&f.scratch.join("keep"), "");
+        let after = said().await;
+        assert!(after.contains("proven stays:"), "{after}");
     }
 
     #[tokio::test]

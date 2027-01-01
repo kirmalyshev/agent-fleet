@@ -5,6 +5,7 @@
 
 pub mod repos;
 
+use crate::scratch_files::Keeping;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use std::ffi::{CStr, CString, OsStr};
 use std::io::Write as _;
@@ -224,8 +225,31 @@ fn clear(
     or_gone(rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)).map_err(os)
 }
 
-/// `remove`, a failure logged: the caller's step (a retire, a closed pane) is done regardless.
+/// Why a scratch folder stays whole, if it does: a person's `keep`, or what cannot be read,
+/// which may hold one.
+fn whole(keep: Keeping) -> Option<&'static str> {
+    match keep {
+        Keeping::There => Some("it holds a `keep`"),
+        Keeping::NotKnown => Some("not all of it can be looked into for a `keep`"),
+        Keeping::No => None,
+    }
+}
+
+/// `remove`, a failure logged: the caller's step (a retire, a closed pane, a failed spawn) is
+/// done regardless. A folder with a `keep` stays whole (#3235).
 pub fn remove_logged(dir: &Path) {
+    // A link or a missing folder holds none.
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        // Below a locked folder nothing is seen.
+        repos::open_all(dir);
+        if let Some(why) = whole(crate::scratch_files::keep_of(dir)) {
+            eprintln!(
+                "agent-fleet: scratch dir {} kept whole: {why}",
+                dir.display()
+            );
+            return;
+        }
+    }
     match repos::set_aside(
         dir,
         &repos::temp_roots(dir.ancestors().nth(2).unwrap_or(dir)),
@@ -647,6 +671,39 @@ mod tests {
         assert!(!held(&scratch), "the tree is gone");
         retired_tree(id, wt);
         assert!(!scratch.exists());
+    }
+
+    /// #3235: a folder with a `keep`, also one below a locked folder, stays whole; a locked
+    /// folder without one holds nothing back.
+    #[test]
+    fn a_keep_holds_the_whole_scratch_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let none = std::fs::Permissions::from_mode(0);
+        let (kept, plain) = (
+            dir("agent:h/s/keeps").unwrap(),
+            dir("agent:h/s/none").unwrap(),
+        );
+        for d in [&kept, &plain] {
+            std::fs::create_dir_all(d.join("claude-1/s/scratchpad")).unwrap();
+            std::fs::write(d.join("f"), "x").unwrap();
+        }
+        std::fs::write(kept.join("claude-1/keep"), "").unwrap();
+        std::fs::set_permissions(kept.join("claude-1"), none.clone()).unwrap();
+        std::fs::create_dir(plain.join("shut")).unwrap();
+        std::fs::set_permissions(plain.join("shut"), none).unwrap();
+        remove_logged(&kept);
+        remove_logged(&plain);
+        assert!(kept.join("f").is_file() && kept.join("claude-1/keep").is_file());
+        assert!(!plain.exists());
+        remove(&kept).unwrap();
+    }
+
+    /// #3235: what cannot be read keeps the whole folder too.
+    #[test]
+    fn what_may_hold_a_keep_keeps_the_whole_folder() {
+        assert!(whole(Keeping::There).is_some());
+        assert!(whole(Keeping::NotKnown).is_some());
+        assert_eq!(whole(Keeping::No), None);
     }
 
     /// #1482: an empty hold keeps the scratch until the trees the log names are gone, or the
