@@ -8270,7 +8270,10 @@ mod tests {
         std::fs::write(top.join("keep"), "").unwrap();
         std::fs::write(locked.join("claude-1/keep"), "").unwrap();
         let none = std::fs::Permissions::from_mode(0);
-        std::fs::set_permissions(locked.join("claude-1"), none).unwrap();
+        std::fs::set_permissions(locked.join("claude-1"), none.clone()).unwrap();
+        // Its own locked folders are opened first: one alone holds nothing back.
+        std::fs::create_dir(plain.join("shut")).unwrap();
+        std::fs::set_permissions(plain.join("shut"), none).unwrap();
         let retired = [top.clone(), locked.clone(), plain.clone()];
         let cands = floor_candidates(None, None, &retired, &[]);
         let mut rep = Report::default();
@@ -8287,6 +8290,8 @@ mod tests {
         assert!(top.join("f").is_file(), "{rep:?}");
         assert!(locked.join("claude-1/keep").is_file(), "{rep:?}");
         assert!(!plain.exists(), "{rep:?}");
+        let said = format!("{rep:?}");
+        assert!(!said.contains("looked into for a `keep`"), "{said}");
     }
 
     /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
