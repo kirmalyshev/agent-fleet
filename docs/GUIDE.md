@@ -1981,17 +1981,30 @@ and Codex support `--pane`, and only Claude `coordinator rotate`.
 
 **Codex needs full access for it.** Trust of the folder and what codex may do stay your own codex
 settings here. The coordinator runs `agent-fleet` commands that reach herdr and the hub. With codex's
-default rights (no `sandbox_mode` set: read-only) it started and did not get the role. It had the
-role with this in codex's `config.toml`:
+default rights (no `sandbox_mode` set: read-only) it started and did not get the role. Full access is
+what it says: that codex asks you about nothing, and the fleet's guard is what is left.
+
+Give it to the coordinator alone, by a profile of its own in `fleet.toml`:
+
+```toml
+[profiles.codex-coordinator]
+kind = "codex"
+prefix = "cc-"
+args = ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
+```
+
+Then spawn it: `agent-fleet spawn owner/repo --title coordinator --name coordinator --level
+root-coordinator --profile codex-coordinator`.
+
+`agent-fleet coordinator codex` takes its rights from codex's own `config.toml`. It had the role with
+this there, which opens every codex you start, not only the coordinator:
 
 ```toml
 sandbox_mode = "danger-full-access"
 approval_policy = "never"
 ```
 
-That is what it says: codex then asks you about nothing, here and wherever you start it with these
-settings, and the fleet's guard is what is left. Without them its first message has it stop and tell
-you so.
+Without the rights its first message has it stop and tell you so.
 
 **Which program may be it.** Every program the fleet knows, by `agent-fleet spawn … --level
 root-coordinator` and by a handoff of the role. A coordinator works in your own folder, and the

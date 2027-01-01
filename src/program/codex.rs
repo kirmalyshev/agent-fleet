@@ -120,9 +120,11 @@ fn model_words(id: &str) -> Option<String> {
 /// The coordinator's first message. By its default rights codex keeps its commands from herdr and
 /// the hub, and sits there without the role (seen with 0.161.0).
 const RIGHTS: &str = "{prompt} If your sandbox keeps `agent-fleet` commands from running, or \
-    from reaching herdr or the hub, do not go on: tell the person that the coordinator needs wider rights in \
-    codex, `sandbox_mode = \"danger-full-access\"` and `approval_policy = \"never\"` in codex's \
-    `config.toml`, that codex then asks for nothing, and that they start you again after it. \
+    from reaching herdr or the hub, do not go on: tell the person that the coordinator needs full \
+    access in codex, best by a profile of its own (`args = [\"--sandbox\", \
+    \"danger-full-access\", \"--ask-for-approval\", \"never\"]`) started with `agent-fleet spawn \
+    --level root-coordinator --profile <name>`, else by `sandbox_mode = \"danger-full-access\"` and \
+    `approval_policy = \"never\"` in codex's `config.toml`, which opens every codex they start. \
     {opening}";
 
 /// Its box has no rule around it: it ends at the first blank line.

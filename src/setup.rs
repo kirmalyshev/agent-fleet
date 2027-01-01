@@ -2270,8 +2270,11 @@ digest_sec = 0
         for said in [
             "in parts if one read is cut off",
             "do not go on",
+            "best by a profile of its own",
+            "--level root-coordinator --profile",
             "sandbox_mode = \"danger-full-access\"",
             "approval_policy = \"never\"",
+            "opens every codex",
         ] {
             assert!(last[1].contains(said), "{said}: {last:?}");
         }
