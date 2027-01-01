@@ -125,10 +125,11 @@ printf '{"hasCompletedOnboarding":true,"projects":{"%s":{"hasTrustDialogAccepted
 # Everything there is before setup, to tell at the end what it left. Not counted: what it says it
 # keeps, the checkout's git data, the history of the person's own shell, and `gh`'s own state: a
 # login shell of a Mac puts the real `gh` before the stand-in, and the host runs it.
+# Nor the session file the stand-in `claude` writes, as a real one does.
 files() {
   find "$t/home" "$t/t" "$t/tmp" "$t/repo" ! -type d ! -path "$config/*" ! -path "$data/*" \
     ! -path "$t/repo/.git/*" ! -name .bash_history ! -name .zsh_history ! -path '*/.zsh_sessions/*' \
-    ! -path "$t/home/.local/state/gh/*" |
+    ! -path "$t/home/.local/state/gh/*" ! -path '*/.claude/projects/*/stand-in.jsonl' |
     sort
 }
 files >"$t/before"
