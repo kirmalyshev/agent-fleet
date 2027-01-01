@@ -387,6 +387,21 @@ pub fn ps(s: &State, now: DateTime<Utc>, checkouts: &crate::broadcast::Checkouts
     ps_in(s, now, checkouts, &[])
 }
 
+/// Under the agents of `ps`: the tasks an agent holds that wait, and for whom. `ui --text` leaves it out,
+/// as its tasks say it.
+pub fn waiting_tasks(s: &State, now: DateTime<Utc>) -> String {
+    let mut out = String::new();
+    for (id, t) in s.tasks.iter().filter(|(_, t)| t.owner().is_some()) {
+        if let Some(w) = s.task_wait(id, t) {
+            let _ = writeln!(out, "{id:<28} {}", visible(&w.short(now)));
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    format!("\nTASKS THAT WAIT\n{out}")
+}
+
 pub fn ps_in(
     s: &State,
     now: DateTime<Utc>,
@@ -805,14 +820,21 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
         let due = t.due.as_ref().map_or_else(String::new, |d| {
             format!("  [due {}]", d.at.format("%Y-%m-%dT%H:%MZ"))
         });
+        let waits = s.task_wait(id, t);
         let _ = writeln!(
             out,
             "{id:<28} {:<15} {:>7}  {:<36} {}{blocked}{due}",
-            state_name(t.state()),
+            match (t.state(), &waits) {
+                (crate::event::TaskState::Working, Some(w)) if w.holds => "waits".to_string(),
+                (state, _) => state_name(state),
+            },
             ago(now, t.since),
             t.owner_or_finisher().unwrap_or("-"),
             crate::event::clean_title(&t.title)
         );
+        if let Some(w) = waits {
+            let _ = writeln!(out, "    {}", visible(&w.short(now)));
+        }
     }
     out
 }
@@ -1045,12 +1067,21 @@ pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     let t = s.tasks.get(id)?;
     let mut out = format!("{id}  {}\n", crate::event::clean_title(&t.title));
     let _ = writeln!(out, "  project   {}", t.project);
-    let _ = writeln!(
-        out,
-        "  state     {} for {}",
-        state_name(t.state()),
-        ago(now, t.since)
-    );
+    let waits = s.task_wait(id, t);
+    let _ = match (t.state(), &waits) {
+        (crate::event::TaskState::Working, Some(w)) if w.holds => {
+            writeln!(out, "  state     waiting ({})", ago(now, t.since))
+        }
+        (state, _) => writeln!(
+            out,
+            "  state     {} for {}",
+            state_name(state),
+            ago(now, t.since)
+        ),
+    };
+    if let Some(w) = &waits {
+        let _ = writeln!(out, "  {}", visible(&w.to_string()));
+    }
     let _ = writeln!(out, "  owner     {}", t.owner_or_finisher().unwrap_or("-"));
     if let Some(l) = &t.lead {
         let _ = writeln!(out, "  lead      {l}");
@@ -1091,10 +1122,16 @@ pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     {
         let _ = writeln!(
             out,
-            "  BLOCKER {bid}: {} ({} ago, by {})",
+            "  BLOCKER {bid}: {} ({} ago, by {}){}{}",
             b.what,
             ago(now, b.since),
-            b.by
+            b.by,
+            b.owner
+                .as_ref()
+                .map_or_else(String::new, |o| format!(" owner={}", visible(o))),
+            b.unblocks_when
+                .as_ref()
+                .map_or_else(String::new, |u| format!(" unblocks when: {}", visible(u)))
         );
     }
     for (aid, a) in s

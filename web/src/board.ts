@@ -4,6 +4,7 @@ import type {HeavyQueue} from './fleet.ts';
 import type {OnBoard} from './tokens.ts';
 import {hasGoals, type GivenGoal, type GoalsBoard} from './goals.ts';
 import type {Item} from './inbox.ts';
+import type {TaskWait} from './waits.ts';
 
 /** The parts of the hub's `/board` answer the page reads. */
 export type Task = {phase?: {kind: string; outcome?: string; sub?: string}; state?: string};
@@ -41,6 +42,8 @@ export type Board = {
   pane_message_field?: boolean;
   images?: Record<string, string[]>;
   worktree_of?: Record<string, string>;
+  /** Whom each waiting task waits for (#3241); a hub from before sends none. */
+  waits?: Record<string, TaskWait>;
   /** The coordinator or domain lead each other agent stands under (#1718). */
   under?: Record<string, string>;
   /** Each agent's program and model in words (#3258); a hub from before sends none. */

@@ -509,7 +509,9 @@ pub(crate) enum Cmd {
     Block {
         task: String,
         what: String,
-        /// Who or what has to act.
+        /// Who or what has to act: an agent or a task of the fleet, `human:<name>` for a person
+        /// who operates it, or an outside party in your words, as `--owner "Acme support"`. The
+        /// task says whom it waits for; with none named, that is not said.
         #[arg(long)]
         owner: Option<String>,
         /// The condition that clears it.

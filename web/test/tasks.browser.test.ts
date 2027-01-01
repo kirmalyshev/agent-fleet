@@ -24,6 +24,8 @@ const board: Board = {
   task_window: {total: 3, shipped: 3},
 };
 const {open} = fakeHub(path => (path.startsWith('/board') ? board : undefined));
+const held = {'task:shop/1': {kind: 'outside', who: 'Acme support', what: 'a key', timed: true, idle: true, holds: true}};
+const {open: openWaiting} = fakeHub(path => (path.startsWith('/board') ? {...board, waits: held} : undefined));
 
 /** The titles as the table has them, top to bottom. */
 const titles = async (tab: Page) => (await tab.getByRole('table').getByRole('row').locator('td:nth-child(2)').allInnerTexts()).join(' ');
@@ -175,6 +177,13 @@ test('Enter pressed as soon as a result is on the screen takes it', async () => 
     });
     await field.fill('amy');
     await tab.getByRole('heading', {level: 1, name: 'Agents'}).waitFor({timeout: 10_000});
+  });
+});
+
+test('a task in work that waits says for whom under its title, and reads waits', async () => {
+  await openWaiting('#tab=tasks&token=good', wide, async tab => {
+    await tab.getByText('Waits for Acme support, outside the fleet · no next look set · no agent works on it').waitFor();
+    await tab.getByRole('row').getByText('waits', {exact: true}).waitFor();
   });
 });
 

@@ -24,6 +24,7 @@ import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fle
 import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth, SendBack, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
+import {waitWords} from '../waits.ts';
 import {named, seatOf} from '../team.ts';
 import {AgentLink, RunsOn} from '../agentLink.tsx';
 import {ForGoal, LedGoals} from '../ForGoal.tsx';
@@ -117,7 +118,9 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
             <Token size="sm" color={outcome === 'failed' ? 'red' : 'default'} label={outcome} />
           </HStack>
         )}
-        <Reason text={card.reason} />
+        {card.wait && <Text type="supporting" weight="medium" display="block" wordBreak="break-word">{waitWords(card.wait)}</Text>}
+        {/* A wait for a task before it says the whole of it: nothing records since when. */}
+        {!(card.wait && !card.wait.since) && <Reason text={card.reason} />}
       </VStack>
     </Card>
   );
@@ -240,7 +243,7 @@ export function KanbanTab({board, token, skew, askedAt}: {board: Board; token: s
   // As the Inbox's number: a question that is answered, or whose answer is on its way, waits no more.
   const inbox = board.inbox ?? [];
   const onTheWay = new Set(inbox.filter(i => i.answer || folded(i, mine[i.id])).map(i => i.id));
-  const all = useMemo(() => kanbanCards(fleet, Date.now()), [fleet]);
+  const all = useMemo(() => kanbanCards(fleet, Date.now(), board.waits), [fleet, board.waits]);
   const paneOf = usePanes(token, all.length > 0);
   const cards = matching(all, fleet, filter, board.under);
   const agents = Object.values(fleet.agents);

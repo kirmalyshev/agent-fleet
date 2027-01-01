@@ -16,6 +16,7 @@ import {Cell, State, Tag} from '../Cells.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {shortId} from '../findings.ts';
 import {webUrl} from '../inbox.ts';
+import {waitWords} from '../waits.ts';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
 import {count, offWords, partialWords, priceNote, type Sum} from '../tokens.ts';
@@ -89,6 +90,7 @@ function Goal({id}: {id: string}) {
 const titleOf = (t: Row) => (
   <VStack gap={0.5}>
     {titleLink(t)}
+    {t.wait && <Text type="supporting" display="block" wordBreak="break-word">{waitWords(t.wait)}</Text>}
     <Goal id={t.id} />
   </VStack>
 );

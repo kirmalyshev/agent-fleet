@@ -6811,6 +6811,19 @@ tree: each repository, its worktrees with unpushed and dirty work, what they run
 findings, the agents in them with state, CPU and memory, and the tasks those agents hold with
 their blockers; then agents outside a known worktree, and open tasks with no agent up, by project.
 
+**Whom a task waits for** (#3241). `/board` carries `waits`: per open task that waits, `{kind,
+who?, what, since?, timed, again?, idle, holds}`. Nothing stores it: the hub works it out from the open
+asks on the task, its holding blockers and its unfinished `task.dep`s. `kind` is `operator` (a
+question to the operator, or a blocker `owner` of `human:…` or `operator`), `outside` (an `owner`
+in free text that is none of the fleet's), `not-said` (a blocker with no owner) or `inside` (an
+agent, by id or short name, a task, a `pid`, a question to an agent, a task before it); of several,
+the first in that order, then the oldest. `timed`: a blocker holds it, which a time can end
+(`again`: its `wake_at`). `idle`: its owner agent does not work, or it has none. A page of an older
+hub finds no `waits` and shows the stored state; an older page ignores it. `holds`: a task in work
+reads `waits` in place of `working`, because a blocker or a task before it holds it or its owner
+does not work. With an open question alone and its owner at work it stays `working`, with the line
+under it.
+
 **Only what changed** (#3117). `GET /board?since=<ETag>` names the board the asker holds and is
 answered, where the hub can tell and it is at most half as large, with a delta instead of the board:
 
