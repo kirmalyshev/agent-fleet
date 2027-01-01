@@ -1270,6 +1270,8 @@ async fn a_pane_scrolled_back_is_said_and_brought_down_before_what_is_typed() {
             break;
         }
     }
+    // The view's own check may tell of the scroll before the key is written.
+    until("the key is written", || rig.calls().len() == 2).await;
     assert_eq!(methods(&rig), ["pane.scroll", "pane.send_text"]);
     assert_eq!(rig.calls()[0].1["offset_from_bottom"], 0);
     // At the end already: no call of its own for the next key.
@@ -2248,9 +2250,14 @@ async fn a_page_or_a_pane_that_goes_while_a_write_hangs_is_gone_at_once() {
 #[tokio::test]
 async fn a_slow_scroll_to_the_end_is_followed_by_a_new_look() {
     let rig = rig().await;
-    rig.mux.lock().unwrap().scrolled.0 = 40;
     let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
-    rig.mux.lock().unwrap().hangs = Some("pane.scroll");
+    {
+        let mut mux = rig.mux.lock().unwrap();
+        mux.scrolled.0 = 40;
+        mux.hangs = Some("pane.scroll");
+    }
+    // Until the view knows of it a key goes in with no scroll.
+    while said(&mut page.socket).await != json!({"type": "scrolled", "back": true}) {}
     page.types(1, "\r", false).await;
     until("it scrolls", || !rig.calls().is_empty()).await;
     rig.mux.lock().unwrap().screen = "Sure?\n❯ 1. Yes".into();
