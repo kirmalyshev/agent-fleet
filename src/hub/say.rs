@@ -178,26 +178,19 @@ enum Logged {
     Failed(String),
 }
 
-/// The newest of a goal's talk in the log since the goal was made, one past what the page gets,
-/// to say that older exist.
-fn talk_in(store: &Store, goal: &str, made: DateTime<Utc>) -> anyhow::Result<Vec<event::Event>> {
+/// The newest of a goal's talk in the log, one past what the page gets, to say that older exist.
+fn talk_in(store: &Store, goal: &str) -> anyhow::Result<Vec<event::Event>> {
     let line = format!("[about {goal}]");
-    store.talk(goal, event::BOARD_ACTOR, &line, made, TALK + 1)
+    store.talk(goal, event::BOARD_ACTOR, &line, TALK + 1)
 }
 
 /// `talk_in` off the runtime and the lock.
 async fn talk_outside(hub: &Shared, goal: String) -> Logged {
-    let (db, made) = {
-        let hub = hub.lock().unwrap();
-        // A goal that is not there is refused by `talk`.
-        let made = hub.state.goals.get(&goal).map(|g| g.made);
-        (hub.db.clone(), made)
-    };
-    let (Some(db), Some(made)) = (db, made) else {
+    let Some(db) = hub.lock().unwrap().db.clone() else {
         return Logged::InStore;
     };
     let read = tokio::task::spawn_blocking(move || {
-        Store::open_readonly(&db).and_then(|store| talk_in(&store, &goal, made))
+        Store::open_readonly(&db).and_then(|store| talk_in(&store, &goal))
     });
     match read.await {
         Ok(Ok(events)) => Logged::Read(events),
@@ -445,9 +438,7 @@ impl Hub {
             let logged = match logged {
                 Logged::Read(events) => events,
                 Logged::InStore => {
-                    let made = self.state.goals.get(id).map(|g| g.made).unwrap_or_default();
-                    talk_in(&self.store, id, made)
-                        .map_err(|e| Reject::Internal(format!("{e:#}")))?
+                    talk_in(&self.store, id).map_err(|e| Reject::Internal(format!("{e:#}")))?
                 }
                 Logged::Failed(why) => {
                     talk["missing"] = json!(format!("the log could not be read: {why}"));

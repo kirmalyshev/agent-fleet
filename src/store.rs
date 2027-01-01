@@ -529,35 +529,31 @@ impl Store {
         Ok(())
     }
 
-    /// What was said on the page of `goal` (#2918) since `since`, the newest first, at most
-    /// `limit`: its `goal.said`, and the tells of `from` whose JSON holds `line`. Found by the
-    /// ids, which are ULIDs, as `persons_records` is: the read grows with the goal's age and not
-    /// with the log's.
-    pub fn talk(
-        &self,
-        goal: &str,
-        from: &str,
-        line: &str,
-        since: DateTime<Utc>,
-        limit: usize,
-    ) -> Result<Vec<Event>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT e.json FROM events e INDEXED BY sqlite_autoindex_events_1
-             WHERE e.id >= ?1
-             AND (e.type = 'goal.said' AND json_extract(e.json, '$.data.goal') = ?2
-                  OR e.type = 'msg.sent' AND instr(e.json, ?3) > 0
-                     AND json_extract(e.json, '$.actor.id') = ?4)
-             ORDER BY e.seq DESC LIMIT ?5",
-        )?;
+    /// What was said on the page of `goal` (#2918), the newest first of each kind, at most `limit`
+    /// of each: its `goal.said`, and the tells of `from` whose JSON holds `line`.
+    pub fn talk(&self, goal: &str, from: &str, line: &str, limit: usize) -> Result<Vec<Event>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let since = since.timestamp_millis().max(0) as u64;
-        let since = ulid::Ulid::from_parts(since, 0).to_string();
-        let rows = stmt.query_map(params![since, goal, line, from, limit], |r| {
-            r.get::<_, String>(0)
-        })?;
         let mut out = Vec::new();
-        for json in rows {
-            out.push(serde_json::from_str(&json?)?);
+        for (sql, what, by) in [
+            (
+                "SELECT json FROM events WHERE type = 'goal.said'
+                 AND json_extract(json, '$.data.goal') = ?1 AND ?2 = ?2
+                 ORDER BY seq DESC LIMIT ?3",
+                goal,
+                from,
+            ),
+            (
+                "SELECT json FROM events WHERE type = 'msg.sent' AND instr(json, ?1) > 0
+                 AND json_extract(json, '$.actor.id') = ?2 ORDER BY seq DESC LIMIT ?3",
+                line,
+                from,
+            ),
+        ] {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            let rows = stmt.query_map(params![what, by, limit], |r| r.get::<_, String>(0))?;
+            for json in rows {
+                out.push(serde_json::from_str(&json?)?);
+            }
         }
         Ok(out)
     }

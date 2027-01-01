@@ -70,7 +70,7 @@ fn task() -> About {
 }
 
 fn say(h: &mut Hub, about: &About, text: &str, press: &str) -> Result<(To, bool), Reject> {
-    h.say(about, text, press, Utc::now(), Logged::InStore)
+    h.say(about, text, press, Utc::now(), None)
 }
 
 #[test]
