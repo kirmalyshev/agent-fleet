@@ -85,7 +85,7 @@ impl Log {
         self.say(actor, created, None);
     }
 
-    pub(in crate::hub) fn task(&mut self, id: &str, goal: Option<&str>) {
+    fn task(&mut self, id: &str, goal: Option<&str>) {
         let created = Known::TaskCreated(TaskCreated {
             title: id.into(),
             url: Some("https://github.com/o/r/issues/7".into()),

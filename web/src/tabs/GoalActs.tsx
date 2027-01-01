@@ -331,7 +331,7 @@ export function Accept({goal, token, isQuiet, label = 'Yes, start'}: {goal: Word
 }
 
 /** A reached or dropped goal, open again. */
-export function Reopen({goal, token}: {goal: {id: string}; token: string}) {
+export function Reopen({goal, token}: {goal: GoalPage; token: string}) {
   const {isMobile} = useAppShellMobile();
   const press = usePress(token);
   return (

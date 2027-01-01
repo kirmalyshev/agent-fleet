@@ -10,7 +10,7 @@ use crate::state::{GoalPhase, OPERATOR, PhaseEvent};
 const LOOKED: usize = 2000;
 const DAYS: i64 = 7;
 /// A quote of fewer words than the first is no order. Of fewer than the second it stands in too
-/// much to prove anything, and counts only as a whole answer on a card.
+/// much to prove anything, and counts only as the whole of a record.
 const LEAST: usize = 2;
 const FEW: usize = 3;
 /// How a tell typed into a pane starts, now and before.
@@ -33,8 +33,16 @@ fn ends(word: &str) -> bool {
         .ends_with(['.', '!', '?', '…'])
 }
 
+/// `word` without the mark that ends it. A question mark stays: without it a question reads as
+/// an order.
 fn bare(word: &str) -> &str {
-    word.trim_end_matches(['.', '!', '?', '…'])
+    word.trim_end_matches(['.', '!', '…'])
+}
+
+/// Whether `words` are all of `said`.
+fn is_all_of(said: &str, words: &str) -> bool {
+    let (said, words) = (spaced(said), spaced(words));
+    said == words || bare(&said) == words
 }
 
 /// Whether `words` are whole sentences or lines of `said`, spacing aside: a piece of one may say
@@ -184,22 +192,17 @@ impl Hub {
             .map_err(|err| Reject::Internal(format!("{err:#}")))?;
         let mut records = records.iter().filter(|(r, _)| Some(r.ts) > since);
         if count < FEW {
-            let of_goal = |task: Option<&str>| {
-                let task = task.and_then(|t| self.state.tasks.get(t));
-                task.and_then(|t| t.goal.as_ref()).map(|g| &g.goal) == Some(goal)
-            };
-            let whole = records.any(|(r, text)| {
-                matches!(r.body, event::Body::Known(Known::AskAnswered(_)))
-                    && of_goal(r.task.as_deref())
-                    && persons_words(r, text.as_deref(), by)
-                        .is_some_and(|said| spaced(&said) == spaced(words))
+            let all = records.any(|(r, text)| {
+                persons_words(r, text.as_deref(), by).is_some_and(|said| is_all_of(&said, words))
             });
-            return match whole {
+            return match all {
                 true => Ok(()),
                 false => Err(Reject::Conflict(format!(
-                    "under {FEW} words prove too little, so {goal} stays as it is: so short a \
-                     quote counts only as the whole answer on a card of one of its tasks. Quote \
-                     the sentence they wrote."
+                    "under {FEW} words prove too little inside a longer text, so {goal} stays as \
+                     it is: so short a quote counts only as the whole of what they wrote at once \
+                     (a line typed in your pane, a text from the board, an answer on a card) since \
+                     {goal} was made or reopened, in the last {DAYS} days. A question mark is part \
+                     of it."
                 ))),
             };
         }
@@ -212,7 +215,8 @@ impl Hub {
                 "no whole sentence or line the person wrote says these words since {goal} was \
                  made or reopened, in the last {DAYS} days, so it stays as it is. Looked in: the \
                  lines they typed in your pane (not what they pasted), their texts from the board \
-                 and their answers on cards. Quote whole sentences or lines, as written."
+                 and their answers on cards. Quote whole sentences or lines, as written; a \
+                 question keeps its mark."
             ))),
         }
     }

@@ -220,6 +220,10 @@ fn a_quote_is_whole_sentences_or_lines() {
         ("close the goal later, not now", "close the goal", false),
         ("Do not. close the goal?", "close the goal.", false),
         ("close the goals", "close the goal", false),
+        ("Close the goal?", "Close the goal", false),
+        ("Close the goal?", "Close the goal?", true),
+        ("Close the goal!", "Close the goal", true),
+        ("Close the goal…", "Close the goal", true),
         (ANSWER, ANSWER, true),
         (ANSWER, "I asked the coordinator to close the goal", true),
         (ANSWER, "to close the goal", false),
@@ -229,33 +233,31 @@ fn a_quote_is_whole_sentences_or_lines() {
 }
 
 #[test]
-fn a_short_quote_passes_only_as_the_whole_answer_on_a_card_of_the_goals_task() {
-    let short = |h: &mut Hub| end(h, ROOT, GoalOutcome::Dropped, Some("close it"));
+fn two_words_count_only_as_all_of_what_the_person_wrote_and_one_word_never() {
+    let short = |h: &mut Hub, words: &str| end(h, ROOT, GoalOutcome::Dropped, Some(words));
     let mut h = hub(false);
     person_says(&mut h, answered("yes"));
-    let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some("yes")).unwrap_err();
+    let why = short(&mut h, "yes").unwrap_err();
     assert!(
         why.starts_with("one word is no order") && why.contains("goal close"),
         "{why}"
     );
-    person_says(&mut h, tell(ROOT, BOARD_TASK, "close it"));
-    person_says(&mut h, answered("close it"));
-    let why = short(&mut h).unwrap_err();
+    person_says(&mut h, tell(ROOT, BOARD_TASK, "please close it now"));
+    person_says(&mut h, answered("close it?"));
+    pane(&mut h, ROOT, Speaker::Person, "look\nclose it");
+    let why = short(&mut h, "close it").unwrap_err();
     assert!(why.starts_with("under 3 words"), "{why}");
-    // The card is of a task under the goal.
-    let mut log = Log::new();
-    log.s = std::mem::take(&mut h.state);
-    log.task("task:p/1", Some("goal:a"));
-    h.state = log.s;
-    let on_task = |h: &mut Hub, answer: &str| {
-        let mut e = Envelope::new(board_operator(), "project:p", answered(answer)).task("task:p/1");
-        e.re = Some(e.id.clone());
-        h.append_all(vec![checked(e).unwrap()]).unwrap();
-    };
-    on_task(&mut h, "no, do not close it");
-    assert!(short(&mut h).is_err(), "not the whole answer");
-    on_task(&mut h, "close it");
-    short(&mut h).unwrap();
+    // All of one typed line, of one text from the board, and of one answer.
+    let sources: [&dyn Fn(&mut Hub); 3] = [
+        &|h| pane(h, ROOT, Speaker::Person, "close it."),
+        &|h| person_says(h, tell(ROOT, BOARD_TASK, "close it")),
+        &|h| person_says(h, answered("close it")),
+    ];
+    for source in sources {
+        let mut h = hub(false);
+        source(&mut h);
+        short(&mut h, "close it").unwrap();
+    }
 }
 
 #[test]

@@ -643,8 +643,9 @@ hub takes an agent's `goal.closed` from the coordinator alone, and only where th
 sentences or lines, spacing aside, of what the person wrote: a line they typed in the
 coordinator's pane (`said.kept`, without what they pasted and without a fleet tell), a text of
 theirs from the board, or their answer on a card; among the newest 2000 such records, written after
-the goal was made and last reopened, and in the last 7 days. A quote of one word is refused; one of
-two words counts only as the whole answer on a card of one of the goal's tasks. The command sends
+the goal was made and last reopened, and in the last 7 days. A `.`, `!` or `…` at the quote's end
+may be left out, a `?` may not. A quote of one word is refused; one of two words counts only as all
+of one such record. The command sends
 the typed lines the turn's end has not sent yet before it writes. The goal keeps who ended it and
 the words; only the person reopens it. This guards against a mistake and against other agents'
 text, not against a coordinator that writes its own `said.kept`.
