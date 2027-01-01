@@ -418,6 +418,52 @@ mod tests {
         assert!(rig.host.seen().gone.is_none());
     }
 
+    /// #3231: one of another program that is up and gone between two passes was seen by none,
+    /// and is the last all the same. It may have gone before it took the role. Where the card
+    /// cannot tell which ran last, as with a start by hand that got no name and no role, no
+    /// program is named in its place.
+    #[tokio::test]
+    async fn the_card_names_the_last_coordinator_up_also_one_no_pass_saw() {
+        const NONE: &str = "coordinator <program>, with your program in place of <program>";
+        for (agent, kind, by_hand, named) in [
+            (ROOT, Some("omp"), false, "coordinator omp."),
+            (
+                "agent:h/s/coordinator",
+                Some("omp"),
+                false,
+                "coordinator omp.",
+            ),
+            (ROOT, None, false, NONE),
+            ("agent:h/s/w:2", Some("omp"), true, NONE),
+        ] {
+            let rig = Rig::up().await;
+            rig.pass().await;
+            *rig.fake.left.lock().unwrap() = true;
+            rig.down();
+            if by_hand {
+                // Written before the program starts, under the coordinator's name.
+                let (data, id) = (&rig.host.cfg.data_dir, rig.host.agent_id(COORDINATOR));
+                crate::starts::coordinator(data, &id, "omp", &[], &rig.cfg);
+            }
+            let up = json!({ "agent": agent, "host": "h", "pane": "w:2", "kind": kind,
+                "state": "idle" });
+            let brief = rig.add(Known::AgentUp(serde_json::from_value(up).unwrap()));
+            rig.add(Known::AgentDown(crate::event::AgentDown {
+                agent: agent.into(),
+                reason: Some("agent left the pane".into()),
+                session: Some(brief),
+            }));
+            rig.pass().await;
+            let mut seen = rig.host.seen();
+            seen.gone = seen.gone.map(|t| t - CARD_AFTER);
+            rig.host.set_seen(&seen);
+            rig.pass().await;
+            let (open, _) = rig.cards();
+            let says = open[0].recommendation.clone().unwrap();
+            assert!(says.contains(named), "{agent}: {says}");
+        }
+    }
+
     #[tokio::test]
     async fn a_broken_file_of_what_was_seen_is_written_anew() {
         let rig = Rig::up().await;
