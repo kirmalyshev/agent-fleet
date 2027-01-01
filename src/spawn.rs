@@ -1199,8 +1199,8 @@ async fn run_spawn(
     match sent {
         Ok(stop @ (Brief::Ended { .. } | Brief::Unread { .. })) => {
             // Once it was typed, never word it as if nothing had happened.
-            const LOOK: &str = "Look at the pane and at the worktree before you give the task \
-                                out again";
+            const LOOK: &str = "Before you give the task out again, look at the lines below, and at \
+                                the worktree if it is still there (one with changes is kept)";
             let why = match stop {
                 Brief::Ended { typed: false } => {
                     "the program ended before it took the brief".to_string()
@@ -6693,8 +6693,9 @@ profile = "devin"
         let (on, gone, unread) = (front(7), front(1), json!({ "result": {} }));
         let ended = "the program ended before it took the brief";
         let after = "the program ended after the brief was typed and may not have read it: the \
-                     shell may have run lines of it. Look at the pane and at the worktree before \
-                     you give the task out again";
+                     shell may have run lines of it. Before you give the task out again, look at \
+                     the lines below, and at the worktree if it is still there (one with changes \
+                     is kept)";
         // The first look is the one after the start; then one before each key.
         for (looks, sends, enters, why) in [
             (vec![on.clone(), gone.clone()], 0, 0, ended),
@@ -6715,8 +6716,9 @@ profile = "devin"
                 vec![on.clone(), on.clone(), unread],
                 1,
                 0,
-                "cannot be read after the brief was typed. Look at the pane and at the worktree \
-                 before you give the task out again",
+                "cannot be read after the brief was typed. Before you give the task out again, \
+                 look at the lines below, and at the worktree if it is still there (one with \
+                 changes is kept)",
             ),
         ] {
             let (calls, r) = program_spawn(
