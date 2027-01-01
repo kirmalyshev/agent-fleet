@@ -7888,7 +7888,8 @@ profile = "devin"
             .await
             .unwrap();
         assert!(matches!(got, super::Brief::Taken { .. }));
-        assert!(stub.calls().iter().filter(|m| *m == "pane.read").count() > 1);
+        // Read once and not, then looked again.
+        assert!(stub.calls().iter().filter(|m| *m == "agent.wait").count() > 1);
     }
 
     #[tokio::test]
