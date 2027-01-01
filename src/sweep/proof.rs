@@ -307,7 +307,8 @@ impl Prover {
     }
 
     /// Every commit of the clone, a commit only its reflog holds included, is on a branch of
-    /// the checkout's `origin` or under a merged or closed PR. Merges only a reflog holds, and a
+    /// the checkout's `origin`, under a ref of the checkout, or under a merged or closed PR. What
+    /// only a reflog or a detached HEAD of the checkout holds is not: git drops it in time (#2567). Merges only a reflog holds, and a
     /// detached scratch merge, are no work: the scratchpad pass says the same.
     async fn on_the_remote(&mut self, dir: &Path, checkout: &Path) -> Result<(), String> {
         let upstream = self.upstream(checkout).await;
@@ -330,6 +331,14 @@ impl Prover {
             .chain(logged.lines())
             .filter(|c| !upstream.contains(*c))
             .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // Read anew each time: a branch there can go between the proof and the removal.
+        let kept = ["--no-replace-objects", "rev-list", "--glob=refs/*"];
+        for c in say(checkout, &kept).await?.lines() {
+            missing.remove(c);
+        }
         if missing.is_empty() {
             return Ok(());
         }
@@ -1770,6 +1779,49 @@ mod tests {
             &f.checkout,
             &["rev-parse", "--verify", "refs/remotes/origin/gone"],
         );
+    }
+
+    /// #2567, the fifth case: another agent's branch, which came along with a clone of the
+    /// checkout, is not the clone's own work while the checkout has it.
+    #[tokio::test]
+    async fn a_commit_that_a_ref_of_the_checkout_holds_is_not_unique() {
+        let f = Fixture::new();
+        let (co, from) = (&f.checkout, f.checkout.to_str().unwrap());
+        git(co, &["checkout", "-q", "-b", "theirs"]);
+        git(co, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+        git(co, &["checkout", "-q", "main"]);
+        let copy = f.scratch.join("copy");
+        git(&f.scratch, &["clone", "-q", from, "copy"]);
+        assert_eq!(f.judge(&copy).await.fails, None);
+
+        // One of its own beside it still keeps it, and is the one that is counted.
+        git(&copy, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let one = Some("holds 1 commit the remote does not have");
+        assert_eq!(f.judge(&copy).await.fails.as_deref(), one);
+        // Pushed to the checkout, it is there.
+        git(&copy, &["push", "-q", "origin", "HEAD:refs/heads/mine"]);
+        assert_eq!(f.judge(&copy).await.fails, None);
+        git(co, &["branch", "-q", "-D", "mine"]);
+        assert_eq!(f.judge(&copy).await.fails.as_deref(), one);
+    }
+
+    /// #2567: what git drops in time is no proof: a reflog entry, a detached HEAD, the object.
+    #[tokio::test]
+    async fn a_commit_that_only_a_reflog_or_head_of_the_checkout_holds_keeps_the_clone() {
+        let f = Fixture::new();
+        let (co, from) = (&f.checkout, f.checkout.to_str().unwrap());
+        git(co, &["checkout", "-q", "-b", "theirs"]);
+        git(co, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+        let copy = f.scratch.join("copy");
+        git(&f.scratch, &["clone", "-q", from, "copy"]);
+        let one = Some("holds 1 commit the remote does not have");
+        git(co, &["checkout", "-q", "--detach"]);
+        git(co, &["branch", "-q", "-D", "theirs"]);
+        assert_eq!(f.judge(&copy).await.fails.as_deref(), one, "a HEAD");
+        git(co, &["checkout", "-q", "main"]);
+        assert_eq!(f.judge(&copy).await.fails.as_deref(), one, "a reflog");
+        git(co, &["reflog", "expire", "--expire=now", "--all"]);
+        assert_eq!(f.judge(&copy).await.fails.as_deref(), one, "the object");
     }
 
     #[tokio::test]

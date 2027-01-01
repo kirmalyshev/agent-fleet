@@ -1187,7 +1187,8 @@ work: one whose remote is an address or a path outside the temp dirs, or a workt
 repository cannot be read. It is looked for in every folder, build output and packages too, and a
 folder the host cannot look into counts as work. The scratch folder is then moved to `.held` beside
 the sessions' folders, and each such repository is removed only when the host proves
-it holds nothing unique: every commit on the connected checkout's remote, nothing uncommitted or
+it holds nothing unique: every commit on the connected checkout's remote or on a branch or tag
+of that checkout, nothing uncommitted or
 stashed, no hook or setting of its own, every ignored file equal to the checkout's. A repository
 with no file in it, in its index or in any commit, holds nothing, whatever its remote. What stays is
 told to the agent's lead with the failing proof and listed by `doctor`; push or copy what is
