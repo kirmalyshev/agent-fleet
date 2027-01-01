@@ -101,9 +101,49 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
     Ok(())
 }
 
-/// What the asker is told when `spawn` stops waiting for the answer to `id`.
-fn no_answer(_state: Option<&State>, id: &str, _now: DateTime<Utc>) -> String {
-    format!("no spawn.result for {id} within 10 min — the host may be down")
+/// What the asker is told when `spawn` stops waiting for the answer to `id`: only what the
+/// state it last saw shows. An older program skips a request it cannot read and says nothing
+/// (#2902), so that is named as possible, never as the cause.
+fn no_answer(state: Option<&State>, id: &str, now: DateTime<Utc>) -> String {
+    let head = format!("no spawn.result for {id} within 10 min");
+    let Some((s, sp)) = state.and_then(|s| Some((s, s.spawns.get(id)?))) else {
+        return format!("{head} — the host may be down");
+    };
+    let host = &sp.request.host;
+    let at = |t| crate::ui::at(now, t);
+    if let Some(start) = sp.start() {
+        // `select` answers a start of an earlier host run once it is this old (#729, #2487).
+        return format!(
+            "{head}: {host} began it at {} and has not answered: it may still be at work. If the \
+             host restarted meanwhile, it answers \"host restarted\" from {}. Spawning it again \
+             before an answer can start two agents.",
+            at(start.at),
+            at(start.at + CUTOFF_MIN_AGE)
+        );
+    }
+    let report = s.hosts.get(host);
+    let why = match report.filter(|h| now - h.ts <= crate::state::HOST_DOWN_AFTER) {
+        None => format!("The hub has no recent report from {host}: it may be down."),
+        Some(h) => {
+            let update = match h.homebrew {
+                true => "brew upgrade agent-fleet",
+                false => "agent-fleet self-update",
+            };
+            let runs = match h.commit.as_deref() {
+                Some(c) => format!("The host runs {}, which", c.get(..12).unwrap_or(c)),
+                None => "The host names no commit, and its program".into(),
+            };
+            format!(
+                "{runs} may be older than this request: `{update}` updates it. It may also be \
+                 busy with another start."
+            )
+        }
+    };
+    format!(
+        "{head}: {host} has not taken the request. {why} It can still start until {}: a second \
+         spawn before then can start two agents.",
+        at(sp.since + REQUEST_MAX_AGE)
+    )
 }
 
 // ---------- the host executes ----------
