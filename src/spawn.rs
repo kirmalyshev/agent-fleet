@@ -7945,25 +7945,31 @@ profile = "devin"
         }
     }
 
-    /// The proof that appears only after the last wait still counts: what follows closes the
-    /// pane.
+    /// Whatever would close the pane, the time, a dialog or a bare shell, the proof is asked
+    /// once more after it.
     #[tokio::test]
     async fn a_proof_at_the_last_look_still_counts() {
-        let dir = tempfile::tempdir().unwrap();
-        // One look never ends before the deadline; only the look after it finds `working`.
-        let late = vec![err("timeout"), json!({"result": {}})];
-        let script = [("agent.wait", late), ("pane.read", vec![pane_read("")])];
-        let (host, stub) = run(dir.path(), &script).await;
-        let mut r = req(None);
-        r.agent = "agent:h/s/cx-7".into();
-        let got = super::pane::first_message_taken(&host, &r, "codex", "w:1", Utc::now(), None)
-            .await
-            .unwrap();
-        assert!(matches!(got, super::Brief::Taken { .. }));
-        assert_eq!(
-            stub.calls().iter().filter(|m| *m == "agent.wait").count(),
-            2
-        );
+        let bare = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        for (way, then) in [
+            ("the time", ("pane.read", vec![pane_read("")])),
+            ("a dialog", ("pane.read", vec![pane_read(CLAUDE_TRUST)])),
+            ("a bare shell", ("pane.process_info", vec![bare])),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            // The look before finds no turn; only the one after it finds `working`.
+            let late = vec![err("timeout"), json!({"result": {}})];
+            let (host, stub) = run(dir.path(), &[("agent.wait", late), then]).await;
+            let mut r = req(None);
+            r.agent = "agent:h/s/cx-7".into();
+            let got =
+                super::pane::first_message_taken(&host, &r, "claude", "w:1", Utc::now(), None)
+                    .await
+                    .unwrap();
+            assert!(matches!(got, super::Brief::Taken { .. }), "{way}");
+            let looks = stub.calls().iter().filter(|m| *m == "agent.wait").count();
+            assert_eq!(looks, 2, "{way}");
+        }
     }
 
     #[tokio::test]

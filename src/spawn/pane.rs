@@ -153,7 +153,7 @@ pub(super) async fn first_message_taken(
 ) -> Result<Brief> {
     let sock = &host.cfg.mux;
     let deadline = tokio::time::Instant::now() + FIRST_TURN_WAIT;
-    loop {
+    let not_taken = loop {
         // Asked at every look: a session file holds the line within a second of the turn's start.
         if turn_began(host, r, kind, since, session).await {
             return Ok(Brief::Taken { n: 1 });
@@ -163,21 +163,23 @@ pub(super) async fn first_message_taken(
         if let Ok(screen) = &screen
             && let Some(cause) = blocking_screen(Some(kind), screen)
         {
-            return Ok(Brief::Blocked { cause });
+            break Ok(Brief::Blocked { cause });
         }
         if at_bare_shell(sock, pane).await == Some(true) {
-            return Ok(Brief::Ended { typed: false });
+            break Ok(Brief::Ended { typed: false });
         }
         if tokio::time::Instant::now() >= deadline {
-            // Once more after the last wait: what follows closes the pane.
-            if turn_began(host, r, kind, since, session).await {
-                return Ok(Brief::Taken { n: 1 });
-            }
-            screen.context("cannot read the screen after the start")?;
-            return Ok(Brief::NeverTook);
+            let read = screen.context("cannot read the screen after the start");
+            break read.map(|_| Brief::NeverTook);
         }
         tokio::time::sleep(crate::pane_shell::INPUT_SETTLE).await;
+    };
+    // Every way out but `Taken` closes the pane, and a turn can begin between the question and
+    // what was seen after it: asked once more.
+    if turn_began(host, r, kind, since, session).await {
+        return Ok(Brief::Taken { n: 1 });
     }
+    not_taken
 }
 
 /// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
