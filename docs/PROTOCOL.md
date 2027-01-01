@@ -4056,6 +4056,10 @@ from `Vacant` at once (a first try that still runs has 2 minutes), and after 5 m
 without a rotation, by a crash or a person's own `/exit`. It says why and since when, stays through
 the tries, and is withdrawn when a coordinator is up or sits in a chat. `coordinator-seen.json` in
 the data dir keeps which coordinator was last up here, since when there is none, and that the card was raised.
+Without a rotation the card names the program of this host's newest coordinator `agent.up` in the
+log (the root role, or the name `coordinator`), also one no pass saw. It writes `<program>`, and
+names no other in its place, where that event has no program, where `agent-fleet coordinator`
+refuses it, and where a start by hand of another program was noted after it.
 
 `agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
 `ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to
