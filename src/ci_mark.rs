@@ -167,11 +167,6 @@ fn judge(marks: &Marks, pr_secs: &[u64], repo: &mut Repo) -> Vec<(String, String
     over
 }
 
-async fn ask(gh: &str, path: &str) -> Result<Value> {
-    let out = crate::forge::github::text(gh, &["api", path]).await?;
-    serde_json::from_str(&out).with_context(|| format!("gh api {path}: bad JSON"))
-}
-
 /// The seconds of a job that succeeded.
 fn took(job: &Value) -> Option<u64> {
     if job["conclusion"] != "success" {
@@ -183,23 +178,16 @@ fn took(job: &Value) -> Option<u64> {
 
 /// The newest completed runs of the pushes to `branch`, each read once.
 async fn read(gh: &str, repo: &str, branch: &str, workflow: &str, kept: &mut Repo) -> Result<()> {
-    let list = ask(
-        gh,
-        &format!(
-            "repos/{repo}/actions/workflows/{workflow}/runs?branch={branch}&event=push&status=completed&per_page={RUNS}"
-        ),
-    )
-    .await?;
-    let runs = list["workflow_runs"].as_array().context("no runs")?;
-    for id in runs.iter().filter_map(|r| r["id"].as_u64()) {
+    let file = format!(".github/workflows/{workflow}");
+    let runs = crate::forge::runs_on(gh, repo, branch).await?;
+    let pushed = runs.iter().filter(|r| {
+        r["event"] == "push" && r["status"] == "completed" && r["path"] == file.as_str()
+    });
+    for id in pushed.filter_map(|r| r["id"].as_u64()).take(RUNS) {
         if kept.runs.contains_key(&id) {
             continue;
         }
-        let jobs = ask(
-            gh,
-            &format!("repos/{repo}/actions/runs/{id}/jobs?per_page=100"),
-        )
-        .await?;
+        let jobs = crate::forge::run_jobs(gh, repo, id).await?;
         let mut run = Run::default();
         for job in jobs["jobs"].as_array().context("no jobs")? {
             let (Some(name), Some(secs)) = (job["name"].as_str(), took(job)) else {
@@ -207,7 +195,7 @@ async fn read(gh: &str, repo: &str, branch: &str, workflow: &str, kept: &mut Rep
             };
             run.jobs.insert(name.to_string(), secs);
             let check = job["id"].as_u64().context("a job without an id")?;
-            let notes = ask(gh, &format!("repos/{repo}/check-runs/{check}/annotations")).await?;
+            let notes = crate::forge::annotations(gh, repo, check).await?;
             let warned = notes.as_array().into_iter().flatten();
             if warned.into_iter().any(|n| n["title"] == OVER_LIMIT) {
                 run.over.insert(name.to_string());
