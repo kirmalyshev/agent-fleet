@@ -926,7 +926,10 @@ On Linux the token can be kept from the agents (#547): `agent-fleet host-install
 host) puts the token in a root-owned file and runs the host from a system unit whose launcher seals it
 in a possessor-only session keyring; the host takes it once at start and turns non-dumpable. Then an
 agent cannot read the host token or the host's memory. A host that is not installed this way, and
-every macOS host, still reads a token file its agents can read. The limit: the launcher runs as root only from a root-owned copy of the binary, but it then starts the *user's* `agent-fleet host`, which self-update rewrites, so a same-uid process that replaces that binary reads the token from its keyring at the next start. The install pins the hub address in the unit, so a sealed host never sends the token to an address read from a data directory its agents can write. The hub's own `token` and `hub-tokens`
+every macOS host, still reads a token file its agents can read. The limit: the launcher runs as root only from a root-owned copy of the binary, but it then starts the *user's* `agent-fleet host`, which self-update rewrites, so a same-uid process that replaces that binary reads the token from its keyring at the next start. The install pins the hub address in the unit, so a sealed host never sends the token to an address read from a data directory its agents can write.
+The host never gives the token to the `coordinator tick` it starts, which is the user's program too (#3239): the tick hands each event to
+the host over a socket pair, and the host posts only a `pr.state`, a `TICK` to the coordinator, and a `CHECKS`, `CHANGES`, `MERGED`, `REPORT` or `INFO`
+to an agent of the fleet or to who led or merged the ended PR it is about, each as itself. The limit here: who replaces that binary can have those events written as the host, but does not get the token from a tick. The hub's own `token` and `hub-tokens`
 are a separate matter (item 3 below).
 
 The host cannot yet run as a separate user. Each of these host features needs the agents' uid,
