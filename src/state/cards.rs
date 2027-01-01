@@ -271,6 +271,7 @@ mod tests {
             reason: "stale".into(),
             answer: None,
             standing: None,
+            quoted: None,
         }));
         close.actor.id = DEV.into();
         close.re = Some(id.clone());

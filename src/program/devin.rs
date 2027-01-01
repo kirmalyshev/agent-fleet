@@ -43,6 +43,8 @@ pub(super) const DEVIN: Program = Program {
         setup: Setup::Untouched,
         home: None,
         before_brief: BeforeBrief::Nothing,
+        first_message: None,
+        session_file: None,
         args: None,
         proof: None,
         log_flag: None,

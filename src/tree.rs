@@ -640,6 +640,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
             answered.map(|(_, t)| t),
         )
@@ -846,6 +847,7 @@ mod tests {
                 pane: None,
                 worktree: Some(tree.into()),
                 error: None,
+                model: None,
             };
             events.push(by_host(Known::SpawnResult(result)).re(&req.id).into_event());
         }

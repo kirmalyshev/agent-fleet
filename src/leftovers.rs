@@ -1114,6 +1114,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     reason: "the list of ownerless worktrees changed".into(),
                     answer: None,
                     standing: None,
+                    quoted: None,
                 }))
                 .re(ask),
         };

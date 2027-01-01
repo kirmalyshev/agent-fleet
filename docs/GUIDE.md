@@ -906,7 +906,10 @@ SwiftPM, pip, pnpm, pre-commit, npm, the Simulator's caches and Xcode's ModuleCa
 at its default place, and only while nothing has a file in it open. It leaves the Simulator's
 caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode runs, and both
 when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
-kept goes to the coordinator, unique work first.
+kept goes to the coordinator, unique work first. A retired agent's scratch folder with a file named
+`keep` at its top, in a `scratchpad` in it or in a folder above one stays, and so does one the host
+cannot look all through. With such a `keep` seen in it, the floor also takes no cargo target from
+the folder of an agent that is not retired.
 
 With `[sweep] docker_untagged = true` in the machine's `fleet.toml` (off unless set), every due
 sweep on a host with a local Docker daemon also removes untagged images that
@@ -1837,6 +1840,19 @@ file) or to `~/.claude/settings.json`:
 If you wire the hooks in both files, keep each command byte-identical: Claude Code runs an
 identical command once, but a differently spelled one (a full path) twice, and two `hook unread`s
 show each tell twice.
+
+These lines are for a claude that you start. One that the fleet starts has its hooks from the fleet,
+a worker, a lead and the coordinator, also in its T3 Code chat, but no other agent in T3 Code. Its `hook bash`
+names agent-fleet by its full path and, where that is gone, takes the one on the PATH. With neither
+there, or when the guard ends badly or takes over 20 seconds, the command is refused with words that
+say why. So:
+
+- Such a claude is not started, restarted or handed a task while agent-fleet is at neither place.
+- While you update agent-fleet, a command waits up to 5 seconds for it. `self-update` does not take
+  a build whose guard fails on a harmless command.
+- When it stays away, the host tells the agent's lead once, or you by a card, and `doctor` says it as
+  `guard`. Install agent-fleet again. An agent whose path changed gets the new one with
+  `agent-fleet restart <agent>`.
 
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
   kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`), a
@@ -3260,7 +3276,12 @@ any profile, and then needs `--reason` too.
 
 1. **Issue.** One issue, one branch, one pull request.
 2. **Spawn.** The host makes a worktree and a branch for the agent, runs the `ready` hook,
-   starts the program in a herdr pane and types the brief into it.
+   starts the program in a herdr pane with its brief: claude and codex get it in a file that
+   their first message names; every other program (and T3 Code) has it typed or sent to it once
+   it waits at its prompt. Where no turn of that first message is seen within 150 s the spawn
+   fails and its pane closes, also when the program was only slow to start one or wrote its
+   session file elsewhere: look at the worktree before you give the task out again. After a
+   compaction the agent has only its program's own summary of the brief; the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
 4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead
