@@ -153,10 +153,7 @@ pub(crate) async fn starts_file(
     };
     let said = bin.join(format!(".{word}-means"));
     let _ = std::fs::remove_file(&said);
-    let ask = format!(
-        "{{ type {word} 2>&1 || :; }} > {}",
-        crate::cmdline::sh_quote(&said.to_string_lossy())
-    );
+    let ask = means_line(word, &said);
     let asked = async {
         pane_interrupt(sock, pane, agent).await?;
         pane_run_confirmed(sock, pane, agent, &format!("what {word} is"), &ask, "").await
@@ -164,16 +161,29 @@ pub(crate) async fn starts_file(
     let means = asked.await.is_ok().then(|| std::fs::read_to_string(&said));
     let means = means.and_then(Result::ok).unwrap_or_default();
     let _ = std::fs::remove_file(&said);
-    Err(match means.lines().next().map(str::trim) {
-        Some(line) if !line.is_empty() && !line.contains(&*link.to_string_lossy()) => anyhow!(
-            "`{word}` in the pane's shell is not the program that was checked ({}). There it \
-             means: {}. A start-up file of that shell sets it: take it out there, or leave it \
-             out where the shell is not a person's own",
-            file.display(),
-            line.chars().take(200).collect::<String>()
-        ),
-        _ => e,
-    })
+    let means = means.trim();
+    if means.is_empty() || Path::new(means) == link {
+        return Err(e);
+    }
+    Err(anyhow!(
+        "`{word}` in the pane's shell is not the program that was checked ({}), but {means}. A \
+         start-up file of that shell sets it: take it out there, or leave it out where the shell \
+         is not a person's own",
+        file.display()
+    ))
+}
+
+/// Writes into `said` what kind of thing `word` is to the shell, or the path of its file. Never
+/// the text of an alias or a function: people keep keys there, and this goes into the log. What
+/// `command -v` prints is the same in sh, bash and zsh.
+fn means_line(word: &str, said: &Path) -> String {
+    let said = crate::cmdline::sh_quote(&said.to_string_lossy());
+    format!(
+        "( m=$(command -v {word}); case \"$m\" in \"alias \"*) echo 'an alias';; \
+         {word}) echo 'a function';; \
+         /*) if [ -f \"$m\" ]; then printf '%s\\n' \"$m\"; else echo 'something else'; fi;; \
+         *) echo 'something else';; esac ) > {said}"
+    )
 }
 
 /// Compares what `command` prints, as hex, with `said`; see [`env_arithmetic_guard`].
@@ -470,11 +480,11 @@ pub fn cargo_debuginfo_line(
 mod tests {
     use super::*;
 
-    /// A pane with a real shell in it, which has run `startup`.
-    fn pane(dir: &Path, startup: &str) -> Mux {
+    /// A pane with a real `shell` in it, which has run `startup`.
+    fn pane(dir: &Path, shell: &str, startup: &str) -> Mux {
         use std::io::{Read, Write};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let mut shell = std::process::Command::new("/bin/sh")
+        let mut shell = std::process::Command::new(shell)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -537,21 +547,77 @@ mod tests {
         let file = d.path().join("found");
         std::os::unix::fs::symlink(other.join("codex"), &file).unwrap();
         let first = format!("PATH='{}':\"$PATH\"", other.display());
-        for (startup, means) in [
-            (first.clone(), None),
-            (format!("{first}; codex() {{ :; }}"), Some("function")),
-        ] {
-            let _ = std::fs::remove_file(d.path().join("s"));
-            let mux = pane(d.path(), &startup);
-            let done = starts_file(&mux, "w:1", "cx-1", "codex", &file, &bin).await;
-            let Some(means) = means else {
-                done.unwrap();
-                assert_eq!(std::fs::read_link(bin.join("codex")).unwrap(), file);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let shells = ["sh", "bash", "zsh"].map(|s| crate::setup::on(&path, s));
+        let alias = "codex='OPENAI_API_KEY=made-up-key /opt/codex --made-up-key'";
+        for shell in shells.iter().flatten() {
+            let bash = shell
+                .ends_with("bash")
+                .then_some("; shopt -s expand_aliases");
+            let bash = bash.unwrap_or_default();
+            for (startup, means) in [
+                (first.clone(), None),
+                (
+                    format!("{first}; codex() {{ :; }}"),
+                    Some("but a function."),
+                ),
+                (
+                    format!("{first}{bash}; alias {alias}"),
+                    Some("but an alias."),
+                ),
+            ] {
+                let _ = std::fs::remove_file(d.path().join("s"));
+                let mux = pane(d.path(), &shell.to_string_lossy(), &startup);
+                let done = starts_file(&mux, "w:1", "cx-1", "codex", &file, &bin).await;
+                let Some(means) = means else {
+                    done.unwrap();
+                    assert_eq!(std::fs::read_link(bin.join("codex")).unwrap(), file);
+                    continue;
+                };
+                let why = format!("{:#}", done.unwrap_err());
+                for said in [means, "start-up file", &*file.to_string_lossy()] {
+                    assert!(why.contains(said), "{shell:?} {said}: {why}");
+                }
+                assert!(!why.contains("made-up"), "{why}");
+                let left: Vec<_> = std::fs::read_dir(&bin).unwrap().flatten().collect();
+                assert_eq!(left.len(), 1, "the link alone: {left:?}");
+            }
+        }
+    }
+
+    /// The file holds a kind or a path, in each shell, also while it is there.
+    #[test]
+    fn what_a_word_means_is_told_without_an_aliass_text() {
+        let d = tempfile::tempdir().unwrap();
+        let (file, said) = (d.path().join("myprog"), d.path().join("said"));
+        crate::write_script(&file, "#!/bin/sh\n");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let file = file.display().to_string();
+        for shell in ["sh", "bash", "zsh"] {
+            let Some(shell) = crate::setup::on(&path, shell) else {
                 continue;
             };
-            let why = done.unwrap_err().to_string();
-            for said in [means, "start-up file", &*file.to_string_lossy()] {
-                assert!(why.contains(said), "{said}: {why}");
+            let bash = shell
+                .ends_with("bash")
+                .then_some("shopt -s expand_aliases\n");
+            for (setup, want) in [
+                (
+                    "alias myprog='K=made-up-key /opt/x'".to_string(),
+                    "an alias",
+                ),
+                ("alias myprog='/opt/x --key made-up-key'".into(), "an alias"),
+                ("myprog() { K=made-up-key; }".into(), "a function"),
+                (format!("PATH='{}'", d.path().display()), &*file),
+                (":".into(), "something else"),
+            ] {
+                let line = means_line("myprog", &said);
+                let text = format!("{}{setup}\n{line}\n", bash.unwrap_or_default());
+                let run = std::process::Command::new(&shell)
+                    .args(["-c", &text])
+                    .status();
+                assert!(run.unwrap().success(), "{shell:?} {setup}");
+                let got = std::fs::read_to_string(&said).unwrap();
+                assert_eq!(got.trim(), want, "{shell:?} {setup}");
             }
         }
     }
