@@ -7,7 +7,9 @@
 //! there and has no `Program`: the caller says what holds for it.
 
 use crate::event::StuckCause;
-pub(crate) use codex::GUARD as CODEX_GUARD;
+pub(crate) use codex::guard::GUARD as CODEX_GUARD;
+#[cfg(test)]
+pub(crate) use codex::guard::stand_in as codex_stand_in;
 
 pub(crate) mod account;
 mod agy;

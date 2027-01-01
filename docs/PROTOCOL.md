@@ -5197,7 +5197,19 @@ is, so the brief would land on the dialog. The override holds for that run only 
 codex's `projects` table for it, so the path is keyed both as given and with symlinks resolved
 (codex looks up its real cwd); `~/.codex/config.toml` is not written. It also carries `-c
 check_for_update_on_startup=false`: an outdated codex otherwise opens on its update prompt, and
-the brief waits on it until the spawn times out. When an agent never goes
+the brief waits on it until the spawn times out. The fleet's guard goes the same way, in a worktree
+and in place: `-c hooks.PreToolUse=[…]` with one hook for codex's shell tool (`<this binary> hook
+bash`, any failure a refusal) and `-c hooks.state={…}` with the hash of exactly that hook as its
+trust. So codex runs it with no review, while any other unreviewed hook still waits for the person,
+whose own trusted hooks run beside it. No file is written. Codex skips a hook whose hash it does
+not take, and runs on, so the host asks it first, with the same `-c` values, environment and
+folder, and no model: `codex app-server`, method `hooks/list`. Only an answer that names the guard
+as `trusted` and enabled starts codex. Every other one (no answer in 20 s, a codex that does not
+know the question, hooks or this hook switched off in a config) fails the spawn with its reason, and
+so does a profile that gives `hooks` by `-c` itself: the fleet's would replace them. Codex passes a
+call whose hook runs over its limit of 60 s, so the guard refuses by itself after 20 s
+(`AGENT_FLEET_HOOK_SECS`). An agent resumed with the arguments of an older start has no guard until
+its next spawn. When an agent never goes
 idle or done, or never takes the brief, the failed `spawn.result` ends with the last non-blank
 lines of the pane's visible screen.
 

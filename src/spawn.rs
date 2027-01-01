@@ -1053,6 +1053,9 @@ async fn run_spawn(
             level: r.level,
             scratch: scratch.as_deref(),
             args: &prof.args,
+            env: &prof.env,
+            unset: &prof.unset_env,
+            given: shell,
         })?;
         prof.args.extend(more);
     }
@@ -7443,6 +7446,9 @@ profile = "devin"
             std::fs::create_dir_all(&bin).unwrap();
             crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
         }
+        if kind == "codex" {
+            crate::program::codex_stand_in(None);
+        }
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         // Only claude needs its browser tools left on here (its browser-off args read a config
@@ -7614,10 +7620,37 @@ profile = "devin"
         }
     }
 
+    /// It would skip the guard and run on: nothing is typed into its pane, and the spawn says why.
+    #[tokio::test]
+    async fn a_codex_that_would_skip_the_guard_is_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml_path = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml_path).unwrap();
+        let codex = "[profiles.codex]\nkind = \"codex\"\nprefix = \"cx-\"\n";
+        std::fs::write(&toml_path, format!("{body}\n{codex}")).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let none = json!({"id": 2, "result": {"data": []}});
+        crate::program::codex_stand_in(Some(none));
+        let made = [("worktree.create", vec![created(wt.to_str().unwrap())])];
+        let (host, stub) = run(dir.path(), &made).await;
+        let mut r = req(None);
+        r.profile = "codex".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let e = result(&host).unwrap().error.unwrap();
+        assert!(e.contains("does not run the fleet's guard"), "{e}");
+        let calls = stub.calls.lock().unwrap();
+        assert!(calls.iter().all(|(m, _)| m != "agent.start"), "{calls:?}");
+    }
+
     #[tokio::test]
     async fn a_codex_start_trusts_its_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
+        crate::program::codex_stand_in(None);
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         std::fs::write(
@@ -12993,14 +13026,18 @@ env = { API_KEY = "sk-made-up-env" }"#,
             args.windows(2).any(|w| w == ["--name", "coordinator"]),
             "{args:?}"
         );
+        crate::program::codex_stand_in(None);
         let more = |kind: &str, level, args: &[String]| {
             let at = crate::program::start::At {
                 tree: "/w/a",
-                real: "/w/a".into(),
+                real: "/".into(),
                 home: None,
                 level,
                 scratch: None,
                 args,
+                env: &Default::default(),
+                unset: &[],
+                given: true,
             };
             Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()
         };

@@ -9,6 +9,10 @@ use anyhow::Result;
 use super::Program;
 use crate::event::Level;
 
+/// The seconds after which `hook bash` refuses, for a program that passes a call whose hook runs
+/// over its limit. A variable, not a flag: an older binary after a roll back reads past it.
+pub(crate) const HOOK_SECS: &str = "AGENT_FLEET_HOOK_SECS";
+
 /// The mark of an agent that asks nothing, for its guard (`kill::wide`): the fleet's own start
 /// puts it where only the hook reads it, or where a command the agent runs cannot change it.
 pub(crate) const WIDE: &str = "AGENT_FLEET_WIDE";
@@ -61,8 +65,12 @@ pub(crate) struct At<'a> {
     pub level: Option<Level>,
     /// The agent's own scratch folder, its `TMPDIR`.
     pub scratch: Option<&'a Path>,
-    /// The profile's arguments.
+    /// The profile's arguments, and what it sets and takes out of the pane's environment.
     pub args: &'a [String],
+    pub env: &'a std::collections::BTreeMap<String, String>,
+    pub unset: &'a [String],
+    /// Whether the program gets these arguments: T3 Code starts it itself, with a model alone.
+    pub given: bool,
 }
 
 /// Whose settings the fleet can read and replace for one run (`lean.rs`): a format, so another

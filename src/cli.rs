@@ -2192,7 +2192,7 @@ pub(crate) enum WorktreeCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum HookCmd {
-    /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
+    /// PreToolUse hook for Claude Code, Codex and Devin CLI: reads the tool call on stdin and refuses
     /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
     /// herdr, or types into another agent's herdr pane (use `agent-fleet tell`).
     Bash {

@@ -1896,6 +1896,13 @@ show each tell twice.
   holes hold there, and with no question asked they weigh more: a hook over its 30 s lets the call
   pass (#2941), the agent can edit the plugin (#2948), and `agy`'s own tools that write or delete
   files are not asked about.
+- Codex gets `hook bash` from the fleet at each spawn, in a worktree and in place, on its command
+  line and for that run only: nothing is written into the checkout or into `~/.codex`. The
+  fleet confirms exactly this one hook in your place, and no other: a hook of anybody else still
+  waits for your review, and the ones you trusted run beside it. It sees what codex runs in its shell tool, not its other tools. The host asks codex
+  before each start whether it runs the guard, and a codex that does not say yes is not started: one
+  older than about 0.130 (update it), or one whose config switches hooks off. On
+  [T3 Code](#run-on-t3-code) the fleet hands codex no arguments, so it runs without the guard there.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
   The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every
