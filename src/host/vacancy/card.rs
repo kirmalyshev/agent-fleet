@@ -206,6 +206,7 @@ impl Host {
                     answer: None,
                     reason: "a coordinator is up".into(),
                     standing: None,
+                    quoted: None,
                 });
                 self.publish(self.presence(body).re(id)).await;
             }

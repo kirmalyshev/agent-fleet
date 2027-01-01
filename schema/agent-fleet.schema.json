@@ -772,6 +772,13 @@
                 "null"
               ]
             },
+            "quoted": {
+              "description": "Whether `answer` is the person's own words, not a summary of them (#2584); absent: not said.\nRead now, written once every host reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "reason": {
               "description": "Why the ask no longer needs an answer.",
               "type": "string"
@@ -1190,6 +1197,13 @@
               "description": "What it answers, if somebody asked it in the chat.",
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "quoted": {
+              "description": "Whether `words` are the person's own words, not a summary of them (#2584); absent: not said.\nRead now, written once every host reads it.",
+              "type": [
+                "boolean",
                 "null"
               ]
             },

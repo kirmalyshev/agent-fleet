@@ -1144,6 +1144,7 @@ where
                     answer,
                     reason: reason.clone(),
                     standing,
+                    quoted: None,
                 }),
             );
             if let Err(err) = ctx.write(e.re(&id)).await {
