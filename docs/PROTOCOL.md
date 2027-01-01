@@ -528,7 +528,7 @@ agent. While that card is open, or was closed after the agent's latest refusal, 
 other. It withdraws the open one once the agent has sent `turn_end`, or is retired or gone; not
 while it is only down. Two get no card: one of a key account that `on_quota` can still move (a
 handoff under way, or one its host can make with `--stuck-act`, none having failed), which moves as
-above, and one whose tasks are all finished (#3260).
+above, and an implementer whose tasks are all finished (#3260).
 
 The host samples three file/cache sources every minute:
 the newest session log under `~/.codex/sessions` for codex, the

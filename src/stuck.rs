@@ -1836,8 +1836,13 @@ pub async fn check(
         cause.until = prev.cause.until().or(cause.until);
     }
     // A refusal already told is not recorded again: a program that retries writes nothing here.
-    // Nor does one whose work is finished need anything paid.
-    if cause.detail == REFUSED && (task_closed(s, id) || !card_due(host, s, events, id)) {
+    // Nor does an implementer whose work is finished need anything paid. A standing role is
+    // never finished: it goes on after a task of its own.
+    let finished = task_closed(s, id)
+        && s.roles
+            .get(id)
+            .is_some_and(|r| r.level == Level::Implementer);
+    if cause.detail == REFUSED && (finished || !card_due(host, s, events, id)) {
         return Some((cause, last_n(&screen, 5)));
     }
     // A signal-written stop still owes the host's classified record (`recorded` unset), and a
@@ -6839,6 +6844,24 @@ profile = "work"
             assert!(s.agents.get(ROOT).is_none());
             pass(&host, &mut s, &mut seen).await;
             assert_eq!(!withdrawn(&host).is_empty(), gone, "{ago}");
+        }
+    }
+
+    /// A coordinator and a lead stand on after a task of their own is done: the card comes.
+    #[tokio::test]
+    async fn a_closed_task_of_their_own_hides_no_refusal_of_a_standing_agent() {
+        for level in [Level::RootCoordinator, Level::DomainLead] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = root_state(AgentState::Done);
+            role(&mut s, ROOT, level, None);
+            let now = Utc::now();
+            let owner = Some(ROOT.to_string());
+            let t = crate::state::task_for_test("r", "t", TaskState::Completed, owner, now);
+            s.tasks.insert("task:r/1".into(), t);
+            says(&host, &mut s, ROOT, "error", Some(REFUSED_402)).await;
+            pass(&host, &mut s, &mut crate::stuck::Seen::default()).await;
+            assert_eq!(cards(&host).len(), 1, "{level:?}");
         }
     }
 
