@@ -24,6 +24,7 @@ pub(crate) mod start;
 #[cfg(test)]
 mod template;
 
+pub use claude::project_folder;
 pub(crate) use cursor::CURSOR;
 pub(crate) use grok::GROK;
 

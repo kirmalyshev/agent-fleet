@@ -304,8 +304,16 @@ fn args(at: &At<'_>) -> Result<Vec<String>> {
     })
 }
 
+/// The folder name for `path` under `<config dir>/projects/` and the scratch root: every char
+/// that is not an ASCII letter or digit a `-`.
+pub fn project_folder(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
 fn session_folders(root: &Path, tree: &str, _: DateTime<Utc>) -> Vec<PathBuf> {
-    let tree = crate::transcripts::encode(&crate::scan::real(tree));
+    let tree = project_folder(&crate::scan::real(tree));
     vec![root.join("projects").join(tree)]
 }
 
