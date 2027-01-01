@@ -509,10 +509,9 @@ pub(super) mod tests {
         assert_eq!(logged(&bed), 0);
         // Nothing made from the log sees it, the saved state file neither.
         let read = Store::open_readonly(&bed.db).unwrap();
-        assert_eq!(
-            crate::checkpoint::state_of(&read).unwrap(),
-            Default::default()
-        );
+        let mut none = crate::state::State::default();
+        none.stages_off = !crate::writers::STAGES_ON;
+        assert_eq!(crate::checkpoint::state_of(&read).unwrap(), none);
         // A read of the hub does not wait for the commit.
         assert_eq!(state(&base).await, StatusCode::OK);
         bed.closed.store(false, Ordering::SeqCst);

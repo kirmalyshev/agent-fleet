@@ -221,7 +221,9 @@ mod tests {
         };
         all.iter().for_each(|e| kept.apply(e));
         kept.trim();
-        (State::fold(&all), kept)
+        let mut state = State::fold(&all);
+        state.stages_off = !crate::writers::STAGES_ON;
+        (state, kept)
     }
 
     /// The saved state, gone on with the rest of the log as `Host::view` does.

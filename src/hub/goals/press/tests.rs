@@ -15,6 +15,8 @@ fn now() -> DateTime<Utc> {
 fn hub() -> Hub {
     let mut h = Hub::new(Store::memory().unwrap()).unwrap();
     h.state = Log::new().s;
+    // As this build's hub.
+    h.state.stages_off = !crate::writers::STAGES_ON;
     h
 }
 
@@ -448,6 +450,7 @@ fn a_task_is_put_under_a_goal_and_taken_off() {
 #[test]
 fn a_press_puts_no_task_on_a_goal_that_waits_for_the_persons_yes() {
     let mut h = hub();
+    h.state.stages_off = false;
     lead_says(&mut h, created(false));
     let interview = Known::GoalWorkflow(crate::event::GoalWorkflow {
         goal: "goal:a".into(),
@@ -467,7 +470,7 @@ fn a_press_puts_no_task_on_a_goal_that_waits_for_the_persons_yes() {
 #[test]
 fn the_hub_writes_a_goals_stages_and_the_person_answers_by_press() {
     let mut h = hub();
-    h.stages_on = true;
+    h.state.stages_off = false;
     let submit = |h: &mut Hub, agent: &str, body: Known| {
         let actor = crate::event::Actor {
             kind: crate::event::ActorKind::Agent,
@@ -550,7 +553,7 @@ fn the_hub_writes_a_goals_stages_and_the_person_answers_by_press() {
 #[test]
 fn a_goal_the_hub_writes_itself_begins_with_its_interview() {
     let mut h = hub();
-    h.stages_on = true;
+    h.state.stages_off = false;
     let actor = crate::event::Actor {
         kind: crate::event::ActorKind::Human,
         id: "human:board".into(),
@@ -572,7 +575,7 @@ fn working_goal() -> Hub {
         lead: LEAD.into(),
     };
     says(&mut h, ROOT, Known::GoalGiven(given));
-    h.stages_on = true;
+    h.state.stages_off = false;
     h
 }
 
@@ -614,7 +617,7 @@ fn a_second_goal_created_of_a_working_goals_id_starts_no_interview() {
 #[test]
 fn a_proposed_goal_the_person_accepts_begins_with_its_interview() {
     let mut h = hub();
-    h.stages_on = true;
+    h.state.stages_off = false;
     says(&mut h, ROOT, created(true));
     let accept = json!({"do": "accept", "goal": "goal:a", "version": 1});
     press(&mut h, "p1", now(), accept).unwrap();
@@ -630,7 +633,7 @@ fn a_start_without_questions_is_pressed_and_refused_with_the_switch_off() {
     let press_it = json!({"do": "no-questions", "start": "01TEXT"});
     let no = why(press(&mut h, "p1", now(), press_it.clone()));
     assert!(no.contains("does not write"), "{no}");
-    h.stages_on = true;
+    h.state.stages_off = false;
     press(&mut h, "p2", now(), press_it).unwrap();
     assert!(h.state.no_questions.contains("01TEXT"));
 }
@@ -2115,4 +2118,34 @@ fn a_flagged_retry_that_names_a_note_still_standing_is_refused() {
         assert!(book.holds(&a) && book.holds(&b));
         assert_eq!(book.entries[&b].holds, of_the_retried);
     }
+}
+
+/// #3035: rolled back to the switch off, a hub still takes the person's resume and yes on a goal
+/// that has stages, and no other press of them.
+#[test]
+fn with_the_switch_off_a_resume_and_the_yes_are_still_pressed() {
+    let mut h = working_goal();
+    let stages = |act: &str| json!({"do": "stages", "goal": "goal:a", "act": act, "why": "w"});
+    press(&mut h, "p1", now(), stages("interview")).unwrap();
+    let sum = Known::GoalSummedUp(crate::event::GoalSummedUp {
+        goal: "goal:a".into(),
+        means: "m".into(),
+        reached_when: "r".into(),
+        form: "f".into(),
+        not_wanted: "n".into(),
+        risks: "k".into(),
+    });
+    let summary = says(&mut h, LEAD, sum);
+    press(&mut h, "p2", now(), stages("pause")).unwrap();
+    h.state.stages_off = true;
+    press(&mut h, "p3", now(), stages("resume")).unwrap();
+    let yes = json!({"do": "understood", "goal": "goal:a", "summary": summary});
+    press(&mut h, "p4", now(), yes).unwrap();
+    for (i, act) in ["interview", "pause", "skip"].iter().enumerate() {
+        let no = why(press(&mut h, &format!("no{i}"), now(), stages(act)));
+        assert!(no.contains("does not write"), "{act}: {no}");
+    }
+    h.state.stages_off = false;
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    assert_eq!(written["at"]["stage"], "understood", "{written}");
 }

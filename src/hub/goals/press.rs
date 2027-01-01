@@ -520,7 +520,7 @@ impl Hub {
             start: start.to_string(),
         });
         let e = checked(event("default", now, body, None))?;
-        if let Some(why) = self.state.refuses_stages(self.stages_on, &e) {
+        if let Some(why) = self.state.refuses_stages(&e) {
             return Err(Reject::Conflict(why));
         }
         self.append_all(vec![e])?;
@@ -823,7 +823,7 @@ impl Hub {
                 ..
             } => {
                 let d = GoalRoundAnswered {
-                    goal: id,
+                    goal: id.clone(),
                     answers: answers.clone(),
                     rest_as_recommended: *rest,
                     not_yet: None,
@@ -832,7 +832,9 @@ impl Hub {
                 let events = vec![at(Known::GoalRoundAnswered(d), Some(round))];
                 (
                     events,
-                    "answered your questions (`agent-fleet goals` shows the goal)".into(),
+                    format!(
+                        "answered your questions (`agent-fleet goal interview {id}` shows them)"
+                    ),
                     "these answers change nothing",
                 )
             }
@@ -958,7 +960,7 @@ impl Hub {
                 return Err(Reject::Conflict(why).into());
             }
             let e = checked(e)?;
-            if let Some(why) = trial.refuses_stages(self.stages_on, &e) {
+            if let Some(why) = trial.refuses_stages(&e) {
                 return Err(Reject::Conflict(why).into());
             }
             let of = |state: &State| {
