@@ -1931,6 +1931,15 @@ show each tell twice.
   Without one, or when it fails or takes over 5 s, they show context used and the 5 hour and
   week limits with their reset times. It is read when the agent starts; for one already running,
   `agent-fleet restart` reads it again.
+- A Claude Code the fleet starts, the coordinator too, draws in the
+  [classic renderer](https://code.claude.com/docs/en/fullscreen) (`tui` in the fleet's own
+  settings file), so that the multiplexer keeps its text and Panes can read it back. The price, in
+  those panes only: you give up what the fullscreen renderer adds, such as mouse clicks, an input
+  box that stays at the bottom, and its flat memory in long conversations. Your own choice holds:
+  set `tui` to `"fullscreen"` in your Claude Code user settings (`/tui fullscreen` in a session of
+  your own writes it), or in a checkout's `.claude/settings.json` or `settings.local.json`, or name
+  `CLAUDE_CODE_NO_FLICKER=1` there or in the profile's `env`. A Claude Code below 2.1.110 gets no
+  setting. An agent that runs keeps what it has; the next fresh start reads your choice.
 
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)
