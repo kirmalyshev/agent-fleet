@@ -2893,8 +2893,8 @@ Flags or environment:
 
 | Variable | Flag | What |
 |---|---|---|
-| `AGENT_FLEET_INSTANCE` | `--instance` | Which fleet (default: in a herdr pane, the instance named after the session if it has a `hub` file; else `default`). |
-| `AGENT_FLEET_HUB` | `--hub` | The hub's URL, or several of the same hub, comma-separated: the first that takes the token is used. An older binary reads a list as one broken URL: set a list only on a machine whose binary has it, and go back to one URL before a rollback (default: the one this instance's hub wrote, else `http://127.0.0.1:7710`). |
+| `AGENT_FLEET_INSTANCE` | `--instance` | Which fleet (default: in a herdr pane, the instance named after the session if there is one, by its `fleet.toml` or its `hub` file; else `default`). |
+| `AGENT_FLEET_HUB` | `--hub` | The hub's URL, or several of the same hub, comma-separated: the first that takes the token is used. An older binary reads a list as one broken URL: set a list only on a machine whose binary has it, and go back to one URL before a rollback (default: the one this instance's hub wrote; for the default instance else `http://127.0.0.1:7710`). |
 | `AGENT_FLEET_HOME` | | The instance's data directory: hub log, token, spool, replica. |
 | `AGENT_FLEET_TOKEN_FILE` | `--token-file` | The bearer token (default `<data dir>/token`). |
 | `AGENT_FLEET_AGENT` | `--as` | Who is writing, `agent:<host>/<session>/<name>`. Derived inside an agent's herdr pane; set by the spawn in an Orca pane. |
@@ -2911,7 +2911,9 @@ its own directory (`instances/<name>` under the data directory), so its own hub,
 spool and replica, and its own `fleet.toml` and connected repos (`instances/<name>` under the
 config directory). Two hubs on one machine need two `--listen` ports. A host serves one instance
 and one herdr session. In a herdr pane, commands default to the instance named after the session
-once it has a `hub` file. For an instance whose hub is on another machine, a host given
+where this computer has one (its `fleet.toml` or its `hub` file; the file alone counts for the
+session that the default instance's `fleet.toml` names). Until the hub of a named instance
+has started, its commands stop and say so; they never go to the default one. For an instance whose hub is on another machine, a host given
 the address (`--hub`, `AGENT_FLEET_HUB`) writes that file once the hub has answered, unless there
 is one; without a host write it by hand: one line, the hub's URL. When the hub's address changes,
 write the new one into it: `doctor` names a file whose hub does not answer while the host's does
