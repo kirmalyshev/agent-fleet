@@ -520,7 +520,13 @@ at zero; without a cap no window and `plan` `no limit set`; on 402 `plan` `no cr
 `exhausted`. Nothing else of the answer is kept. An agent of a key account that is stopped, and
 either stopped no more than six minutes before its account was read as out or ended its turn on
 `API Error: 402` (Claude Code names that error `unknown`), is stopped on `quota` with no reset,
-and unlike other quota stops with no known reset is handed to `on_quota`.
+and unlike other quota stops with no known reset is handed to `on_quota`. An agent whose turn
+ended on `API Error: 402`, with no lead in the fleet tree that is not down and no root
+coordinator other than itself, is stopped on `quota` whatever it pays with; its host raises one
+card (`ask.raised`, cause `refused:<agent>@<host>`, the refusal as its context) and tells no
+agent. While that card is open, or was closed after the agent's latest refusal, it raises no
+other. It withdraws the open one once the agent has sent `turn_end`, or is retired or gone; not
+while it is only down (#3260).
 
 The host samples three file/cache sources every minute:
 the newest session log under `~/.codex/sessions` for codex, the

@@ -2854,10 +2854,17 @@ the key file, `key@<path>`, shared by every profile that names it. For an OpenRo
 host that has the file asks OpenRouter every 5 minutes what the key may still spend; the quota
 list and the board say `$12.34 left`, or `no limit set` for a key without a cap. With nothing
 left, or when claude reports `API Error: 402`, the profile takes no spawn and a stopped agent
-moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. The
+moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. An
+agent refused like this with nobody above it, as a coordinator, is a card in your Inbox with the
+refusal's own words; it goes once a turn of the agent ends. The
 balance of the OpenRouter account itself is not readable with an ordinary key: a capped key on
 an empty account shows money left until a request is refused. For another provider the account
 is separate, and no balance is read.
+
+A key with money left can still be refused, when what is left is less than a request may cost
+(`you requested up to N tokens, but can only afford M`). The fleet sees that at the refusal, not
+before it. The key of a coordinator started by `agent-fleet coordinator claude` is read by no
+host: only a profile's `env_file` names a key to the fleet.
 
 ### Run on Orca
 
