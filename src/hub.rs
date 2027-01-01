@@ -3836,6 +3836,12 @@ fn board_json(
     put(&mut body, b"{\"findings\":", &findings)?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
+    // Whom each waiting task waits for (#3241); a page from before reads none of it.
+    let waits: BTreeMap<&String, crate::state::TaskWait> = (projected.tasks.iter())
+        .filter_map(|(id, t)| Some((id, s.task_wait(id, t)?)))
+        .collect();
+    put(&mut body, b",\"waits\":", &waits)?;
+    put(&mut body, b",\"running_on\":", &crate::ui::running_on(s))?;
     put(&mut body, b",\"heavy\":", &crate::broadcast::queues(s))?;
     let rest = crate::idle_work::page::page(
         s,
@@ -7090,6 +7096,7 @@ mod tests {
             .await
             .unwrap();
         assert!(board["state"]["agents"].is_object() && board["findings"].is_array());
+        assert!(board["running_on"].is_object());
     }
 
     /// One more line in the log: a task write on the same task, so a long log does not mean a

@@ -5212,7 +5212,38 @@ is, so the brief would land on the dialog. The override holds for that run only 
 codex's `projects` table for it, so the path is keyed both as given and with symlinks resolved
 (codex looks up its real cwd); `~/.codex/config.toml` is not written. It also carries `-c
 check_for_update_on_startup=false`: an outdated codex otherwise opens on its update prompt, and
-the brief waits on it until the spawn times out. When an agent never goes
+the brief waits on it until the spawn times out. The fleet's guard goes the same way, in a worktree
+and in place: `-c hooks.PreToolUse=[…]` with one hook for codex's shell tool (`<this binary> hook
+bash`, any failure a refusal) and `-c hooks.state={…}` with the hash of exactly that hook as its
+trust. So codex runs it with no review, while any other unreviewed hook still waits for the person,
+whose own trusted hooks run beside it. No file is written. Codex skips a hook whose hash it does
+not take, and runs on, so the host asks it last before the start: the very file that then starts,
+in the same folder and environment, with each `-c`, `--enable` and `--disable` of the start in its
+order (the trust of the folder too, so a repository's config counts), and no model: `codex
+app-server`, method `hooks/list`. Only an answer that names the guard
+as `trusted` and enabled starts codex. Every other one (no answer in 20 s, a codex that does not
+know the question, hooks or this hook switched off in a config) fails the spawn with its reason, and
+so does a profile that gives `hooks` by `-c` itself (the fleet's would replace them) or a switch the
+question cannot carry or the fleet does not know (`--profile`, `--cd`). Before that the host reads
+`codex --help`: codex can run its screen in a server of its own in the background, whose hooks are
+not those of this start, and `--no-daemon` keeps it off that server. A codex that names the switch
+gets it, once; one that does not (older than 0.156, by codex's source), or gives no help, is refused
+with its version and `codex update`. No version is compared. The file that is asked is the one that
+starts: the host looks it up on the profile's PATH, else its own, links it as found, `codex` in
+`bin` of the agent's scratch folder, and puts that folder first on the pane's `PATH` (the same step
+as grok's). Then, as the last thing typed before the start and by a line of its own, the pane's shell
+tells what the start meets: what `command -v codex` says, and the exported `CODEX_HOME`, `HOME` and
+`PATH`, which pick codex's config. What a shell runs at each prompt counts that way too. The word has
+to be the link, and the question goes out with exactly those variables, unset where unset there. No
+answer, a broken one or one of an earlier line is no start, and each new try of a start is told
+anew. An alias, a function or another `PATH` of a start-up file fails the spawn, which says which of
+them it is, or the other file's path, and never the text of an alias or a function. A restart asks
+the same before `/exit`, with the variables of the running codex, and adds the switch; a no, or an
+environment that cannot be read, refuses it with nothing closed. It asks the agent's link, and for
+an agent from before the link the first codex on the `PATH` of the running one. Codex passes a
+call whose hook runs over its limit of 60 s, so the guard refuses by itself after 20 s
+(`AGENT_FLEET_HOOK_SECS`). An agent resumed with the arguments of an older start has no guard until
+its next spawn. When an agent never goes
 idle or done, or never takes the brief, the failed `spawn.result` ends with the last non-blank
 lines of the pane's visible screen.
 
@@ -6786,6 +6817,19 @@ Its first tab is a
 tree: each repository, its worktrees with unpushed and dirty work, what they run and their
 findings, the agents in them with state, CPU and memory, and the tasks those agents hold with
 their blockers; then agents outside a known worktree, and open tasks with no agent up, by project.
+
+**Whom a task waits for** (#3241). `/board` carries `waits`: per open task that waits, `{kind,
+who?, what, since?, timed, again?, idle, holds}`. Nothing stores it: the hub works it out from the open
+asks on the task, its holding blockers and its unfinished `task.dep`s. `kind` is `operator` (a
+question to the operator, or a blocker `owner` of `human:…` or `operator`), `outside` (an `owner`
+in free text that is none of the fleet's), `not-said` (a blocker with no owner) or `inside` (an
+agent, by id or short name, a task, a `pid`, a question to an agent, a task before it); of several,
+the first in that order, then the oldest. `timed`: a blocker holds it, which a time can end
+(`again`: its `wake_at`). `idle`: its owner agent does not work, or it has none. A page of an older
+hub finds no `waits` and shows the stored state; an older page ignores it. `holds`: a task in work
+reads `waits` in place of `working`, because a blocker or a task before it holds it or its owner
+does not work. With an open question alone and its owner at work it stays `working`, with the line
+under it.
 
 **Only what changed** (#3117). `GET /board?since=<ETag>` names the board the asker holds and is
 answered, where the hub can tell and it is at most half as large, with a delta instead of the board:

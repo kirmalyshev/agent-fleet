@@ -367,6 +367,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     eprintln!("{why}");
                     std::process::exit(2);
                 };
+                kill::refuse_after(|k| std::env::var(k).ok());
                 let mut input = String::new();
                 let read = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
                 if *grok {
@@ -1176,7 +1177,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     }
                 }
             }
-            print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
+            print!("{}", ui::ps_in(&s, now, &checkouts, &roots));
+            print!("{}", ui::waiting_tasks(&s, now))
         }
         Cmd::Room => {
             let client = ctx.client()?;

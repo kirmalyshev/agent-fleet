@@ -44,6 +44,7 @@ pub(super) const AGY: Program = Program {
         home: None,
         before_brief: BeforeBrief::Nothing,
         args: Some(args),
+        proof: None,
         log_flag: Some("--log-file"),
         resume: None,
         resume_word: "--resume",
@@ -100,6 +101,7 @@ pub(super) const AGY: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking {
         levels: &[
             &["--mode", "accept-edits"],

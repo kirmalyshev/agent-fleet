@@ -1897,6 +1897,23 @@ show each tell twice.
   holes hold there, and with no question asked they weigh more: a hook over its 30 s lets the call
   pass (#2941), the agent can edit the plugin (#2948), and `agy`'s own tools that write or delete
   files are not asked about.
+- Codex gets `hook bash` from the fleet at each spawn, in a worktree and in place, on its command
+  line and for that run only: nothing is written into the checkout or into `~/.codex`. The
+  fleet confirms exactly this one hook in your place, and no other: a hook of anybody else still
+  waits for your review, and the ones you trusted run beside it. While one waits, a spawn stops at
+  codex's question about it: review it once in codex, or remove it. The guard sees what codex runs in
+  its shell tool, not its other tools. The host asks codex
+  before each start whether it runs the guard, and starts it only on a yes. Codex says no when its
+  config, or the repository's, switches hooks off. An agent also needs a codex that knows
+  `--no-daemon`, 0.156 or newer: an older one may work in a server in the background that has no
+  guard, so it is refused (`codex update`; one before 0.126 has no such command, install it anew).
+  A codex agent that runs while you update the fleet goes on, and meets this at its next start. A
+  restart asks again before it closes anything. The codex that is asked is the one that starts, with
+  the `CODEX_HOME` and `HOME` of the agent's own shell: if a
+  start-up file of the host's shell makes `codex` an alias, a function or another program, the
+  spawn is refused and says which of them it is, never what an alias or a function holds. In the
+  `args` of a codex profile use `-c key=value` in place of `--profile`, which cannot be asked about. On
+  [T3 Code](#run-on-t3-code) the fleet hands codex no arguments, so it runs without the guard there.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
   The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every
@@ -2540,6 +2557,11 @@ shapes as in Panes and in the Agents and Tree tables: a spinner while it works, 
 waits for a person, a check when done, a ring when idle, a triangle when stuck. A name whose agent
 has a terminal in Panes is a link to it; Alt+O on the card in focus goes to the lead's when the card
 names one and else the asker's. A Kanban card has **Open pane** for its agent.
+Under an agent's name on the Agents tab a line says what it runs on, and so do a task's
+**Details** on Tasks and its Kanban card, of the agent that works on it: `Claude Code · Opus 5.6`.
+The model is the one it wrote most with on the newest day its host counted [tokens](#tokens) for
+it, so an agent whose helpers wrote more than it did shows theirs. With no count, the profile stands
+in its place: `Cursor · profile fast`.
 On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
 with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
 not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
@@ -3226,6 +3248,28 @@ could not be written, the command ends with an error and prints the one that wri
 tasks that nobody holds, or a person does, go to their lead, all in one message a day, which says of
 each whether anybody has begun or who holds it. A yes on a card makes no task yet: the lead that asked makes it in the same turn, with
 `agent-fleet task add <task> --queued --due <time>`.
+
+**When a task waits** (#3241), `task ls`, `ps`, `agent-fleet tui`, the board's Tasks and Kanban
+say for whom, and `task show` says it in a whole sentence. The state reads `waits` in place of plain
+`working`, but for an open question while its agent works: a question stops no agent. It is read
+from what holds the task: an open question, a blocker, or a task before it. Name the party of a
+blocker with `--owner`:
+
+```sh
+agent-fleet block 7-release "a key for the test payments" --owner "Acme support" --until "they send it"
+```
+
+| `--owner` | The task says |
+|---|---|
+| an agent, by its id or short name, or a task | `Waits for <it>` |
+| `human:<name>` or `operator` | `Waits for the operator` (on the board: `Waits for you`) |
+| anything else, in your words | `Waits for <that>, outside the fleet`, with the time of the next look or `no next look set`, and `no agent works on it` when its owner does not work |
+| none | `Waits, for whom is not said` |
+
+A mistyped name of an agent therefore reads as outside the fleet. Of several waits the task says
+one: the operator, else outside, else not said, else inside. `ps` lists the ones an agent holds;
+queued ones are in `task ls`. The task's state and every ring stay
+as they are.
 
 ## When an agent stops
 
