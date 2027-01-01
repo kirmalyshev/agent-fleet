@@ -14,7 +14,7 @@ use crate::cmdline::{homebrew_opt, sh_quote, this_exe};
 /// How often a missing program is looked for again, a second apart: an install takes the file
 /// away for a moment.
 const LOOKS: u32 = 5;
-/// The seconds the guard has for its answer: claude passes a call whose hook runs out of time.
+/// The seconds the guard has for its answer; a call it has not judged by then is refused.
 const OWN_SECS: u32 = 20;
 const MATCHER: &str = "Bash|exec";
 const PATH_IS: &str = "af_p=";
@@ -60,8 +60,7 @@ fn command(program: &Path) -> String {
     )
 }
 
-/// The path in the guard's entry of `settings`; `None` for one that looks on the `PATH` alone,
-/// as every entry did before.
+/// The path in the guard's entry of `settings`; `None`: it names none.
 pub(crate) fn named_in(settings: &Value) -> Option<PathBuf> {
     let groups = settings["hooks"]["PreToolUse"].as_array()?;
     let commands = groups
