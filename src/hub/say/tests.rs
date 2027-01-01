@@ -329,9 +329,9 @@ fn goal() -> About {
 
 fn led(h: &mut Hub) {
     let data = json!({ "goal": GOAL, "project": "recipes", "text": "Old recipes can be found" });
-    put(h, "human:kim", "goal.created", None, data);
+    put(h, event::BOARD_ACTOR, "goal.created", None, data);
     let data = json!({ "goal": GOAL, "lead": LEAD });
-    put(h, "human:kim", "goal.given", None, data);
+    put(h, event::BOARD_ACTOR, "goal.given", None, data);
 }
 
 #[test]
