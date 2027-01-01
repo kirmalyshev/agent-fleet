@@ -43,11 +43,11 @@ pub fn agent_fleet_clear() -> Command {
 
 /// The system's tools a test may find. An agent program may be installed beside them, and no
 /// test may start a real one: a stand-in comes before them by [`path_without_agents`].
-const TOOLS: &str = "awk base64 basename bash cargo cat chmod cmp cp curl cut date df diff dirname du echo env \
-    expr false find getconf git grep head hostname id kill launchctl ln loginctl ls lsof mkdir \
-    mkfifo mktemp mv nice node openssl pgrep pmset printf ps python3 readlink realpath rm \
-    rmdir rustc script sed seq setsid sh sleep sort ss stat stty sysctl systemctl systemd-run \
-    tail tee timeout tmux touch tr true uname vm_stat wc xargs xcrun";
+const TOOLS: &str = "awk base64 basename bash cargo cat chmod clear cmp cp curl cut date df diff dirname du \
+    echo env expr false find getconf git grep head hostname id kill launchctl ln loginctl ls \
+    lsof mkdir mkfifo mktemp mv nice node openssl pgrep pmset printf ps python3 readlink \
+    realpath rm rmdir rustc script sed seq setsid sh sleep sort ss stat stty sysctl systemctl \
+    systemd-run tail tee timeout tmux touch tr true uname vm_stat wc xargs xcrun";
 
 /// A `PATH` of links to [`TOOLS`] alone, in one folder for all tests of the build.
 #[allow(dead_code)] // Not every test binary runs the program.
