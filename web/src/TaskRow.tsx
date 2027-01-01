@@ -69,7 +69,7 @@ export const UNDER_WORDS = 'calc(8px + var(--spacing-2))';
 export const FLUSH = {marginInlineStart: 'calc(-1 * var(--spacing-3))'} as const;
 
 /** The report, two lines of it until opened; the button only where something is cut. */
-function Report({text}: {text: string}) {
+function Report({text, children}: {text: string; /** What stands under it: a press to close the whole of it comes last. */ children?: ReactNode}) {
   const box = useRef<HTMLDivElement>(null);
   const [isWhole, setWhole] = useState(false);
   const [isCut, setCut] = useState(false);
@@ -84,7 +84,9 @@ function Report({text}: {text: string}) {
           {text}
         </Text>
       </div>
-      {isCut && <Button label={isWhole ? 'Close the report' : 'Whole report'} size="sm" variant="ghost" style={FLUSH} onClick={() => setWhole(!isWhole)} />}
+      {isCut && !isWhole && <Button label="Whole report" size="sm" variant="ghost" style={FLUSH} onClick={() => setWhole(true)} />}
+      {children && <div style={{alignSelf: 'stretch'}}>{children}</div>}
+      {isCut && isWhole && <Button label="Close the report" size="sm" variant="ghost" style={FLUSH} onClick={() => setWhole(false)} />}
     </VStack>
   );
 }
@@ -158,8 +160,7 @@ export function TaskRow({line, skew, hasHosts, onClear, end, under}: {line: Line
               {line.note}
             </Text>
           )}
-          {line.report && <Report text={line.report} />}
-          {line.report && end}
+          {line.report && <Report text={line.report}>{end}</Report>}
         </div>
       )}
       {under}

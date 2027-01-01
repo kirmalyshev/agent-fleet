@@ -2,7 +2,7 @@
 import {chromium} from 'playwright';
 import {appFile, boardPage} from './appFiles.ts';
 import {fontAt} from './fontFiles.ts';
-import {BARE, board, reportTalk, taskTalk} from './sayFixture.ts';
+import {BARE, LINKED, board, linkedTalk, reportTalk, taskTalk} from './sayFixture.ts';
 
 const [, , out = '.', mode = 'after'] = process.argv;
 const isBefore = mode === 'before';
@@ -22,7 +22,7 @@ for (const scheme of ['dark', 'light'] as const) {
         if (font) return route.fulfill({contentType: 'font/woff2', body: font});
         if (pathname === '/board') return route.fulfill({json: board()});
         if (pathname === '/board/panes') return route.fulfill({json: {panes: []}});
-        if (pathname === '/board/say') return route.fulfill({json: searchParams.get('task') ? taskTalk() : reportTalk()});
+        if (pathname === '/board/say') return route.fulfill({json: searchParams.get('task') === LINKED ? linkedTalk() : searchParams.get('task') ? taskTalk() : reportTalk()});
         return route.fulfill({status: 404});
       });
       await page.goto('http://hub.invalid/#tab=inbox&token=picture');
@@ -36,6 +36,7 @@ for (const scheme of ['dark', 'light'] as const) {
       await page.close();
     };
     await shoot('task', `#tasks/task=${encodeURIComponent(BARE)}`);
+    await shoot('linked', `#tasks/task=${encodeURIComponent(LINKED)}`);
     await shoot('kanban', '#kanban');
     await shoot('report', '#inbox', async page => {
       const more = page.getByRole('button', {name: 'Whole report'});

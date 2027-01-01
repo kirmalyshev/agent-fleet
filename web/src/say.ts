@@ -15,7 +15,7 @@ export type Asked = {id: string; question: string; by: string; since?: string; y
 export type SaidBefore = {id: string; text: string; to: string; since: string; state: Given['state']};
 
 /** `GET /board/say`. `to`: nobody is up where it is null. */
-export type Talk = {to: To | null; questions: Asked[]; said: SaidBefore[]; /** The hub still reads its log: older questions are missing. */ reading?: boolean};
+export type Talk = {to: To | null; questions: Asked[]; said: SaidBefore[]; /** Why older questions are missing: the hub still reads its log, or cannot. */ missing?: string};
 
 export const talkPath = (about: About) => `/board/say?${new URLSearchParams(about as Record<string, string>)}`;
 
@@ -27,10 +27,13 @@ export const nameOf = ({agent, as}: To) => (as === 'coordinator' ? 'the coordina
 /** Said under the field before anything is sent. */
 export function goesTo(to: To | null): string {
   if (!to) return 'Nobody is up to read it: no owner, no lead and no coordinator. What you type is kept.';
-  if (to.as === 'owner') return `Goes to ${short(to.agent)}, who has this task.`;
-  if (to.as === 'lead') return `Goes to ${short(to.agent)}, the lead: nobody who has the task is up.`;
-  return 'Goes to the coordinator.';
+  if (to.as === 'owner') return `Goes to ${short(to.agent)}, who has this task. An answer comes as a card, or in its pane.`;
+  if (to.as === 'lead') return `Goes to ${short(to.agent)}, the lead: nobody at work on the task is up. An answer comes as a card, or in its pane.`;
+  return 'Goes to the coordinator. The answer comes as a report in the Inbox.';
 }
+
+/** Said once it has gone: also that it went to another than the page had shown. */
+export const wentTo = (to: To, shown: string) => `Sent to ${nameOf(to)}${to.agent === shown ? '' : `, as ${short(shown)} no longer has it or is not up`}.`;
 
 /** How far a message got, in words. */
 export const ARRIVED: Record<Given['state'], string> = {
@@ -44,25 +47,25 @@ export const ARRIVED: Record<Given['state'], string> = {
 /** One message, from the button to the hub's word: a word on another press changes nothing. */
 export type Saying =
   | {at: 'idle'}
-  | {at: 'sending'; press: string; text: string; to: string}
-  | {at: 'failed'; press: string; text: string; to: string; error: string}
-  | {at: 'sent'; to: To};
+  | {at: 'sending'; press: string; text: string; shown: string}
+  | {at: 'failed'; press: string; text: string; shown: string; error: string}
+  | {at: 'sent'; to: To; /** Whom the page had named. */ shown: string};
 
 export type Reply = {ok: true; to: To} | {ok: false; error: string};
 
-/** `null`: not taken. The same words to the same agent again are the same press, so the hub takes them once. */
-export function said(was: Saying, text: string, to: string, id: () => string): Extract<Saying, {at: 'sending'}> | null {
+/** `null`: not taken. The same words again are the same press, so the hub takes them once. */
+export function said(was: Saying, text: string, shown: string, id: () => string): Extract<Saying, {at: 'sending'}> | null {
   if (was.at === 'sending' || !text) return null;
-  const isAgain = was.at === 'failed' && was.text === text && was.to === to;
-  return {at: 'sending', press: isAgain ? was.press : id(), text, to};
+  const isAgain = was.at === 'failed' && was.text === text;
+  return {at: 'sending', press: isAgain ? was.press : id(), text, shown};
 }
 
 export function heard(was: Saying, press: string, reply: Reply): Saying {
   if (was.at !== 'sending' || was.press !== press) return was;
-  return reply.ok ? {at: 'sent', to: reply.to} : {...was, at: 'failed', error: reply.error};
+  return reply.ok ? {at: 'sent', to: reply.to, shown: was.shown} : {...was, at: 'failed', error: reply.error};
 }
 
-export async function postSay(token: string, body: About & {press: string; text: string; to: string}): Promise<Reply> {
+export async function postSay(token: string, body: About & {press: string; text: string}): Promise<Reply> {
   let reply: Response;
   try {
     reply = await fetch('/board/say', {

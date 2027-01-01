@@ -63,3 +63,4 @@ export const taskTalk = (): Talk => ({
   said: [{id: 'm1', text: 'The search is out now. Please go on with the import.', to: WRITER, since: ago(4), state: 'read'}],
 });
 export const reportTalk = (): Talk => ({to: {agent: COORDINATOR, as: 'coordinator'}, questions: [], said: []});
+export const linkedTalk = (): Talk => ({to: {agent: LEAD, as: 'owner'}, questions: [], said: []});

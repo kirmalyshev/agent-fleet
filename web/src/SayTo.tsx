@@ -11,7 +11,7 @@ import {Composer, SentFiles} from './Attach.tsx';
 import {composed, isUploading, plain} from './attach.ts';
 import {ago} from './goalsView.ts';
 import {cardOf, setCard, useKept, wordsArrived, wordsPlace} from './inboxStore.ts';
-import {ARRIVED, goesTo, heard, nameOf, postSay, said, talkPath, type About, type Saying, type SaidBefore, type Talk} from './say.ts';
+import {ARRIVED, goesTo, heard, postSay, said, talkPath, type About, type Saying, type SaidBefore, type Talk, wentTo} from './say.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
 import {askSoon, useAsked} from './useAsked.ts';
 
@@ -50,7 +50,7 @@ export function SayTo({about, token, skew, label, isOpenedHere}: {about: About; 
     if (!sending) return;
     const sent = cardOf(place);
     put(sending);
-    const reply = await postSay(token, {...about, press: sending.press, text, to: sending.to});
+    const reply = await postSay(token, {...about, press: sending.press, text});
     put(heard(held.current, sending.press, reply));
     if (reply.ok) wordsArrived(place, sent);
     askSoon(talkPath(about), token);
@@ -68,7 +68,7 @@ export function SayTo({about, token, skew, label, isOpenedHere}: {about: About; 
       <HStack gap={3} vAlign="center" wrap="wrap">
         <Button label="Send" variant="primary" size={isMobile ? 'lg' : 'md'} isDisabled={!canSend} isLoading={state.at === 'sending'} onClick={() => void send()} />
         <div role="status" style={{flex: '1 1 200px', minWidth: 0}}>
-          <Small>{state.at === 'sent' && !text ? `Sent to ${nameOf(state.to)}.` : talk ? goesTo(talk.to) : 'Asking the hub who gets it…'}</Small>
+          <Small>{state.at === 'sent' && !text ? wentTo(state.to, state.shown) : talk ? goesTo(talk.to) : 'Asking the hub who gets it…'}</Small>
         </div>
       </HStack>
     </VStack>

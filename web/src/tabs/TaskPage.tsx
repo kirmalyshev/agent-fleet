@@ -23,7 +23,7 @@ import {SayTo, useTalk} from '../SayTo.tsx';
 import {talkPath, type Asked} from '../say.ts';
 import {tabAddress} from '../taskView.ts';
 import {askError, askStatus, isSettled} from '../useAsked.ts';
-import {Crumb, Dim, Section, Words} from './goalParts.tsx';
+import {Crumb, Dim, Section, TALL, Words} from './goalParts.tsx';
 import {Gone} from './marks.tsx';
 
 /** One question, with its answer or where to give it. */
@@ -88,6 +88,8 @@ export function TaskPage({id, board, token, skew}: {id: string; board: Board; to
       <VStack gap={3}>
         <Heading level={1} wordBreak="break-word">{task.title || id.replace(/^task:/, '')}</Heading>
         {isMobile && <Text type="code" color="secondary" wordBreak="break-word">{id.replace(/^task:/, '')}</Text>}
+        {/* Kanban and Tasks led straight to it before: here it stands by the title. */}
+        {webUrl(task.url) && <Text display="block" wordBreak="break-word"><ExtLink href={task.url!} hasUnderline tooltip={task.url!} style={isMobile ? TALL : undefined}>{`Open ${refLabel(task.url!)}`}</ExtLink></Text>}
         <ForGoal task={task} board={board} />
         <Card padding={isMobile ? 3 : 4}>
           <VStack gap={2}>
@@ -95,7 +97,6 @@ export function TaskPage({id, board, token, skew}: {id: string; board: Board; to
             <Fact name="Owner">{has ? <Person agent={has} board={board} /> : <Text color="secondary">{last ? `nobody now; ${short(last)} had it` : 'nobody'}</Text>}</Fact>
             {task.lead && task.lead !== has && <Fact name="Lead"><Person agent={task.lead} board={board} /></Fact>}
             {blockers.length > 0 && <Fact name="Waits for">{blockers.map(b => <Words key={b.what}>{b.what}</Words>)}</Fact>}
-            {webUrl(task.url) && <Fact name="Outside"><ExtLink href={task.url!}>{refLabel(task.url!)}</ExtLink></Fact>}
           </VStack>
         </Card>
       </VStack>
@@ -105,8 +106,9 @@ export function TaskPage({id, board, token, skew}: {id: string; board: Board; to
             {failed ? <Dim>{failed}</Dim> : !talk ? (isSettled(talkPath(about), token) ? <Dim>The hub did not answer. The page asks again.</Dim> : <Skeleton width="100%" height={56} />) : talk.questions.length ? (
               <Card padding={0}><List hasDividers density="balanced">{talk.questions.map(q => <Question key={q.id} of={q} now={now} />)}</List></Card>
             ) : (
-              <Dim>{talk.reading ? 'The hub still reads its log: questions come in a moment.' : 'Nobody has asked anything about this task.'}</Dim>
+              !talk.missing && <Dim>Nobody has asked anything about this task.</Dim>
             )}
+            {talk?.missing && <Dim>{`Older questions are missing: ${talk.missing}.`}</Dim>}
           </Section>
           <Section title="Write about this task">
             <SayTo about={about} token={token} skew={skew} label="A question, a change, or what to do next" />
