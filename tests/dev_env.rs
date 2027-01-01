@@ -25,6 +25,8 @@ struct Repo {
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        // Without the system's settings `tests/no-upkeep.gitconfig` is not read either.
+        .args(["-c", "maintenance.auto=false"])
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")

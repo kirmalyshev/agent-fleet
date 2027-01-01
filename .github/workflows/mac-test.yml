@@ -26,6 +26,7 @@ jobs:
       # As rust.yml's Mac jobs build, so that their cache fits.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      GIT_CONFIG_SYSTEM: ${{ github.workspace }}/tests/no-upkeep.gitconfig
     steps:
     - id: started
       timeout-minutes: 1

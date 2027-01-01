@@ -17,6 +17,8 @@ env:
   # a quarter of the cache.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # The tests' clones start no upkeep of git's own (#2306); `.agent-fleet/ready.sh` has it for a tree.
+  GIT_CONFIG_SYSTEM: ${{ github.workspace }}/tests/no-upkeep.gitconfig
 
 # A push to main is a group of its own, so each merge runs its Linux jobs at once and fills the
 # cache; only the Mac jobs wait their turn (below). A PR's newer push cancels the older run.

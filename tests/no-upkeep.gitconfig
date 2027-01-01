@@ -1,0 +1,5 @@
+# git's settings for a run of the tests (#2306), named by GIT_CONFIG_SYSTEM. After a commit, a
+# fetch or a merge git starts an upkeep nobody waits for, which can write into a test's folder
+# while the test takes it away. A clone's own `maintenance.auto true` is stronger than this.
+[maintenance]
+	auto = false
