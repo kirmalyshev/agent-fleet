@@ -3260,7 +3260,12 @@ any profile, and then needs `--reason` too.
 
 1. **Issue.** One issue, one branch, one pull request.
 2. **Spawn.** The host makes a worktree and a branch for the agent, runs the `ready` hook,
-   starts the program in a herdr pane and types the brief into it.
+   starts the program in a herdr pane with its brief: claude and codex get it in a file that
+   their first message names; every other program (and T3 Code) has it typed or sent to it once
+   it waits at its prompt. Where no turn of that first message is seen within 150 s the spawn
+   fails and its pane closes, also when the program was only slow to start one or wrote its
+   session file elsewhere: look at the worktree before you give the task out again. After a
+   compaction the agent has only its program's own summary of the brief; the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
 4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead

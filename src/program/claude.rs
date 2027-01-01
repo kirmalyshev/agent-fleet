@@ -6,13 +6,14 @@ use super::screen::{
     Blocking, Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open,
     draft,
 };
-use super::start::{At, BeforeBrief, Coordinator, Guard, Old, Setup, Start, kept};
+use super::start::{At, BeforeBrief, Coordinator, Guard, Old, SessionFile, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, SignIn, TokenLog};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod sessions;
 
@@ -45,6 +46,13 @@ pub(super) const CLAUDE: Program = Program {
         setup: Setup::Claude,
         home: Some(("CLAUDE_CONFIG_DIR", ".claude")),
         before_brief: BeforeBrief::InputBox,
+        first_message: Some(&["--", "{line}"]),
+        session_file: Some(SessionFile {
+            env: "CLAUDE_CONFIG_DIR",
+            dot: ".claude",
+            folders: session_folders,
+            said: user_said,
+        }),
         args: Some(args),
         proof: None,
         log_flag: None,
@@ -388,6 +396,24 @@ fn args(at: &At<'_>) -> Result<Vec<String>> {
     } else {
         Vec::new()
     })
+}
+
+/// The folder name for `path` under `<config dir>/projects/` and the scratch root: every char
+/// that is not an ASCII letter or digit a `-`.
+pub fn project_folder(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn session_folders(root: &Path, tree: &str, _: DateTime<Utc>) -> Vec<PathBuf> {
+    let tree = project_folder(&crate::scan::real(tree));
+    vec![root.join("projects").join(tree)]
+}
+
+fn user_said(entry: &Value) -> Option<&Value> {
+    (entry["type"] == "user" && entry["message"]["role"] == "user")
+        .then(|| &entry["message"]["content"])
 }
 
 fn resume(session: &str, args: &[String]) -> Vec<String> {

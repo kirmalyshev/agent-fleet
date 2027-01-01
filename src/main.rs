@@ -42,6 +42,7 @@ mod doctor;
 mod ended;
 mod event;
 mod files;
+mod first_turn;
 mod fleet_config;
 mod flow;
 mod follow;
