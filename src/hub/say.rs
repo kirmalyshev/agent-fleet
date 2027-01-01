@@ -86,8 +86,6 @@ struct Question {
     question: String,
     /// The words, when, and the agent that answered; no agent: the person.
     answer: Option<(String, DateTime<Utc>, Option<String>)>,
-    /// It waits for an answer.
-    open: bool,
 }
 
 /// A text without the line that says what it is about: the person's words alone. Only the hub's
@@ -393,7 +391,6 @@ impl Hub {
                     by: e.asker.clone().unwrap_or_else(|| e.by.clone()),
                     question: e.question.clone().unwrap_or_default(),
                     answer: Some((e.words.clone(), e.at, by)),
-                    open: false,
                 },
             );
         }
@@ -415,7 +412,6 @@ impl Hub {
                 task: ask.task.clone(),
                 by: ask.by.clone(),
                 question: ask.question.clone(),
-                open: answer.is_none(),
                 answer,
             };
             found.insert(id, q);
