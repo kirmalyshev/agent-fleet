@@ -475,7 +475,8 @@ async fn once(
     check(gate, until).await?;
     if let Some(free) = free {
         // Only a look asked for after it counts: the multiplexer's word of a question comes late,
-        // and a slow answer, that of the check above too, may be from before it.
+        // and a slow answer may be from before it. So the check above is no look, with no time to
+        // wait either: where each call is slow, it is the second answer that tells of the question.
         let counts = Instant::now() + free;
         let mut round = 2 * asked.elapsed();
         // The look is the last thing before the write, the multiplexer asked once for each.
