@@ -19,7 +19,7 @@ const UNWRITTEN: &str = "its removal could not be written down";
 const HALF: &str = "a removal stopped half way here, and the rest is not finished";
 
 /// What the pass is given besides the entries.
-pub struct Around<'a> {
+pub struct Around<'a, 'k> {
     /// The user whose leftovers go.
     pub uid: u32,
     /// An entry that is, or holds, one of these is not a leftover and is passed over.
@@ -29,7 +29,7 @@ pub struct Around<'a> {
     /// Where what goes is written down.
     pub data_dir: &'a Path,
     /// A folder that holds a tree a person keeps stays.
-    pub(crate) kept: super::Answers<'a>,
+    pub(crate) kept: super::Answers<'k>,
 }
 
 /// The temp dirs the pass looks in, canonical.
@@ -112,7 +112,7 @@ pub fn memory_full(
 /// Remove the old leftovers directly under `roots`.
 pub async fn sweep_tmp(
     roots: &[PathBuf],
-    around: &Around<'_>,
+    around: &Around<'_, '_>,
     probe: Prober,
     pr_head: PrHead,
     rep: &mut Report,
@@ -293,7 +293,7 @@ struct Stopped {
 async fn remove(
     path: &Path,
     bytes: u64,
-    around: &Around<'_>,
+    around: &Around<'_, '_>,
     probe: Prober,
     pr_head: PrHead,
 ) -> Result<(), Box<Stopped>> {
