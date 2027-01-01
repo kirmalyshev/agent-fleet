@@ -12,7 +12,7 @@ import {Token} from '@astryxdesign/core/Token';
 import {AgentLink} from '../agentLink.tsx';
 import {SentFiles} from '../Attach.tsx';
 import {plain} from '../attach.ts';
-import {age, taskState, type Board} from '../board.ts';
+import {age, type Board} from '../board.ts';
 import {State} from '../Cells.tsx';
 import {ExtLink} from '../ExtLink.tsx';
 import {ForGoal} from '../ForGoal.tsx';
@@ -23,6 +23,7 @@ import {SayTo, useTalk} from '../SayTo.tsx';
 import {talkPath, type Asked} from '../say.ts';
 import {tabAddress} from '../taskView.ts';
 import {askError, askStatus, isSettled} from '../useAsked.ts';
+import {taskReads, waitWords} from '../waits.ts';
 import {Crumb, Dim, Section, TALL, Words} from './goalParts.tsx';
 import {Gone} from './marks.tsx';
 
@@ -80,6 +81,7 @@ export function TaskPage({id, board, token, skew}: {id: string; board: Board; to
   if (!task) return <VStack gap={6}>{crumb}<Gone says="This task is not on the board any more." /></VStack>;
   const {owner, last_owner: last} = task.phase as {owner?: string; last_owner?: string};
   const has = owner ?? task.owner ?? undefined;
+  const {state, wait} = taskReads(id, task, board.waits);
   const blockers = Object.values(board.state.blockers ?? {}).filter(b => b.task === id);
   const failed = talk ? undefined : askError(talkPath(about), token) ?? (askStatus(talkPath(about), token) ? 'The hub does not say what was asked about it.' : undefined);
   return (
@@ -93,10 +95,13 @@ export function TaskPage({id, board, token, skew}: {id: string; board: Board; to
         <ForGoal task={task} board={board} />
         <Card padding={isMobile ? 3 : 4}>
           <VStack gap={2}>
-            <Fact name="State"><HStack gap={2} vAlign="center"><State state={taskState(task) ?? 'unknown'} /><Text type="supporting" color="secondary">{`for ${age(now - Date.parse(task.since))}`}</Text></HStack></Fact>
+            <Fact name="State">
+              <HStack gap={2} vAlign="center"><State state={state || 'unknown'} /><Text type="supporting" color="secondary">{`for ${age(now - Date.parse(task.since))}`}</Text></HStack>
+              {wait && <Text type="supporting" display="block" wordBreak="break-word">{waitWords(wait, now)}</Text>}
+            </Fact>
             <Fact name="Owner">{has ? <Person agent={has} board={board} /> : <Text color="secondary">{last ? `nobody now; ${short(last)} had it` : 'nobody'}</Text>}</Fact>
             {task.lead && task.lead !== has && <Fact name="Lead"><Person agent={task.lead} board={board} /></Fact>}
-            {blockers.length > 0 && <Fact name="Waits for">{blockers.map(b => <Words key={b.what}>{b.what}</Words>)}</Fact>}
+            {blockers.length > 0 && <Fact name="Blocked by">{blockers.map(b => <Words key={b.what}>{b.what}</Words>)}</Fact>}
           </VStack>
         </Card>
       </VStack>

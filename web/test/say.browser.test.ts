@@ -79,6 +79,28 @@ test('a web address stands by the title, and the page tells of a task that is go
     await page.getByText('This task is not on the board any more.').waitFor();
   }));
 
+for (const size of ['wide', 'phone'] as const) {
+  test(`a waiting task says the same on its page as in the list (${size})`, () => {
+    const data = board();
+    const wait = {kind: 'outside', who: 'Acme support', what: 'The key for the old cards', timed: true, idle: false} as const;
+    data.waits = {[BARE]: {...wait, holds: true}, [LINKED]: {...wait, holds: false}};
+    data.state.blockers = {b1: {task: BARE, what: wait.what}};
+    const words = 'Waits for Acme support, outside the fleet · no next look set';
+    return open('#tasks', async page => {
+      await page.getByText(words, {exact: true}).first().waitFor();
+      for (const [id, state] of [[BARE, 'waits'], [LINKED, 'working']] as const) {
+        await page.goto(`http://hub.invalid/${at(id)}`);
+        const task = page.locator(`[data-task="${id}"]`);
+        await task.getByText(words, {exact: true}).waitFor();
+        // The owner's own state stands after its name, so the task's is the first.
+        assert.equal(await task.getByText(/^(waits|working)$/).first().innerText(), state);
+        assert.equal(await task.getByText(/Waits for/).count(), 1);
+        assert.equal(await task.getByText(wait.what, {exact: true}).count(), id === BARE ? 1 : 0);
+      }
+    }, {data, size});
+  });
+}
+
 for (const [size, scheme] of [['wide', 'dark'], ['phone', 'light']] as const) {
   test(`words on a task are sent once and the page says who got them (${size}, ${scheme})`, () =>
     open(at(BARE), async (page, sent) => {
