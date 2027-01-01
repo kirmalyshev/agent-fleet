@@ -1914,6 +1914,7 @@ impl Host {
                                 answer: None,
                                 reason: "the repository's cleanup has been good for a week".into(),
                                 standing: None,
+                                quoted: None,
                             });
                             is_all &= self.publish(self.presence(body).re(id)).await;
                         }

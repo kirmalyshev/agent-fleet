@@ -1608,6 +1608,7 @@ async fn withdraw_refusal_cards(host: &Host, s: &State, events: &[Event], now: D
             answer: None,
             reason: reason.into(),
             standing: None,
+            quoted: None,
         });
         host.publish(host.presence(body).re(card)).await;
     }
@@ -6799,6 +6800,7 @@ profile = "work"
             answer: None,
             reason: "closed by the person".into(),
             standing: None,
+            quoted: None,
         });
         happens(&host, &mut s, closed, Some(&cards(&host)[0].0)).await;
         for _ in 0..2 {

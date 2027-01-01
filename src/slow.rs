@@ -1281,6 +1281,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                         answer: None,
                         reason,
                         standing: None,
+                        quoted: None,
                     }))
                     .re(ask),
                 )
@@ -3749,6 +3750,7 @@ mod tests {
                 answer: None,
                 reason: "cleared".into(),
                 standing: None,
+                quoted: None,
             }),
         );
         w.re = Some("esc1".into());

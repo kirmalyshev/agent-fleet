@@ -2129,6 +2129,7 @@ mod tests {
                         answer: words,
                         reason: "r".into(),
                         standing: None,
+                        quoted: None,
                     }),
                 );
                 answer.actor.id = ROOT.into();
@@ -2441,6 +2442,7 @@ mod tests {
                     answer: None,
                     reason: "r".into(),
                     standing: None,
+                    quoted: None,
                 }),
             );
             e.re = Some(re.into());
@@ -3106,6 +3108,7 @@ mod tests {
                 answer: None,
                 reason: "merged already".into(),
                 standing: None,
+                quoted: None,
             }),
         )
         .re(&aid);
@@ -3319,6 +3322,7 @@ mod tests {
                     answer: None,
                     reason: "x".into(),
                     standing: None,
+                    quoted: None,
                 }),
             )
             .re(&aid)
@@ -3343,6 +3347,7 @@ mod tests {
                     answer: None,
                     reason: "x".into(),
                     standing: None,
+                    quoted: None,
                 }),
             )
             .re(&ask2.id)
@@ -3778,6 +3783,7 @@ mod tests {
                     reason: "answered in chat".into(),
                     answer: Some("yes, merge".into()),
                     standing: None,
+                    quoted: None,
                 }),
             )
             .re(&chat.id)
