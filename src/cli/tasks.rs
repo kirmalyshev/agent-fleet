@@ -2454,9 +2454,6 @@ mod tests {
         server.abort();
     }
 
-    /// #2509: the sequence of 26 Dec replayed. The repeats are refused with the earlier answers,
-    /// the card after "already decided" goes to the lead above, and `decisions` finds the first
-    /// answer.
     /// #3339: `unblock` says that it ended a hold only when it did. A hold that a restart dropped
     /// and that came back under another id is still open; the old id is refused.
     #[tokio::test]
@@ -2574,6 +2571,9 @@ mod tests {
         server.abort();
     }
 
+    /// #2509: the sequence of 26 Dec replayed. The repeats are refused with the earlier answers,
+    /// the card after "already decided" goes to the lead above, and `decisions` finds the first
+    /// answer.
     #[tokio::test]
     async fn a_repeated_card_is_refused_or_goes_to_the_lead() {
         use crate::event::{AgentRole, AgentUp, Level};
