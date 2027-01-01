@@ -347,6 +347,7 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
         outcome,
         id: "x3",
         at,
+        quoted: false,
     };
     // `c1` and `x1` are of an older attempt.
     let events = [

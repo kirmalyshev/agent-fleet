@@ -1720,4 +1720,4 @@ pub(super) async fn get_reached(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::hub) mod tests;
