@@ -1053,8 +1053,6 @@ async fn run_spawn(
             level: r.level,
             scratch: scratch.as_deref(),
             args: &prof.args,
-            env: &prof.env,
-            unset: &prof.unset_env,
             given: shell,
         })?;
         prof.args.extend(more);
@@ -1076,6 +1074,9 @@ async fn run_spawn(
         }
         _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
+    // Last, with every argument it will have.
+    let (env, unset) = (&prof.env, &prof.unset_env);
+    crate::program::start::proved(&prof.kind, &prof.args, &wt, env, unset).await?;
     let pane = made.pane.as_deref().unwrap_or_default();
     // A coordinator or a lead (#1538), whichever brief file it was rendered from.
     let brief = match r.level {
@@ -7620,19 +7621,18 @@ profile = "devin"
         }
     }
 
-    /// It would skip the guard and run on: nothing is typed into its pane, and the spawn says why.
-    #[tokio::test]
-    async fn a_codex_that_would_skip_the_guard_is_not_started() {
+    /// A spawn of codex in a worktree that holds `config` as the repository's, under `more` of
+    /// its profile: how it ended, and whether the program was started.
+    async fn guarded_codex(config: &str, more: &str) -> (Option<String>, bool) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         let codex = "[profiles.codex]\nkind = \"codex\"\nprefix = \"cx-\"\n";
-        std::fs::write(&toml_path, format!("{body}\n{codex}")).unwrap();
+        std::fs::write(&toml_path, format!("{body}\n{codex}{more}\n")).unwrap();
         let wt = co.join("wt");
-        std::fs::create_dir(&wt).unwrap();
-        let none = json!({"id": 2, "result": {"data": []}});
-        crate::program::codex_stand_in(Some(none));
+        std::fs::create_dir_all(wt.join(".codex")).unwrap();
+        std::fs::write(wt.join(".codex/config.toml"), config).unwrap();
         let made = [("worktree.create", vec![created(wt.to_str().unwrap())])];
         let (host, stub) = run(dir.path(), &made).await;
         let mut r = req(None);
@@ -7640,10 +7640,32 @@ profile = "devin"
         r.name = "cx-7".into();
         r.agent = "agent:h/s/cx-7".into();
         execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
-        let e = result(&host).unwrap().error.unwrap();
-        assert!(e.contains("does not run the fleet's guard"), "{e}");
+        let error = result(&host).unwrap().error;
         let calls = stub.calls.lock().unwrap();
-        assert!(calls.iter().all(|(m, _)| m != "agent.start"), "{calls:?}");
+        (error, calls.iter().any(|(m, _)| m == "agent.start"))
+    }
+
+    /// It would skip the guard and run on: it is not started, and the spawn says why.
+    #[tokio::test]
+    async fn a_codex_that_would_skip_the_guard_is_not_started() {
+        let no = "does not run the fleet's guard";
+        crate::program::codex_stand_in(None);
+        assert_eq!(guarded_codex("", "").await, (None, true));
+        // The folder is trusted for the run, so the repository's own config counts.
+        let (e, started) = guarded_codex("[features]\nhooks = false\n", "").await;
+        assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
+        // The codex on the profile's PATH is the one that starts, so it is the one asked.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let old = "#!/bin/sh\nread a; read b; read c\necho '{\"id\":2,\"result\":{\"data\":[]}}'\n";
+        crate::write_script(&elsewhere.path().join("codex"), old);
+        let path = format!("env = {{ PATH = {:?} }}", elsewhere.path());
+        let (e, started) = guarded_codex("", &path).await;
+        assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
+        let (e, started) = guarded_codex("", "args = [\"--profile\", \"work\"]").await;
+        assert!(
+            !started && e.as_ref().unwrap().contains("--profile"),
+            "{e:?}"
+        );
     }
 
     #[tokio::test]
@@ -7656,7 +7678,7 @@ profile = "devin"
         std::fs::write(
             &toml_path,
             format!(
-                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--x\"]\nprefix = \"cx-\"\n"
+                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--search\"]\nprefix = \"cx-\"\n"
             ),
         )
         .unwrap();
@@ -7688,7 +7710,7 @@ profile = "devin"
             .clone();
         assert_eq!(start["kind"], "codex");
         let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
-        assert_eq!(args[..2], ["--x", "-c"]);
+        assert_eq!(args[..2], ["--search", "-c"]);
         let v: toml::Table = toml::from_str(&args[2]).unwrap();
         // As given and as codex's cwd sees it: a symlinked path (macOS /var, /tmp) is keyed by both.
         let real = std::fs::canonicalize(&real_dir).unwrap();
@@ -13035,8 +13057,6 @@ env = { API_KEY = "sk-made-up-env" }"#,
                 level,
                 scratch: None,
                 args,
-                env: &Default::default(),
-                unset: &[],
                 given: true,
             };
             Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()

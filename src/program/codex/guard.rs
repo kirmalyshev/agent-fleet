@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::program::start::At;
+use crate::program::start::{At, Final};
 
 /// The start of each value the guard adds after a `-c`.
 pub(crate) const GUARD: [&str; 2] = [
@@ -23,24 +23,93 @@ const OWN_SECS: u64 = 20;
 /// How long codex may take to answer before the start.
 const ASKED: Duration = Duration::from_secs(20);
 
-/// The guard's arguments, once codex said that it runs with them. None where they would not reach
-/// codex: its yes would be to another start.
+/// The guard's arguments. None where they would not reach codex.
 pub(super) fn start(at: &At<'_>) -> Result<Vec<String>> {
     if !at.given {
         return Ok(Vec::new());
     }
-    let given = config_values(at.args);
-    if let Some(own) = given.iter().find(|v| v.trim_start().starts_with("hooks")) {
-        bail!(
-            "the profile gives codex hooks of its own ({own:?}), and the fleet's would replace \
-             them: put them in codex's config.toml"
-        );
+    for v in config_values(&carried(at.args)?) {
+        if v.trim_start().starts_with("hooks") {
+            bail!(
+                "the profile gives codex hooks of its own ({v:?}), and the fleet's would replace \
+                 them: put them in codex's config.toml"
+            );
+        }
     }
-    let command = command(&crate::tree_hook::guard_program()?);
-    let added = args(&command);
-    let values = given.into_iter().chain(config_values(&added));
-    taken(&ask(at, values)?, &command)?;
-    Ok(added)
+    Ok(args(&command(&crate::tree_hook::guard_program()?)))
+}
+
+/// Codex's own word that it runs the guard `start`'s arguments hold. One that has none is an
+/// agent from before the guard, or one on T3 Code.
+pub(super) fn proof(start: &Final) -> Result<()> {
+    let [hook, _] = GUARD;
+    let Some(ours) = start.args.iter().find(|a| a.starts_with(hook)) else {
+        return Ok(());
+    };
+    let ours: toml::Table = toml::from_str(ours).context("read the guard's argument")?;
+    let command = ours["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str();
+    let command = command.context("the guard's argument names no command")?;
+    taken(&ask(start, ASKED)?, command)
+}
+
+/// Codex's switches that touch no hook: with a value, and without.
+const VALUED: [&str; 8] = [
+    "--model",
+    "-m",
+    "--sandbox",
+    "-s",
+    "--ask-for-approval",
+    "-a",
+    "--add-dir",
+    "--local-provider",
+];
+const PLAIN: [&str; 9] = [
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--yolo",
+    "--approve-for-me",
+    "--full-auto",
+    "--search",
+    "--oss",
+    "--no-alt-screen",
+    "--no-daemon",
+    "--strict-config",
+];
+/// Those that decide which hooks run: they go with the question.
+const CARRIED: [&str; 4] = ["-c", "--config", "--enable", "--disable"];
+
+/// What of a start's `args` goes with the question, in its order. A switch the question cannot
+/// carry, and one not known to leave hooks alone, is refused: the answer would be to another start.
+fn carried(args: &[String]) -> Result<Vec<String>> {
+    let mut rest = args.iter().map(String::as_str).peekable();
+    // A session taken up again: the word, and its id.
+    if rest.next_if_eq(&"resume").is_some() {
+        rest.next();
+    }
+    let mut out = Vec::new();
+    while let Some(a) = rest.next() {
+        let (name, joined) = match a.split_once('=') {
+            Some((name, _)) if name.starts_with("--") => (name, true),
+            _ if a.starts_with('-') && !a.starts_with("--") && a.is_char_boundary(2) => {
+                (&a[..2], a.len() > 2)
+            }
+            _ => (a, false),
+        };
+        let carries = CARRIED.contains(&name);
+        if !carries && !VALUED.contains(&name) && !(PLAIN.contains(&name) && !joined) {
+            bail!(
+                "codex is asked before its start whether it runs the fleet's guard, and {a:?} \
+                 cannot be asked with it: take it out of the profile's args, or say the same \
+                 with `-c key=value`"
+            );
+        }
+        let value = (!joined && !PLAIN.contains(&name))
+            .then(|| rest.next())
+            .flatten();
+        if carries {
+            out.extend([a].into_iter().chain(value).map(String::from));
+        }
+    }
+    Ok(out)
 }
 
 /// The values of `-c` in `args`, in each spelling codex reads.
@@ -48,16 +117,10 @@ fn config_values(args: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = args.iter().map(String::as_str);
     while let Some(a) = rest.next() {
-        match a {
-            "--" => break,
-            "-c" | "--config" => out.extend(rest.next()),
-            _ => {
-                let joined = a.strip_prefix("--config=").or_else(|| {
-                    let short = a.strip_prefix("-c")?;
-                    Some(short.strip_prefix('=').unwrap_or(short))
-                });
-                out.extend(joined);
-            }
+        if a == "-c" || a == "--config" {
+            out.extend(rest.next());
+        } else if let Some(v) = a.strip_prefix("--config=").or(a.strip_prefix("-c")) {
+            out.push(v.strip_prefix('=').unwrap_or(v));
         }
     }
     out
@@ -132,37 +195,27 @@ fn taken(answer: &Value, command: &str) -> Result<()> {
     Ok(())
 }
 
-/// Asks the codex the pane will start, with the same config, for its hooks. No model runs.
-fn ask<'a>(at: &At<'_>, values: impl Iterator<Item = &'a str>) -> Result<Value> {
-    // A test's spawn asks its own stand-in, never the machine's program.
-    let path = if cfg!(test) {
-        crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
-    } else {
-        std::env::var_os("PATH")
-    };
-    let program = std::env::split_paths(&path.unwrap_or_default())
+/// Asks the codex the pane will start, as it will start, for its hooks. No model runs.
+fn ask(start: &Final, limit: Duration) -> Result<Value> {
+    use std::os::unix::process::CommandExt;
+    let program = std::env::split_paths(&start.path)
         .map(|d| d.join(super::CODEX.process))
         .find(|p| p.is_file())
-        .context("codex is not found on the PATH of the host")?;
+        .context("codex is not found on the PATH it would be started with")?;
     let mut codex = Command::new(program);
-    for v in values {
-        codex.args(["-c", v]);
-    }
-    for name in at.unset {
+    for name in &start.unset {
         codex.env_remove(name);
     }
-    for (name, value) in at.env {
-        match (value.strip_prefix("~/"), at.home) {
-            (Some(rest), Some(home)) => codex.env(name, home.join(rest)),
-            _ => codex.env(name, value),
-        };
-    }
     let mut child = codex
+        .args(carried(&start.args)?)
         .arg("app-server")
-        .current_dir(&at.real)
+        .envs(&start.env)
+        .current_dir(&start.folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        // npm's codex is a wrapper: a hung one is ended with its child.
+        .process_group(0)
         .spawn()
         .context("ask codex for its hooks")?;
     let mut to = child.stdin.take().context("codex's input")?;
@@ -184,24 +237,33 @@ fn ask<'a>(at: &At<'_>, values: impl Iterator<Item = &'a str>) -> Result<Value> 
     let asked = [
         json!({"id": 1, "method": "initialize", "params": about}),
         json!({"method": "initialized"}),
-        json!({"id": 2, "method": "hooks/list", "params": {"cwds": [at.real]}}),
+        json!({"id": 2, "method": "hooks/list", "params": {"cwds": [crate::scan::real(&start.folder)]}}),
     ];
     // One that ends at once has read nothing: what it did not say is the error.
     let _ = asked.iter().try_for_each(|m| writeln!(to, "{m}"));
-    let answer = hear.recv_timeout(ASKED);
+    let answer = hear.recv_timeout(limit);
     // Its input ends, and so does it; a hung one is ended.
     drop(to);
     let until = std::time::Instant::now() + Duration::from_secs(2);
     while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if matches!(child.try_wait(), Ok(None)) {
+        // SAFETY: kill(2) on the process group made for this child, which is not reaped yet.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+    }
     answer.context("codex did not say which hooks it runs, so it is not started without the guard")
 }
 
+#[cfg(test)]
+pub(crate) fn test_args() -> Vec<String> {
+    args(&command(&crate::tree_hook::guard_program().unwrap()))
+}
+
 /// Stands in for codex in a test: its answer to `hooks/list`, in the shape 0.161.0 and 0.180.0
-/// gave. `None`: one that runs the guard.
+/// gave. `None`: one that runs the guard, unless it is told to trust its folder and a config of
+/// the repository's there switches hooks off.
 #[cfg(test)]
 pub(crate) fn stand_in(answer: Option<Value>) {
     let ours = command(&crate::tree_hook::guard_program().unwrap());
@@ -211,9 +273,12 @@ pub(crate) fn stand_in(answer: Option<Value>) {
     let answer = crate::cmdline::sh_quote(&answer.to_string());
     let (asked, body) = (bin.join("codex.args"), bin.join("codex"));
     let asked = asked.display();
+    let off = r#"echo '{"id":2,"result":{"data":[{"cwd":"/w","hooks":[]}]}}'"#;
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{asked}'\nread a; read b; read c\n\
-         echo '{{\"id\":1,\"result\":{{}}}}'\nprintf '%s\\n' {answer}\ncat > /dev/null\n"
+         echo '{{\"id\":1,\"result\":{{}}}}'\n\
+         case \"$*\" in *'projects={{'*) grep -qs 'hooks = false' .codex/config.toml && {{ {off}; cat > /dev/null; exit; }};; esac\n\
+         printf '%s\\n' {answer}\ncat > /dev/null\n"
     );
     crate::write_script(&body, &script);
 }
@@ -231,20 +296,43 @@ mod tests {
         json!({"id": 2, "result": {"data": [{"cwd": "/w", "hooks": [own, ours]}]}})
     }
 
-    fn started(answer: Option<Value>, profile: &[&str]) -> Result<Vec<String>> {
-        stand_in(answer);
-        let args: Vec<String> = profile.iter().map(|a| a.to_string()).collect();
-        start(&At {
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    fn at(args: &[String], given: bool) -> At<'_> {
+        At {
             tree: "/",
             real: "/".into(),
             home: None,
             level: None,
             scratch: None,
-            args: &args,
-            env: &Default::default(),
-            unset: &[],
-            given: true,
-        })
+            args,
+            given,
+        }
+    }
+
+    fn bin() -> std::path::PathBuf {
+        crate::tmpdir::base().unwrap().join("bin")
+    }
+
+    /// A start with the guard, as its profile's `args` make it, and what codex's stand-in says.
+    fn started(answer: Option<Value>, profile: &[&str]) -> Result<Vec<String>> {
+        stand_in(answer);
+        let mut args = words(profile);
+        args.extend(start(&at(&args, true))?);
+        proof(&made(&args))?;
+        Ok(args)
+    }
+
+    fn made(args: &[String]) -> Final {
+        Final {
+            args: args.to_vec(),
+            folder: "/".into(),
+            env: Default::default(),
+            unset: Vec::new(),
+            path: bin().into(),
+        }
     }
 
     /// The hash is codex's own: taken by 0.130 to 0.180, which skip a hook with any other.
@@ -271,13 +359,24 @@ mod tests {
     #[test]
     fn codex_starts_only_when_it_says_it_runs_the_guard() {
         let ours = command(&crate::tree_hook::guard_program().unwrap());
-        let got = started(None, &["-c", "model_provider=p"]).unwrap();
-        assert_eq!(got, args(&ours));
-        // Asked with the config it will run with.
-        let asked = crate::tmpdir::base().unwrap().join("bin/codex.args");
-        let asked = std::fs::read_to_string(asked).unwrap();
-        let want = format!("-c\nmodel_provider=p\n{}\napp-server\n", got.join("\n"));
-        assert_eq!(asked, want);
+        // Asked with what it will start with, in that order.
+        let all = [
+            "-c",
+            "projects={}",
+            "-m",
+            "x",
+            "--disable",
+            "hooks",
+            "--yolo",
+            "-cb=1",
+        ];
+        let got = started(None, &all).unwrap();
+        assert_eq!(got[all.len()..], args(&ours));
+        let asked = std::fs::read_to_string(bin().join("codex.args")).unwrap();
+        let mut want = words(&["-c", "projects={}", "--disable", "hooks", "-cb=1"]);
+        want.extend(args(&ours));
+        want.push("app-server".into());
+        assert_eq!(asked.lines().collect::<Vec<_>>(), want);
 
         let old = json!({"id": 2, "error": {"message": "unknown variant `hooks/list`"}});
         let off = json!({"id": 2, "result": {"data": [{"cwd": "/w", "hooks": []}]}});
@@ -300,45 +399,84 @@ mod tests {
 
     #[test]
     fn a_codex_that_is_missing_or_says_nothing_is_not_started() {
-        let bin = crate::tmpdir::base().unwrap().join("bin");
-        let e = start_with_nothing();
+        let mut given = made(&args("x"));
+        let e = proof(&given).unwrap_err().to_string();
         assert!(e.contains("not found"), "{e}");
-        std::fs::create_dir_all(&bin).unwrap();
-        crate::write_script(&bin.join("codex"), "#!/bin/sh\nexit 1\n");
-        let e = start_with_nothing();
+        std::fs::create_dir_all(bin()).unwrap();
+        crate::write_script(&bin().join("codex"), "#!/bin/sh\nexit 1\n");
+        let e = proof(&given).unwrap_err().to_string();
         assert!(e.contains("did not say"), "{e}");
+        // The one on the start's own PATH is asked, no other.
+        given.path = "/nonexistent".into();
+        let e = proof(&given).unwrap_err().to_string();
+        assert!(e.contains("not found"), "{e}");
     }
 
-    /// T3 Code starts codex with a model alone: no guard is claimed there.
+    /// npm's codex is a wrapper around the program.
     #[test]
-    fn no_guard_is_claimed_where_the_arguments_do_not_arrive() {
-        let at = At {
-            tree: "/",
-            real: "/".into(),
-            home: None,
-            level: None,
-            scratch: None,
-            args: &[],
-            env: &Default::default(),
-            unset: &[],
-            given: false,
+    fn a_codex_that_hangs_is_ended_with_its_child() {
+        std::fs::create_dir_all(bin()).unwrap();
+        let pid = bin().join("pid");
+        let hangs = format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nwait\n",
+            pid.display()
+        );
+        crate::write_script(&bin().join("codex"), &hangs);
+        let began = std::time::Instant::now();
+        assert!(ask(&made(&[]), Duration::from_secs(1)).is_err());
+        assert!(began.elapsed() < Duration::from_secs(20));
+        let child: i32 = std::fs::read_to_string(pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Ended, and reaped by whoever took it over.
+        let gone = || {
+            // SAFETY: signal 0 only asks.
+            unsafe { libc::kill(child, 0) != 0 }
         };
-        assert!(start(&at).unwrap().is_empty());
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !gone() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone());
     }
 
-    fn start_with_nothing() -> String {
-        let at = At {
-            tree: "/",
-            real: "/".into(),
-            home: None,
-            level: None,
-            scratch: None,
-            args: &[],
-            env: &Default::default(),
-            unset: &[],
-            given: true,
-        };
-        start(&at).unwrap_err().to_string()
+    /// T3 Code starts codex with a model alone: no guard is claimed there. Nor is one for an
+    /// agent from before the guard, which is resumed as it was.
+    #[test]
+    fn no_guard_is_claimed_where_none_is() {
+        assert!(start(&at(&[], false)).unwrap().is_empty());
+        assert!(proof(&made(&words(&["resume", "s1", "-c", "a=b"]))).is_ok());
+    }
+
+    #[test]
+    fn a_switch_the_question_cannot_carry_is_refused() {
+        for bad in [
+            vec!["--profile", "work"],
+            vec!["-p", "work"],
+            vec!["--profile=work"],
+            vec!["-pwork"],
+            vec!["--cd", "/x"],
+            vec!["--dangerously-bypass-hook-trust"],
+            vec!["--remote", "ws://x"],
+            vec!["--new-switch"],
+            vec!["a prompt"],
+        ] {
+            let e = started(None, &bad).unwrap_err().to_string();
+            assert!(e.contains("cannot be asked") && e.contains(bad[0]), "{e}");
+        }
+        let fine = [
+            "--model=x",
+            "-sworkspace-write",
+            "-a",
+            "never",
+            "--add-dir",
+            "/p",
+        ];
+        assert!(carried(&words(&fine)).unwrap().is_empty());
+        let resumed = ["resume", "s1", "--enable", "x"];
+        assert_eq!(carried(&words(&resumed)).unwrap(), ["--enable", "x"]);
     }
 
     /// A profile's own hooks are not replaced in silence.
@@ -353,7 +491,6 @@ mod tests {
             let e = started(None, &own).unwrap_err().to_string();
             assert!(e.contains("hooks of its own"), "{e}");
         }
-        assert!(started(None, &["-c", "model=x", "--", "-c", "hooks={}"]).is_ok());
     }
 
     #[test]

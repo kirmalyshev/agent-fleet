@@ -1901,7 +1901,9 @@ show each tell twice.
   fleet confirms exactly this one hook in your place, and no other: a hook of anybody else still
   waits for your review, and the ones you trusted run beside it. It sees what codex runs in its shell tool, not its other tools. The host asks codex
   before each start whether it runs the guard, and a codex that does not say yes is not started: one
-  older than about 0.130 (update it), or one whose config switches hooks off. On
+  older than about 0.130 (update it), or one whose config, or the repository's, switches hooks off. A
+  restart asks again. In the `args` of a codex profile use `-c key=value` in place of `--profile`,
+  which cannot be asked about. On
   [T3 Code](#run-on-t3-code) the fleet hands codex no arguments, so it runs without the guard there.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.

@@ -32,6 +32,9 @@ pub(crate) struct Start {
     /// it needs is done: mostly the answer to "do you trust this folder?", which would hold the
     /// brief.
     pub args: Option<StartArgs>,
+    /// What must be true of a start before the program runs, asked of its final arguments: at a
+    /// spawn and at every resume. An `Err` keeps it from starting.
+    pub proof: Option<fn(&Final) -> Result<()>>,
     /// The flag that names its log file, for a program that writes a failure only there: the
     /// host gives each agent a file it can watch, and a profile may not choose one.
     pub log_flag: Option<&'static str>,
@@ -65,12 +68,56 @@ pub(crate) struct At<'a> {
     pub level: Option<Level>,
     /// The agent's own scratch folder, its `TMPDIR`.
     pub scratch: Option<&'a Path>,
-    /// The profile's arguments, and what it sets and takes out of the pane's environment.
+    /// The profile's arguments.
     pub args: &'a [String],
-    pub env: &'a std::collections::BTreeMap<String, String>,
-    pub unset: &'a [String],
     /// Whether the program gets these arguments: T3 Code starts it itself, with a model alone.
     pub given: bool,
+}
+
+/// A start as it will be: what `Start::proof` may look at.
+pub(crate) struct Final {
+    /// Every argument, in its order.
+    pub args: Vec<String>,
+    pub folder: String,
+    /// What is set and taken out on top of this process's environment.
+    pub env: std::collections::BTreeMap<String, String>,
+    pub unset: Vec<String>,
+    /// Where the program is looked for.
+    pub path: std::ffi::OsString,
+}
+
+/// Runs the program's `proof`, on a thread of its own: it may wait for the program's answer.
+pub(crate) async fn proved(
+    kind: &str,
+    args: &[String],
+    folder: &str,
+    env: &std::collections::BTreeMap<String, String>,
+    unset: &[String],
+) -> Result<()> {
+    let Some(proof) = Program::of(kind).and_then(|p| p.start.proof) else {
+        return Ok(());
+    };
+    // A test's start asks its own stand-in, never the machine's program.
+    let (path, home) = if cfg!(test) {
+        let base = crate::tmpdir::base();
+        (base.as_ref().map(|b| b.join("bin").into()), base)
+    } else {
+        (std::env::var_os("PATH"), crate::tmpdir::home())
+    };
+    let full = |v: &String| match (v.strip_prefix("~/"), &home) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+        _ => v.clone(),
+    };
+    let env: std::collections::BTreeMap<_, _> =
+        env.iter().map(|(k, v)| (k.clone(), full(v))).collect();
+    let start = Final {
+        args: args.to_vec(),
+        folder: folder.into(),
+        path: env.get("PATH").map(Into::into).or(path).unwrap_or_default(),
+        env,
+        unset: unset.to_vec(),
+    };
+    tokio::task::spawn_blocking(move || proof(&start)).await?
 }
 
 /// Whose settings the fleet can read and replace for one run (`lean.rs`): a format, so another

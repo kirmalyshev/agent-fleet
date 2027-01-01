@@ -44,6 +44,7 @@ pub(super) const DEVIN: Program = Program {
         home: None,
         before_brief: BeforeBrief::Nothing,
         args: None,
+        proof: None,
         log_flag: None,
         resume: None,
         resume_word: "--resume",

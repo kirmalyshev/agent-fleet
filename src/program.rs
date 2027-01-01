@@ -9,7 +9,7 @@
 use crate::event::StuckCause;
 pub(crate) use codex::guard::GUARD as CODEX_GUARD;
 #[cfg(test)]
-pub(crate) use codex::guard::stand_in as codex_stand_in;
+pub(crate) use codex::guard::{stand_in as codex_stand_in, test_args as codex_guard_args};
 
 pub(crate) mod account;
 mod agy;

@@ -48,6 +48,7 @@ pub(super) const CODEX: Program = Program {
         home: Some(("CODEX_HOME", ".codex")),
         before_brief: BeforeBrief::NoBlockingScreen,
         args: Some(args),
+        proof: Some(guard::proof),
         log_flag: None,
         resume: Some(resume),
         resume_word: "resume",
