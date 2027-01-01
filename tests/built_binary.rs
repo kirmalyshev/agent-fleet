@@ -3,7 +3,7 @@
 mod common;
 use common::ClosedHome as _;
 
-use common::{HubSocket, Watch, write_script};
+use common::{HubSocket, Watch, path_without_agents, write_script};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -202,7 +202,7 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
         &fake,
         &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", dump.display()),
     );
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let path = path_without_agents(&bin);
     let go = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
             .args(args)
@@ -240,9 +240,17 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
         rest.len() > 1 && !rest.last().unwrap().starts_with("--"),
         "{argv}"
     );
-    let out = go(&["coordinator", "codex"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
+    for (other, why) in [
+        ("grok", "does not reach `grok` there"),
+        ("no-such", "not supported"),
+        // None on this PATH to ask about the guard, so none is started.
+        ("codex", "codex is not found"),
+    ] {
+        let out = go(&["coordinator", other]);
+        assert!(!out.status.success(), "{other}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(why), "{other}: {said}");
+    }
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
 }
 

@@ -5,7 +5,7 @@
 
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
-use super::start::{BeforeBrief, Coordinator, Setup, Start};
+use super::start::{BeforeBrief, Coordinator, Guard, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 pub(super) const PROGRAM: Program = Program {
@@ -74,7 +74,8 @@ pub(super) const PROGRAM: Program = Program {
         says_late: false,
         command_env: None,
         // `Args` lets `agent-fleet coordinator <kind>` start it.
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::USUAL,
+        guard: Guard::No,
         strongest: &[],
         t3code: None,
     },
@@ -208,6 +209,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         says_late,
         command_env,
         coordinator,
+        guard,
         strongest,
         t3code,
     } = start;
@@ -216,7 +218,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(command_env.is_none() && proof.is_none());
     assert!(resume.is_none() && resume_args(none, "s", &[]).is_none());
     assert_eq!(resume_command(none, "s"), format!("{none} {resume_word} s"));
-    assert!(matches!(coordinator, Coordinator::No));
+    assert!(matches!(coordinator, Coordinator::ByPath(_)) && matches!(guard, Guard::No));
     assert!(strongest.is_empty() && !says_late);
 
     let Account {

@@ -1963,6 +1963,7 @@ with that prompt:
 
 ```sh
 agent-fleet coordinator claude              # in this terminal
+agent-fleet coordinator codex               # Codex, in this terminal
 agent-fleet coordinator omp                 # Oh My Pi, in this terminal
 agent-fleet coordinator cursor              # Cursor, in this terminal
 agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
@@ -1970,12 +1971,58 @@ agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
 
 Its first message has it run `agent-fleet role me root-coordinator`. A host's scoped token may not
 declare a root: the hub refuses it with a 403, so run that command once with the shared token (or
-spawn with `--level root-coordinator` from the root). With no connected repository
-it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
+spawn with `--level root-coordinator` from the root). With no connected repository it still starts
+and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
 `--append-system-prompt` and uses its own model settings. The prompt is visible in the process
-arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets
-the same text as its first message, under its own model and permission settings. Only Claude
-supports `--pane` and `coordinator rotate`.
+arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets the
+same text as its first message, under its own model and permission settings. Codex is told in its
+first message to read the prompt's file, `coordinator-prompt.md` in the config folder. Only Claude
+and Codex support `--pane`, and only Claude `coordinator rotate`.
+
+**Codex needs full access for it.** Trust of the folder and what codex may do stay your own codex
+settings here. The coordinator runs `agent-fleet` commands that reach herdr and the hub. With codex's
+default rights (no `sandbox_mode` set: read-only) it started and did not get the role. Full access is
+what it says: that codex asks you about nothing, and the fleet's guard is what is left.
+
+Give it to the coordinator alone, by a profile of its own in `fleet.toml`:
+
+```toml
+[profiles.codex-coordinator]
+kind = "codex"
+prefix = "cc-"
+args = ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
+```
+
+Then spawn it: `agent-fleet spawn owner/repo --title coordinator --name coordinator --level
+root-coordinator --profile codex-coordinator`.
+
+`agent-fleet coordinator codex` takes its rights from codex's own `config.toml`. It had the role with
+this there, which opens every codex you start, not only the coordinator:
+
+```toml
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+```
+
+Without the rights its first message has it stop and tell you so.
+
+**Which program may be it.** Every program the fleet knows, by `agent-fleet spawn … --level
+root-coordinator` and by a handoff of the role. A coordinator works in your own folder, and the
+fleet's guard (see [Wire the agents](#wire-the-agents)) reaches only `claude` and `codex` there.
+Grok Build never works in your folder: with `--branch <name>` it works in a worktree of its own, and
+there it has the guard. Any other starts with one warning: nothing checks whether a command of its
+ends processes that are not its own or starts agents outside the fleet. For Devin that holds unless
+you added its hook yourself. On T3 Code, where the fleet gives a program no arguments, that goes for
+`claude` and `codex` too. A lead without the guard gets the same warning. It is in the output of
+`spawn` and `handoff`; of a handoff the host makes itself the agent's lead is told, or the
+coordinator. A codex that should have the guard and would not run it is refused, as in every spawn.
+
+`agent-fleet coordinator <program>` is narrower: it starts `claude` and `codex`, `omp` and `cursor`
+with that warning, and refuses the others until the guard reaches them. Codex is asked about the
+guard before, as in every spawn, and what was asked is what starts: in this terminal by its full
+path, with `--pane` by the pane's own shell and with its settings. To choose the profile and its
+model, spawn it: `--level root-coordinator --profile <name>`.
+
 Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.
 
@@ -1987,7 +2034,7 @@ in the machine's `fleet.toml` names its folder, the one above the checkouts say:
 cwd = "/path/to/repos"   # absolute
 ```
 
-`coordinator claude` and `coordinator rotate` both use it (so do `coordinator omp` and `cursor`);
+`coordinator <program>` and `coordinator rotate` both use it;
 unset, the program starts where the shell stands. With `--pane` and in a rotation the pane's shell
 is moved there first, and the program starts only when the OS says the shell stands there. A folder
 that is missing or no folder, one claude does not trust (run `claude` there once and accept) and a
@@ -2491,6 +2538,20 @@ that types goes back to live and into the pane. A narrow screen wraps the lines 
 phone the pane opens as **Read**, the last 200 lines brought up to date about every 2 s while the
 page is in sight; **Screen** is the exact terminal, and dragging up there reads back all 2000. An
 Orca pane has no read-back.
+
+**A pane with nothing to read back.** A program that draws on the terminal's alternate screen keeps
+its earlier text to itself, so the multiplexer holds only the screen and History cannot show more.
+Claude Code's [fullscreen renderer](https://code.claude.com/docs/en/fullscreen) draws so; its
+classic renderer does not. This holds for every pane, spawned, adopted or the coordinator's. History
+says that nothing is kept above the screen where the multiplexer tells: tmux says when a program is
+on the alternate screen, and History then leaves out the lines from before the program took it;
+herdr says only that no row is above, which is also so for a pane that has printed no more than a
+screen. Scroll such a program in its own terminal.
+
+Which renderer a Claude Code uses follows its own rules: its environment variables, its `tui`
+setting, and else its own default, which depends on your setup. A spawned claude and the
+coordinator do not read your user settings, so your `tui` setting there does not reach them; it
+reaches one you started yourself and then adopted.
 
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
@@ -3330,6 +3391,12 @@ work, in the folder and with the arguments they had. It waits while the machine 
 or too loaded, and it does not start an agent whose session may still run somewhere. Those it
 does not bring back are named to their leads, and on a card if no lead is up.
 
+Only Claude Code is brought back today. A Codex is held and named like that: start a fresh one in its
+place with `agent-fleet handoff <agent>`, which takes its issue, branch and worktree. When the
+coordinator was a Codex, nobody takes the seat by itself. After 5 minutes a card says that there is no
+coordinator. The command on it is `agent-fleet coordinator claude`; `agent-fleet coordinator codex`
+works as well.
+
 Before a rollback to a build older than the one that reads `[comeback]`, remove the section: an
 older build refuses a fleet.toml with a key it does not know.
 
@@ -3598,7 +3665,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md, coordinator.md and rules.md (yours, for your own rules) into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
 | `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--guide` prints the steps for the agent that does this for a person; `--check` only looks; `--remove` takes away what it started |
-| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each connected repository with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
+| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each connected repository with the project rules to read for it. With `claude`, `codex`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` and `codex` support `--pane`, only `claude` `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `rules` | The rules of this fleet's agents: which copies in the settings folder were edited. `--show` prints the finished text a role starts with. Only `--take` and `--undo` change anything, for a person or the coordinator |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rules` shows what reading fleet.toml per key changes, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |

@@ -1969,6 +1969,18 @@ mod tests {
             "implementer brief",
             "no machine dir: the brief as before"
         );
+        // No program loses the role for want of a guard.
+        handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "devin",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
         let mut r = req(Some("/w".into()));
         r.level = Some(Level::Implementer);
         let sp = spawn_of(r);

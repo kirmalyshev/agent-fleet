@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use super::screen::{
     Blocking, ProgramScreen, Screen, StateReader, USUAL, bottom, prompt_glyph_shows,
 };
-use super::start::{BeforeBrief, Coordinator, Setup, Start};
+use super::start::{BeforeBrief, Coordinator, Guard, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentState, StuckCause};
 
@@ -51,7 +51,8 @@ pub(super) const PROGRAM: Program = Program {
         resume_word: "--resume",
         says_late: false,
         command_env: None,
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::USUAL,
+        guard: Guard::TreeOnly,
         strongest: &[],
         t3code: None,
     },

@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{Blocking, ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
-use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
+use super::start::{At, BeforeBrief, Coordinator, Guard, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 /// It runs on its own bundled node, so both process tables give it this name
@@ -50,6 +50,7 @@ pub(super) const PROGRAM: Program = Program {
         command_env: None,
         // It has no flag for a system prompt: the rules open its first message.
         coordinator: Coordinator::Args(&["{prompt}\n\n{opening}"]),
+        guard: Guard::No,
         strongest: &[],
         t3code: None,
     },
