@@ -387,7 +387,9 @@ impl Host {
         match self.restart_asked(agent, &plan).await {
             Ok(more) => plan.args.extend(more),
             Err(Stop::Fail(why) | Stop::Refuse(why)) => return Outcome::NotTyped(why),
-            Err(Stop::Later) => {}
+            Err(Stop::Later) => {
+                return Outcome::NotTyped("the program was not asked before its start".into());
+            }
         }
         // Again, right before the line: the setup takes seconds, and the multiplexer or a
         // person may have started the program meanwhile.
