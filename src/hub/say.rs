@@ -28,7 +28,7 @@ const MOST: usize = 50;
 const TALK: usize = 20;
 
 /// What the tell about a goal says after its line: the one way an answer comes to the page.
-fn goal_hint(id: &str) -> String {
+pub(super) fn goal_hint(id: &str) -> String {
     format!(
         "\nAnswer with `agent-fleet goal said {id} \"…\"`. It replaces the sentence on the goal's \
          card: when where the goal stands did not change, say that again with one more."

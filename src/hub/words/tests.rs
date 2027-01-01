@@ -142,6 +142,22 @@ fn the_words_are_looked_for_in_what_the_person_wrote() {
 }
 
 #[test]
+fn a_sentence_of_a_goal_s_talk_is_the_persons_and_what_the_hub_put_under_it_is_not() {
+    let said = "Close the shop goal.";
+    let about = format!("{said}{}goal:a] \"The shop is open\"", say::ABOUT);
+    // To a lead the hint stands under the line, to the coordinator nothing does.
+    let hint = say::goal_hint("goal:a");
+    for text in [format!("{about}{hint}"), about.clone()] {
+        let mut h = hub(false);
+        person_says(&mut h, tell(ROOT, "DECIDE", &text));
+        for not_theirs in ["The shop is open", hint.trim()] {
+            assert!(end(&mut h, ROOT, GoalOutcome::Reached, Some(not_theirs)).is_err());
+        }
+        end(&mut h, ROOT, GoalOutcome::Reached, Some(said)).unwrap();
+    }
+}
+
+#[test]
 fn nothing_an_agent_or_the_fleet_wrote_counts_as_the_persons() {
     let words = "close the goal";
     let refused = |name: &str, put: &dyn Fn(&mut Hub)| {
