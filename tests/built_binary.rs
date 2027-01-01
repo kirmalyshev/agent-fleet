@@ -1287,10 +1287,10 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
     );
 }
 
-/// #3035: a release whose switch over a goal's stages is off holds nobody, also on a log that has
-/// them: a lead whose only goal waits for the person's yes is not refused for it.
+/// #3035: a lead with nothing but a goal that waits for the person's yes starts nobody, and
+/// nothing is left behind: no task, no queue entry, also with `--no-goal`.
 #[test]
-fn with_the_stages_off_a_goal_in_its_interview_holds_no_spawn() {
+fn a_lead_with_only_a_goal_in_its_interview_spawns_nothing() {
     let board = "human:board";
     let fleet = ReviewHub::start_by(&[
         (
@@ -1309,11 +1309,16 @@ fn with_the_stages_off_a_goal_in_its_interview_holds_no_spawn() {
             r#"{"goal":"goal:a","mode":"interview"}"#,
         ),
     ]);
-    for args in [&["--no-goal", "--dry-run"][..], &["--dry-run"]] {
+    for args in [&["--no-goal"][..], &["--no-goal", "--dry-run"], &[]] {
         let out = fleet.spawn("agent:h/s/lead", &[&["--title", "a thing"], args].concat());
         let err = String::from_utf8_lossy(&out.stderr);
-        // It gets past the goal, as far as the checkout this test's machine does not have.
-        assert!(err.contains("no checkout of o/r"), "{args:?}: {err}");
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(err.contains("has not confirmed"), "{args:?}: {err}");
+        let state = fleet.state();
+        for kept in ["tasks", "queued", "spawns"] {
+            let empty = state[kept].as_object().is_none_or(|o| o.is_empty());
+            assert!(empty, "{args:?} wrote {kept}: {}", state[kept]);
+        }
     }
 }
 
@@ -4341,65 +4346,5 @@ fn the_guard_of_an_antigravity_that_asks_nothing_refuses_more() {
     assert!(hook("tmux kill-server", true).contains("deny"));
     for line in ["rm -rf sub", "rm -rf \"$TMPDIR/x\"", "git status"] {
         assert_eq!(hook(line, true), "", "{line}");
-    }
-}
-
-/// #3035: rolled back to a release with the stages off, the lead who paused a goal still resumes
-/// it by the command; no other command of the stages writes.
-#[test]
-fn with_the_stages_off_goal_resume_is_written() {
-    let (board, lead) = ("human:board", "agent:h/s/lead");
-    let fleet = ReviewHub::start_by(&[
-        (
-            board,
-            "goal.created",
-            r#"{"goal":"goal:a","project":"s","text":"A"}"#,
-        ),
-        (
-            board,
-            "goal.given",
-            r#"{"goal":"goal:a","lead":"agent:h/s/lead"}"#,
-        ),
-        (
-            board,
-            "goal.workflow",
-            r#"{"goal":"goal:a","mode":"interview"}"#,
-        ),
-        (
-            lead,
-            "goal.paused",
-            r#"{"goal":"goal:a","why":"w","ends":"e"}"#,
-        ),
-    ]);
-    let run = |args: &[&str]| {
-        let out = fleet
-            .cli()
-            .args(["--as", lead])
-            .args(args)
-            .output()
-            .unwrap();
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        (out.status.success(), err)
-    };
-    let paused = |fleet: &ReviewHub| {
-        fleet.state()["goals"]["goal:a"]
-            .to_string()
-            .contains("paused")
-    };
-    assert!(paused(&fleet));
-    let (ok, err) = run(&["goal", "resume", "a"]);
-    assert!(ok, "{err}");
-    assert!(!paused(&fleet), "{}", fleet.state()["goals"]["goal:a"]);
-    let (ok, err) = run(&["goal", "pause", "a", "--why", "w", "--ends", "e"]);
-    assert!(!ok && err.contains("does not write"), "{err}");
-    let round = fleet.home.path().join("round.json");
-    let asked = r#"{"round":1,"questions":[]}"#;
-    std::fs::write(&round, asked).unwrap();
-    for args in [
-        &["goal", "stage", "a", "design"][..],
-        &["goal", "ask", "a", "--file", round.to_str().unwrap()],
-    ] {
-        let (ok, err) = run(args);
-        assert!(!ok && err.contains("does not write"), "{args:?}: {err}");
     }
 }
