@@ -385,7 +385,6 @@ pub(super) struct Sweeps {
 /// Whether the `/tmp` pass runs (#1477): under the floor, or with a temp dir in memory filling.
 /// `Some` is what it then passes over: the home, the checkouts, every spawn's tree, herdr's
 /// worktree dir and the fleet's own dirs.
-#[allow(clippy::too_many_arguments)]
 fn tmp_pass(
     memory_full: bool,
     floor_short: &[String],
@@ -394,22 +393,15 @@ fn tmp_pass(
     herdr_root: Option<&str>,
     data_dir: &Path,
     config_dir: Option<&Path>,
-    kept: &crate::worktree::Kept,
 ) -> Option<Vec<PathBuf>> {
     if !memory_full && floor_short.is_empty() {
         return None;
     }
-    // Unread, any folder there may hold a tree a person keeps (#3301).
-    let Ok(kept) = kept else {
-        eprintln!("agent-fleet host: temporary folders not swept: what a person keeps is unread");
-        return None;
-    };
     let held = repos
         .iter()
         .map(String::as_str)
         .chain(spawn_trees.iter().map(String::as_str))
         .chain(herdr_root)
-        .chain(kept.iter().map(String::as_str))
         .map(PathBuf::from);
     let mut protected: Vec<PathBuf> = held
         .chain(crate::tmpdir::home())
@@ -1191,7 +1183,7 @@ impl Host {
             // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
             // and what they free may spare the caches below.
             let mut pads = crate::sweep::Report::default();
-            let kept = self.kept_by_person(&job.attr).await;
+            let kept = || -> crate::sweep::Answer { Box::pin(self.kept_by_person(&job.attr)) };
             // Before them, under the floor or with `/tmp` filling memory: what ended agents
             // left directly under it (#1477).
             if let Some(protected) = tmp_pass(
@@ -1202,7 +1194,6 @@ impl Host {
                 job.not_orphans.as_deref(),
                 &self.cfg.data_dir,
                 self.cfg.config_dir.as_deref(),
-                &kept,
             ) {
                 let repos: Vec<PathBuf> = job.repos.iter().map(PathBuf::from).collect();
                 // SAFETY: getuid only reads the process's real user id.
@@ -1214,6 +1205,7 @@ impl Host {
                         protected: &protected,
                         others: &repos,
                         data_dir: &self.cfg.data_dir,
+                        kept: &kept,
                     },
                     probe,
                     crate::sweep::real_pr_head,
@@ -1284,7 +1276,17 @@ impl Host {
             let trees: Vec<PathBuf> = (trees.into_iter())
                 .filter(|t| self.not_ours(&t.to_string_lossy()).is_none())
                 .collect();
-            let mut rep = self.sweep_unkept(&trees, &job, cache.as_deref()).await;
+            let mut rep = crate::sweep::sweep_orphans(
+                &trees,
+                &job.attr,
+                &job.live,
+                &job.live_names,
+                cache.as_deref(),
+                probe,
+                crate::sweep::real_pr_head,
+                &kept,
+            )
+            .await;
             rep.short = job.short.clone();
             let mut trep = crate::sweep::Report::default();
             if let Some(cache) = cache.as_deref() {
@@ -1699,33 +1701,6 @@ impl Host {
             Some(own) => own.kept,
             None => Err(anyhow::anyhow!("no view of the fleet")),
         }
-    }
-
-    /// `sweep_orphans` over those of `trees` no person keeps; the others are in its report.
-    async fn sweep_unkept(
-        &self,
-        trees: &[PathBuf],
-        job: &SweepJob,
-        cache: Option<&Path>,
-    ) -> crate::sweep::Report {
-        let answers = self.kept_by_person(&job.attr).await;
-        let (mut free, mut kept) = (Vec::new(), Vec::new());
-        for tree in trees {
-            let path = scan::real(&tree.to_string_lossy());
-            match crate::worktree::kept_by_answer(&answers, &path) {
-                Ok(()) => free.push(tree.clone()),
-                Err(why) => kept.push((path, why)),
-            }
-        }
-        let (live, names, probe) = (&job.live, &job.live_names, self.probe);
-        let pr_head = crate::sweep::real_pr_head;
-        let mut rep =
-            crate::sweep::sweep_orphans(&free, &job.attr, live, names, cache, probe, pr_head).await;
-        for (path, why) in kept {
-            let size = crate::sweep::measured_sizes(Path::new(&path)).await.held;
-            rep.keep(path, size, why);
-        }
-        rep
     }
 
     /// Who owns what, read now: this instance's view, the others' and the attributed trees,
@@ -2654,9 +2629,28 @@ mod tests {
         );
         let job = SweepJob {
             attr,
+            told: HashSet::new(),
             gone: BTreeSet::from([agent.into()]),
             leads: BTreeMap::from([(agent.into(), crate::event::COORDINATOR.into())]),
-            ..a_job(dir.path())
+            live: BTreeSet::new(),
+            live_names: BTreeSet::new(),
+            repos: Vec::new(),
+            scratch: dir.path().join("scratch"),
+            why: None,
+            target_cfg: Err("unused".into()),
+            transcript_dirs: Vec::new(),
+            claude_configs: Ok(Vec::new()),
+            transcript_roots: Vec::new(),
+            transcript_claimed: HashSet::new(),
+            short: Vec::new(),
+            floor_short: Vec::new(),
+            memory_full: false,
+            retired_tmp: Vec::new(),
+            not_orphans: None,
+            spawn_trees: HashSet::new(),
+            asked: Vec::new(),
+            roots: Vec::new(),
+            free_before: Vec::new(),
         };
         let done = host.run_sweep(job).await;
         let report = done
@@ -3808,21 +3802,13 @@ mod tests {
                 Some("/tmp/herdr"),
                 Path::new("/tmp/data"),
                 Some(Path::new("/tmp/config")),
-                &Ok(["/tmp/kept/tree".to_string()].into()),
             )
         };
-        let torn = Err(anyhow::anyhow!("torn"));
-        let none = HashSet::new();
-        let data = Path::new("/tmp/data");
-        assert_eq!(
-            tmp_pass(true, &[], &[], &none, None, data, None, &torn),
-            None
-        );
         let short = ["/: 1.0 GB free".to_string()];
         assert_eq!(pass(false, &[]), None);
         for protected in [pass(true, &[]), pass(false, &short)] {
             let protected = protected.unwrap();
-            for p in ["repo", "tree", "herdr", "data", "config", "kept/tree"] {
+            for p in ["repo", "tree", "herdr", "data", "config"] {
                 assert!(protected.contains(&Path::new("/tmp").join(p)), "{p}");
             }
             assert!(protected.contains(&crate::transcripts::scratch_root()));
@@ -3869,68 +3855,56 @@ mod tests {
         assert!(rep.removed[0].contains("3 changed files"), "{rep:?}");
     }
 
-    /// A sweep with nothing to do.
-    fn a_job(dir: &Path) -> SweepJob {
-        SweepJob {
-            attr: Default::default(),
-            told: HashSet::new(),
-            gone: BTreeSet::new(),
-            leads: BTreeMap::new(),
-            live: BTreeSet::new(),
-            live_names: BTreeSet::new(),
-            repos: Vec::new(),
-            scratch: dir.join("scratch"),
-            why: None,
-            target_cfg: Err("unused".into()),
-            transcript_dirs: Vec::new(),
-            claude_configs: Ok(Vec::new()),
-            transcript_roots: Vec::new(),
-            transcript_claimed: HashSet::new(),
-            short: Vec::new(),
-            floor_short: Vec::new(),
-            memory_full: false,
-            retired_tmp: Vec::new(),
-            not_orphans: None,
-            spawn_trees: HashSet::new(),
-            asked: Vec::new(),
-            roots: Vec::new(),
-            free_before: Vec::new(),
-        }
-    }
-
-    /// #3301: the pass over temporary trees on no branch leaves one a person keeps.
+    /// #3301: a torn record of what a person keeps stops no pass over the temporary folders, also
+    /// under the floor: only a folder with a linked worktree stays, and names that record. Each
+    /// folder asks anew.
     #[tokio::test]
-    async fn a_temporary_tree_a_person_kept_stays_and_goes_without_the_keep() {
-        use crate::sweep::deletions::tests::{ago, git_at, tree_at};
+    async fn a_torn_record_keeps_only_the_temporary_folders_with_a_worktree() {
+        use crate::sweep::tmp_tests::{age, clone_at, tree_at};
         let dir = tempfile::tempdir().unwrap();
         let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
-        let (_d, _, tree) = tree_at("t", ago(7200));
-        git_at(&tree, ago(7200), &["checkout", "-q", "--detach"]);
-        let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
-        let then = std::time::SystemTime::now() - Duration::from_secs(86400);
-        let files = ["HEAD", "index", "logs/HEAD", "commondir", "gitdir"].map(|f| gitdir.join(f));
-        for file in files.iter().chain([&tree.join(".git"), &tree]) {
-            let file = std::fs::File::open(file).unwrap();
-            file.set_modified(then).unwrap();
-        }
-        let ledger = host.cfg.data_dir.join("ownerless.json");
-        std::fs::create_dir_all(&host.cfg.data_dir).unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (repo, root) = (base.join("repo"), base.join("temporary"));
+        clone_at(&repo);
+        clone_at(&root.join("clone/c"));
+        std::fs::create_dir(root.join("held")).unwrap();
+        tree_at(&repo, &root.join("held/wt"));
+        age(&root);
+        age(&repo.join(".git/worktrees"));
+        let short = ["/: 1.0 GB free".to_string()];
+        let data = &host.cfg.data_dir;
+        let protected = tmp_pass(false, &short, &[], &HashSet::new(), None, data, None).unwrap();
+        let seen = Default::default();
+        let kept = || -> crate::sweep::Answer { Box::pin(host.kept_by_person(&seen)) };
+        let ledger = data.join("ownerless.json");
         let sweep = async |text: String| {
             std::fs::write(&ledger, text).unwrap();
-            let trees = [tree.clone()];
-            host.sweep_unkept(&trees, &a_job(dir.path()), None).await
+            let mut rep = crate::sweep::Report::default();
+            let around = crate::sweep::Around {
+                // SAFETY: getuid only reads the process's real user id.
+                uid: unsafe { libc::getuid() },
+                protected: &protected,
+                others: &[],
+                data_dir: data,
+                kept: &kept,
+            };
+            let probe: crate::sweep::Prober = |_| Box::pin(async { Ok(Default::default()) });
+            let pr_head: crate::sweep::PrHead = |_, _| Box::pin(async { Ok(false) });
+            crate::sweep::sweep_tmp(&[root.clone()], &around, probe, pr_head, &mut rep).await;
+            rep
         };
-        let real = scan::real(&tree.to_string_lossy());
+        let rep = sweep("{".into()).await;
+        assert!(!root.join("clone").exists(), "{rep:?}");
+        assert!(root.join("held/wt").exists(), "{rep:?}");
+        let why = &rep.kept[0].2;
+        assert!(why.contains(&*ledger.to_string_lossy()), "{why}");
+
+        let real = scan::real(&root.join("held/wt").to_string_lossy());
         let with = |path: &str| crate::leftovers::tests::a_ledger_keeping(path);
         let rep = sweep(with(&real)).await;
-        assert!(tree.exists(), "{rep:?}");
+        assert!(root.join("held/wt").exists(), "{rep:?}");
         assert_eq!(rep.kept[0].2, crate::sweep::Phrase::KeptByAnswer.text());
-        let rep = sweep("{".into()).await;
-        assert!(
-            tree.exists() && rep.kept[0].2.contains("unreadable"),
-            "{rep:?}"
-        );
         let rep = sweep(with("/w/other")).await;
-        assert!(!tree.exists(), "{rep:?}");
+        assert!(!root.join("held").exists(), "{rep:?}");
     }
 }

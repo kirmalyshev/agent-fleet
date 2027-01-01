@@ -34,6 +34,8 @@ mod tmp;
 pub(crate) use crate::platform::in_memory;
 pub(crate) use scratchpad::kept_by_name;
 pub(crate) use scratchpad::sweep_scratchpads;
+#[cfg(test)]
+pub(crate) use tmp::tests as tmp_tests;
 pub use tmp::{Around, memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";
@@ -72,6 +74,23 @@ pub type PrHead = for<'a> fn(
     &'a Path,
     &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+
+/// The trees a person answered "keep" for, read each time it is asked (#3301).
+pub(crate) type Answer<'a> = Pin<Box<dyn Future<Output = crate::worktree::Kept> + Send + 'a>>;
+pub(crate) type Answers<'a> = &'a (dyn Fn() -> Answer<'a> + Sync + 'a);
+
+/// The first of `trees` a person keeps, and why it stays. Asked as the last thing before they go.
+async fn kept_by_person(trees: &[PathBuf], kept: Answers<'_>) -> Option<(PathBuf, Keep)> {
+    if trees.is_empty() {
+        return None;
+    }
+    let kept = kept().await;
+    trees.iter().find_map(|t| {
+        let real = crate::scan::real(&t.to_string_lossy());
+        let why = crate::worktree::kept_by_answer(&kept, &real).err()?;
+        Some((t.clone(), why))
+    })
+}
 
 pub fn real_probe(p: &Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
     Box::pin(crate::scan::open_in(p))
@@ -1472,13 +1491,17 @@ async fn reap_tree(
     probe: Prober,
     idle: Option<Duration>,
     pr_head: PrHead,
+    kept: Answers<'_>,
     rep: &mut Report,
 ) {
     let size = measured_sizes(tree).await;
     let repo = crate::retire::repo_name(tree);
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
-        Ok(tip) => match before_fleet(&path) {
+        Ok(tip) => match before_fleet(&path).or(kept_by_person(&[tree.to_path_buf()], kept)
+            .await
+            .map(|k| k.1))
+        {
             None => remove_tree(tree, &tip)
                 .await
                 .map_err(|why| not_removed(tree, why)),
@@ -1632,7 +1655,8 @@ pub fn orphan_candidates(
 
 /// Everything no living agent owns: the `trees` `orphan_candidates` let through, per-agent
 /// cargo targets, and the uv cache.
-pub async fn sweep_orphans(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sweep_orphans(
     trees: &[PathBuf],
     attr: &Attribution,
     live: &BTreeSet<String>,
@@ -1640,6 +1664,7 @@ pub async fn sweep_orphans(
     cache: Option<&Path>,
     probe: Prober,
     pr_head: PrHead,
+    kept: Answers<'_>,
 ) -> Report {
     let mut rep = Report::default();
     for tree in trees {
@@ -1655,7 +1680,7 @@ pub async fn sweep_orphans(
         if owned {
             continue;
         }
-        reap_tree(&tree, probe, Some(TREE_IDLE), pr_head, &mut rep).await;
+        reap_tree(&tree, probe, Some(TREE_IDLE), pr_head, kept, &mut rep).await;
     }
     if let Some(cache) = cache {
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(cache)
@@ -3923,6 +3948,9 @@ mod tests {
         assert_eq!(daily(&mut after, now + wait + 2), 0);
     }
 
+    /// Nobody answered "keep".
+    pub(crate) const NONE_KEPT: Answers<'static> = &|| Box::pin(async { Ok(BTreeSet::new()) });
+
     #[test]
     fn a_run_that_stops_the_host_every_time_is_not_started_without_end() {
         let dir = tempfile::tempdir().unwrap();
@@ -4295,6 +4323,7 @@ mod tests {
             None,
             idle_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(assumed.exists() && skipped.exists(), "{rep:?}");
@@ -4323,6 +4352,7 @@ mod tests {
                 None,
                 idle_probe(),
                 no_pr,
+                NONE_KEPT,
             )
             .await
         };
@@ -5316,7 +5346,17 @@ mod tests {
         let sweep = async || {
             let none = (Attribution::new(), set(&[]));
             let trees = [tree.clone()];
-            sweep_orphans(&trees, &none.0, &none.1, &none.1, None, idle_probe(), no_pr).await
+            sweep_orphans(
+                &trees,
+                &none.0,
+                &none.1,
+                &none.1,
+                None,
+                idle_probe(),
+                no_pr,
+                NONE_KEPT,
+            )
+            .await
         };
         for line in crate::since::tests::sparing() {
             let _line = crate::since::tests::pretend(line);
@@ -5340,7 +5380,15 @@ mod tests {
         let sweep = async || {
             old(&tree);
             let mut rep = Report::default();
-            reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+            reap_tree(
+                &tree,
+                idle_probe(),
+                Some(TREE_IDLE),
+                no_pr,
+                NONE_KEPT,
+                &mut rep,
+            )
+            .await;
             rep
         };
         let kept = |rep: &Report, why: &str| {
@@ -5403,6 +5451,7 @@ mod tests {
             Some(&cache),
             idle_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(!clean.exists(), "{rep:?}");
@@ -5426,6 +5475,7 @@ mod tests {
             None,
             busy_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(rep.removed.is_empty(), "{rep:?}");
@@ -5452,7 +5502,17 @@ mod tests {
             old(&tree);
             let (none, trees) = (set(&[]), [tree.clone()]);
             let a = Attribution::new();
-            sweep_orphans(&trees, &a, &none, &none, None, idle_probe(), no_pr).await
+            sweep_orphans(
+                &trees,
+                &a,
+                &none,
+                &none,
+                None,
+                idle_probe(),
+                no_pr,
+                NONE_KEPT,
+            )
+            .await
         };
         // On no branch, as the 6 hours hold for; the lock as the lines of `setup` write it.
         git(&["checkout", "-q", "--detach"]);
@@ -5480,7 +5540,15 @@ mod tests {
         let (_, tree) = repo_with_tree(&root, "wt", false);
         old(&tree);
         let mut rep = Report::default();
-        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), locks, &mut rep).await;
+        reap_tree(
+            &tree,
+            idle_probe(),
+            Some(TREE_IDLE),
+            locks,
+            NONE_KEPT,
+            &mut rep,
+        )
+        .await;
         assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
         assert_eq!(&*rep.kept[0].2, "locked", "{rep:?}");
     }
@@ -5494,7 +5562,15 @@ mod tests {
         sh(&repo, &["worktree", "lock", "--reason", &reason, &path]);
         old(&tree);
         let mut rep = Report::default();
-        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+        reap_tree(
+            &tree,
+            idle_probe(),
+            Some(TREE_IDLE),
+            no_pr,
+            NONE_KEPT,
+            &mut rep,
+        )
+        .await;
         assert!(!tree.exists(), "{rep:?}");
     }
 
@@ -5537,6 +5613,7 @@ mod tests {
             None,
             idle_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(!gate.exists(), "clean, pushed, idle, detached: {rep:?}");
@@ -5574,6 +5651,7 @@ mod tests {
             None,
             idle_probe(),
             a_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(!squashed.exists(), "{rep:?}");
@@ -5593,6 +5671,7 @@ mod tests {
             None,
             idle_probe(),
             gh_down,
+            NONE_KEPT,
         )
         .await;
         assert!(local.exists());
@@ -5615,6 +5694,7 @@ mod tests {
             None,
             idle_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(
@@ -5776,6 +5856,7 @@ mod tests {
                 None,
                 idle_probe(),
                 no_pr,
+                NONE_KEPT,
             )
             .await;
             assert!(t.exists(), "{mark}: {rep:?}");
@@ -6355,6 +6436,7 @@ mod tests {
             Some(&cache),
             busy_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(busy.exists() && dead.exists(), "{rep:?}");
@@ -8507,5 +8589,28 @@ mod tests {
         let mut rep = Report::default();
         sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
         assert!(pad.join("photo").exists(), "{rep:?}");
+    }
+
+    /// #3301: the pass over temporary trees on no branch leaves one a person keeps, and every one
+    /// while the record of it cannot be read.
+    #[tokio::test]
+    async fn an_orphan_a_person_kept_stays_and_goes_without_the_keep() {
+        let root = tmp("orphan-kept");
+        let (_, tree) = repo_with_tree(&root, "t", true);
+        old(&tree);
+        let real = crate::scan::real(&tree.to_string_lossy());
+        let sweep = async |kept: Answers<'_>| {
+            let none = (Attribution::new(), set(&[]));
+            let (trees, probe) = ([tree.clone()], idle_probe());
+            sweep_orphans(&trees, &none.0, &none.1, &none.1, None, probe, no_pr, kept).await
+        };
+        let keeps = || -> Answer { Box::pin(async { Ok(BTreeSet::from([real.clone()])) }) };
+        let rep = sweep(&keeps).await;
+        assert!(tree.exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::KeptByAnswer.text());
+        let rep = sweep(&|| Box::pin(async { Err(anyhow::anyhow!("torn")) })).await;
+        assert!(tree.exists() && rep.kept[0].2.contains("torn"), "{rep:?}");
+        let rep = sweep(NONE_KEPT).await;
+        assert!(!tree.exists(), "{rep:?}");
     }
 }

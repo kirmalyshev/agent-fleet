@@ -2433,8 +2433,9 @@ No cleanup takes a tree a person answered `keep` for (#3301): not the idle one, 
 temporary trees, temporary folders and scratchpads, and not `dev clean`. It goes by a later word of a
 person about that very tree: a give-up, or `x` in the TUI. What counts is the `ownerless.json` of every
 instance on this machine and an answer no pass wrote there yet. One that is missing keeps
-nothing, one that cannot be read keeps every tree; `doctor` names a missing one a card was raised
-from. The answer on the card counts from the moment it is given. The caller is the agent of the pane the command runs in; `--as` is not read.
+nothing, one that cannot be read keeps every such tree, and of the temporary folders and scratchpads
+those that hold a worktree; the others go as ever. The sweep's report and `doctor` name that file;
+`doctor` also names a missing one a card was raised from. The answer on the card counts from the moment it is given. The caller is the agent of the pane the command runs in; `--as` is not read.
 It closes the panes of those in panes. One outside every pane (a tab of another terminal app) is
 left running and named in the output; a repository's own `retire` script may still refuse for it.
 

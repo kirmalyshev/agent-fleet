@@ -1049,17 +1049,22 @@ pub(crate) fn kept(
     others: &Others,
     host: &str,
 ) -> anyhow::Result<BTreeSet<String>> {
-    // A test's fleet has no other beside it: those of the machine it runs on are not its.
-    let dirs = match cfg!(test) {
-        true => Some(Vec::new()),
-        false => crate::client::Paths::instance_dirs(),
-    };
-    let dirs = dirs.ok_or_else(|| anyhow::anyhow!("the instances cannot be listed"))?;
-    let dirs = dirs.into_iter().map(|(_, dir)| PathBuf::from(dir));
-    let dirs: Vec<PathBuf> = dirs.chain([dir.to_path_buf()]).collect();
+    let dirs = fleets(dir).ok_or_else(|| anyhow::anyhow!("the instances cannot be listed"))?;
     let others = others.iter().flatten().filter_map(|(_, s)| s.as_ref().ok());
     let states: Vec<&State> = others.chain([own]).collect();
     kept_in(&dirs, &states, host).map_err(anyhow::Error::msg)
+}
+
+/// The data dirs of the fleets on this machine, `dir` among them.
+fn fleets(dir: &Path) -> Option<Vec<PathBuf>> {
+    // A test's fleet has no other beside it: those of the machine it runs on are not its.
+    let dirs = match cfg!(test) {
+        true => Vec::new(),
+        false => crate::client::Paths::instance_dirs()?,
+    };
+    let dirs = dirs.into_iter().map(|(_, dir)| PathBuf::from(dir));
+    let dirs: BTreeSet<PathBuf> = dirs.chain([dir.to_path_buf()]).collect();
+    Some(dirs.into_iter().collect())
 }
 
 fn kept_in(dirs: &[PathBuf], states: &[&State], host: &str) -> Result<BTreeSet<String>, String> {
@@ -1089,10 +1094,23 @@ fn kept_in(dirs: &[PathBuf], states: &[&State], host: &str) -> Result<BTreeSet<S
 
 /// `doctor`: the record of what was asked is gone though a card was raised from it. What a person
 /// answered "keep" for is then held by nothing. A fleet that never asked has none, and is well.
+/// And each fleet's record that cannot be read: it holds every such tree of this machine.
 pub(crate) fn findings(s: &State, host: &str, dir: &Path) -> Vec<crate::doctor::Finding> {
+    let torn = |err: String| {
+        let text = format!(
+            "{err}: what a person answered \"keep\" for cannot be read, so no worktree nobody owns \
+             is removed on this machine until this file is mended"
+        );
+        crate::doctor::finding("ownerless", host, text)
+    };
+    let dirs = fleets(dir).unwrap_or_default();
+    let files = dirs.iter().map(|d| d.join(LEDGER));
+    let torn: Vec<_> = files
+        .filter_map(|f| read_ledger(&f).err().map(torn))
+        .collect();
     let file = dir.join(LEDGER);
     if card_of(s, host).is_none() || !matches!(file.try_exists(), Ok(false)) {
-        return Vec::new();
+        return torn;
     }
     let text = "the record of the worktrees nobody owns is gone, though a card was raised from it: \
                 a \"keep\" on an earlier card no longer holds its tree. `git worktree lock` keeps one";
@@ -2804,7 +2822,13 @@ pub(crate) mod tests {
         assert_eq!(findings(&s, "h", &dirs[2]).len(), 1, "its record is gone");
 
         std::fs::write(dirs[0].join(LEDGER), "{").unwrap();
-        assert!(kept_in(&dirs, &[&s], "h").is_err());
+        let err = kept_in(&dirs, &[&s], "h").unwrap_err();
+        let torn = findings(&s, "h", &dirs[0]);
+        let file = dirs[0].join(LEDGER).display().to_string();
+        assert!(
+            err.contains(&file) && torn[0].detail.contains(&file),
+            "{torn:?}"
+        );
     }
 
     /// The record of a fleet whose person keeps `path`.

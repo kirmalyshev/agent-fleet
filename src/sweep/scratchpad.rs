@@ -244,7 +244,7 @@ pub(crate) async fn sweep_scratchpads(
     root: &Path,
     configs: &[PathBuf],
     repos: &[PathBuf],
-    kept: &crate::worktree::Kept,
+    kept: super::Answers<'_>,
     probe: Prober,
     pr_head: PrHead,
     rep: &mut Report,
@@ -340,15 +340,6 @@ pub(crate) async fn sweep_scratchpads(
             keep(rep, &at, why);
             continue;
         }
-        let by_answer = |t: &PathBuf| {
-            let real = crate::scan::real(&t.to_string_lossy());
-            let why = crate::worktree::kept_by_answer(kept, &real).err()?;
-            Some((t.clone(), why))
-        };
-        if let Some((at, why)) = found.trees.iter().find_map(by_answer) {
-            keep(rep, &at, why);
-            continue;
-        }
         if let Err((at, why)) = copies::prove(&pad, repos).await {
             keep(rep, &at, why);
             continue;
@@ -375,6 +366,10 @@ pub(crate) async fn sweep_scratchpads(
             && last.same_as(&again);
         if !as_proved {
             keep(rep, &pad, Keep::plain("changed since the proof"));
+            continue;
+        }
+        if let Some((at, why)) = super::kept_by_person(&again.trees, kept).await {
+            keep(rep, &at, why);
             continue;
         }
         // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
@@ -406,6 +401,7 @@ pub(crate) async fn sweep_scratchpads(
 pub(super) mod tests {
     use super::*;
     use crate::scan::Probe;
+    use crate::sweep::tests::NONE_KEPT;
 
     /// A scratch root, its pad `s/<ID>/scratchpad`, and a config dir with no session yet.
     struct Rig {
@@ -416,8 +412,6 @@ pub(super) mod tests {
     }
 
     const ID: &str = "000011112222";
-
-    const NONE_KEPT: crate::worktree::Kept = Ok(std::collections::BTreeSet::new());
 
     fn rig() -> Rig {
         // `private_dir` refuses group-writable dirs (#740).
@@ -503,7 +497,7 @@ pub(super) mod tests {
         let mut rep = Report::default();
         let configs = std::slice::from_ref(&r.config);
         let repos = [r.root.parent().unwrap().join("connected")];
-        sweep_scratchpads(&r.root, configs, &repos, &NONE_KEPT, probe, no_pr, &mut rep).await;
+        sweep_scratchpads(&r.root, configs, &repos, NONE_KEPT, probe, no_pr, &mut rep).await;
         rep
     }
 
@@ -539,7 +533,7 @@ pub(super) mod tests {
             age(&pad);
             let mut rep = Report::default();
             let configs = std::slice::from_ref(&r.config);
-            sweep_scratchpads(&r.root, configs, &[], &NONE_KEPT, idle(), hook, &mut rep).await;
+            sweep_scratchpads(&r.root, configs, &[], NONE_KEPT, idle(), hook, &mut rep).await;
             assert!(clone.exists(), "{rep:?}");
             assert_eq!(rep.kept[0].2, "changed since the proof", "{rep:?}");
         }
@@ -574,7 +568,7 @@ pub(super) mod tests {
             &r.root,
             configs,
             &[],
-            &NONE_KEPT,
+            NONE_KEPT,
             idle(),
             overwrites,
             &mut rep,
@@ -1479,17 +1473,18 @@ pub(super) mod tests {
         sh(&repo, &["worktree", "add", "-q", "--detach", at]);
         age(&r.pad);
         age(&repo.join(".git/worktrees"));
-        let sweep = async |kept: crate::worktree::Kept| {
+        let sweep = async |kept: crate::sweep::Answers<'_>| {
             let mut rep = Report::default();
             let (configs, repos) = (std::slice::from_ref(&r.config), [repo.clone()]);
-            sweep_scratchpads(&r.root, configs, &repos, &kept, idle(), no_pr, &mut rep).await;
+            sweep_scratchpads(&r.root, configs, &repos, kept, idle(), no_pr, &mut rep).await;
             rep
         };
         let real = crate::scan::real(at);
-        let rep = sweep(Ok([real].into())).await;
+        let keeps = || -> crate::sweep::Answer { Box::pin(async { Ok([real.clone()].into()) }) };
+        let rep = sweep(&keeps).await;
         assert!(tree.exists(), "{rep:?}");
         assert_eq!(rep.kept[0].2, Phrase::KeptByAnswer.text(), "{rep:?}");
-        let rep = sweep(Err(anyhow::anyhow!("torn"))).await;
+        let rep = sweep(&|| Box::pin(async { Err(anyhow::anyhow!("torn")) })).await;
         assert!(tree.exists() && rep.kept[0].2.contains("torn"), "{rep:?}");
         let rep = sweep(NONE_KEPT).await;
         assert!(!tree.exists(), "{rep:?}");
