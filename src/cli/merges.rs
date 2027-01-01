@@ -265,7 +265,8 @@ fn dismissable(found: &serde_json::Value, workflow: &str, branch: &str, run: u64
             word("headBranch")
         );
     }
-    if !red_main::failed(found) {
+    // A cancelled run can hold a failed job, and a row of them is a workflow that does not start.
+    if !red_main::failed(found) && word("conclusion") != "cancelled" {
         bail!("run {run} has not failed ({:?})", word("conclusion"));
     }
     if !matches!(word("event"), "push" | "schedule") {
@@ -1212,6 +1213,7 @@ mod tests {
         let reviewer = "agent:h/s/s-rv7-01234567";
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha: sha.clone(),
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1254,6 +1256,7 @@ mod tests {
         .unwrap();
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha: sha.clone(),
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1279,6 +1282,7 @@ mod tests {
         let sha = "01234567".repeat(5);
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha,
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1327,6 +1331,7 @@ mod tests {
         let now = chrono::Utc::now();
         let open = OpenPr {
             ready: Some(Ready {
+                told: None,
                 sha: ready_sha.clone(),
                 worker: "agent:h/s/dv-7".into(),
                 profile: Some("devin".into()),
@@ -1396,6 +1401,7 @@ mod dismiss_tests {
         side["headBranch"] = "topic".into();
         for event in ["push", "schedule"] {
             dismissable(&run("ci", "failure", event), "ci", "main", 3).unwrap();
+            dismissable(&run("ci", "cancelled", event), "ci", "main", 3).unwrap();
         }
         for (found, says) in [
             (run("docs", "failure", "push"), "of the workflow \"docs\""),

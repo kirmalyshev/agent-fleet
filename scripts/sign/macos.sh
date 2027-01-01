@@ -44,6 +44,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Whether an image or the disk was too small. No user's name: the log of CI is public.
+rooms() {
+  echo "The files for the image:"
+  du -sk "$work/stage" || true
+  echo "The disk:"
+  df -k "$work" || true
+  echo "Mounted under /Volumes:"
+  mount | sed 's/ (.*//' | grep -F ' /Volumes/' || echo "nothing"
+}
 # Runs a tool, keeping the signer's name and team out of what it says.
 quiet() {
   local said status=0
@@ -51,6 +60,7 @@ quiet() {
   if [ "$status" != 0 ]; then
     said=${said//"$SIGN_IDENTITY"/<identity>}
     printf '%s\n' "$said" | sed -E 's/Developer ID Application: [^"]*/<identity>/g; s/\([A-Z0-9]{10}\)/(<team>)/g' >&2
+    [ "$1" != hdiutil ] || rooms >&2
     die "Failed: $1 ${2:-}"
   fi
 }
@@ -100,7 +110,16 @@ fi
 
 mkdir "$out"
 ln -s /Applications "$work/stage/Applications"
-quiet hdiutil create -volname agent-fleet -srcfolder "$work/stage" -format UDZO "$out/$name"
+# The size is given: the one hdiutil reckons for itself seems to have been too small for 0.1.17
+# ("No space left on device", inside the new image). All bytes of the files, a quarter more and at
+# least 50 MB. UDZO packs the free room to almost nothing.
+bytes=$(find "$work/stage" -type f -exec cat {} + | wc -c)
+files=$((bytes / 1048576 + 1))
+free=$((files / 4))
+[ "$free" -ge 50 ] || free=50
+echo "the image: $files MB of files, $free MB free"
+quiet hdiutil create -volname agent-fleet -srcfolder "$work/stage" -size "$((files + free))m" -format UDZO "$out/$name"
+echo "the .dmg: $(($(wc -c <"$out/$name") / 1024)) KB, the unsigned one $(($(wc -c <"$dmg") / 1024)) KB"
 sign "$out/$name"
 notarize "$out/$name"
 [ -n "$dry" ] || quiet xcrun stapler staple "$out/$name"

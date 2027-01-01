@@ -210,8 +210,14 @@ impl From<Fault> for String {
     }
 }
 
-/// How long the checks of an open view may fail before it ends: longer than a write is tried, so
-/// what was not typed is still named on the view it was typed into.
+/// How long a multiplexer may leave one question unanswered, before something is typed: slower ones
+/// are waited for (#2879).
+pub(crate) const SILENT: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 4_000 });
+
+/// How long the checks of an open view may fail before it ends: longer than a write of a
+/// page with no name is tried, so what was not typed is still named on the view it was typed into.
+/// A page with a name hears of it on its next view too. A check that hangs fails only when its call
+/// ends.
 const FAILING: Duration = Duration::from_millis(if cfg!(test) { 2_500 } else { 5_000 });
 
 /// How soon a failed check is made again: sooner than the next one's turn, so that short failures
@@ -350,11 +356,11 @@ impl View {
 
     /// Refused unless the pane still holds the agent `name`: text must never reach a shell or a
     /// new occupant. Asked before every write.
-    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), Fault> {
+    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<bool, Fault> {
         match self {
             View::Herdr(v) => v.occupied(name).await,
-            View::Tmux(v) => v.occupied().await,
-            View::Orca(v) => v.occupied().await,
+            View::Tmux(v) => v.occupied().await.map(|()| false),
+            View::Orca(v) => v.occupied().await.map(|()| false),
         }
     }
 
@@ -399,15 +405,15 @@ impl View {
         matches!(self, View::Tmux(v) if v.new_call())
     }
 
-    /// Whether the pane shows a question, by its screen or by what the multiplexer says of the
-    /// agent: what was typed before it came up would pick an answer (#2879).
+    /// Whether the pane's screen shows a question: what was typed before it came up would pick an
+    /// answer (#2879).
     pub(crate) async fn asks(&self) -> anyhow::Result<bool> {
-        let (says, screen) = match self {
-            View::Herdr(v) => (v.is_blocked().await?, v.screen().await?),
-            View::Tmux(v) => (false, v.screen().await?),
-            View::Orca(v) => (false, v.screen().await?),
+        let screen = match self {
+            View::Herdr(v) => v.screen().await?,
+            View::Tmux(v) => v.screen().await?,
+            View::Orca(v) => v.screen().await?,
         };
-        Ok(says || crate::program::screen::dialog_open(screen.trim_end()))
+        Ok(crate::program::screen::dialog_open(screen.trim_end()))
     }
 
     /// Bytes as typed. The caller has just asked `occupied`, as for `paste` and `key`.
@@ -437,8 +443,9 @@ impl View {
         }
     }
 
-    /// The last `lines` of output, all that a request reads when none are named.
-    pub(crate) async fn history(&self, lines: Option<u32>) -> Result<String, String> {
+    /// The last `lines` of output, all that a request reads when none are named, and whether the
+    /// multiplexer keeps nothing of the program above its screen.
+    pub(crate) async fn history(&self, lines: Option<u32>) -> Result<(String, bool), String> {
         let lines = lines.unwrap_or(HISTORY).clamp(1, HISTORY);
         match self {
             View::Herdr(v) => v.history(lines).await,

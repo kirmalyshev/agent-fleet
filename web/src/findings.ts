@@ -54,7 +54,10 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   // Worktrees and disk
   forgotten: ["the repository's lead", "A worktree no agent holds. A clean one goes with `dev clean` or the host's sweep; one with unsaved work waits for its lead."],
   ownerless: ["the repository's lead", "A worktree nothing says who made, with its size and what holds it; reported only."],
-  "free-lead": ["the coordinator", "A lead free for 30 min and a task in its repositories that nobody holds; the coordinator is asked once whether to give it."],
+  "free-lead": ["the coordinator", "A lead free for 30 min and a task in its repositories that nobody holds; it can be given to that lead."],
+  "idle-work": ["the agents' leads", "Agents that could take more stand while work has nobody. Their lead is told once, then the coordinator; nobody is started by itself."],
+  "work-path": ["the task's lead", "Work that did not reach its end: a task ended while its issue is open and nobody said what is left, or a pull request has been READY for 12 hours. Its lead is told once, a day later the coordinator."],
+  "issues-unread": ["the coordinator", "The open issues of a repository could not be read, so work in it may be missing from what is offered. It is asked again every 5 minutes."],
   "old-tasks": ["the coordinator", "Tasks nobody holds that nobody moved for 14 days; they are offered to no lead until someone gives or closes them."],
   unpushed: ["the branch's agent or lead", "Commits on no remote; reported until they are pushed."],
   tmp: ["the host's sweep", "An agent's temp folder, with its size; the host's sweep removes it once its agent is down."],
@@ -111,6 +114,14 @@ export function findingPlain(kind: string): Plain {
   const words = Object.hasOwn(FINDING_PLAIN, kind) ? FINDING_PLAIN[kind] : undefined;
   if (!words) return {who: null, next: 'No rule for this kind yet; see the detail.', you: false};
   return {who: words[0], next: words[1], you: !!words[2]};
+}
+
+/** A kind's words in two: `line`, the first sentence and who does what, and `rest`, every
+ * sentence after it. */
+export function findingParts(kind: string): {line: string; rest: string} {
+  const {who, next} = findingPlain(kind);
+  const first = /^.*?\.(?=\s|$)/.exec(next)?.[0] ?? next;
+  return {line: who ? `${first} Handled by ${who}.` : first, rest: next.slice(first.length).trim()};
 }
 
 /** The plain words cut at their backticks: every odd part is code. */

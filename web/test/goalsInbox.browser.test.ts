@@ -176,6 +176,7 @@ test('Cancel after Change shows the answer given in a lead’s place again', () 
     const ask = {by: agent('checkout-lead'), question: 'Keep the old address form?'};
     page = {...goalPage(), between: [{...ask, id: 'b1', to: agent('shop-lead'), since: new Date().toISOString()}]};
     board = {...board, inbox: [{id: 'b1', ask: ask as never, answer: {answer: 'Until spring'}}]};
+    await tab.getByText('What the agents wrote to each other', {exact: false}).click();
     await tab.getByText('Until spring').first().waitFor();
     await tab.getByRole('button', {name: 'Change', exact: true}).last().click();
     await tab.getByRole('button', {name: 'Cancel', exact: true}).click();
@@ -192,6 +193,7 @@ test('a question the hub lists no more is not offered again after an Undo that c
     const until = () => new Date(Date.now() + 60_000).toISOString();
     await tab.route('**/board/answer', route => route.fulfill({json: {held: 'h1', until: until()}}));
     await tab.route('**/board/undo', route => route.fulfill({status: 409, json: {error: 'Already sent.', answer: 'Until spring'}}));
+    await tab.getByText('What the agents wrote to each other', {exact: false}).click();
     await tab.getByRole('button', {name: 'Answer it yourself'}).click();
     const form = tab.locator('.astryx-card').filter({hasText: 'Goes to checkout-lead'}).last();
     await form.getByRole('textbox', {name: 'Your answer'}).fill('Until spring');
@@ -216,6 +218,7 @@ test('a change emptied on a goal’s page keeps its field while the person is in
     page = {...goalPage(), between: [{...ask, id: 'b1', to: agent('shop-lead'), since: new Date().toISOString()}]};
     board = {...board, inbox: [{id: 'b1', ask: ask as never, answer: {answer: 'Until spring'}}]};
     await tab.clock.runFor(11_000);
+    await tab.getByText('What the agents wrote to each other', {exact: false}).click();
     await tab.locator('[data-card="b1"]').getByRole('button', {name: 'Change', exact: true}).click();
     const field = tab.locator('.astryx-card').filter({hasText: 'Goes to checkout-lead'}).last().getByRole('textbox', {name: 'Your answer'});
     await field.fill('Until summer');
@@ -269,7 +272,6 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     at('goals', size, async (tab, sent) => {
       await tab.getByRole('link', {name: 'Decisions 13'}).click();
       await tab.getByRole('heading', {name: 'Decisions', exact: true}).waitFor();
-      await tab.getByText('2 open, 13 made, 1 struck out. All goals of storefront.').waitFor();
       await tab.getByText('Is this goal reached?').waitFor();
       await tab.getByText('No goal: for all of storefront').waitFor();
       await tab.getByText('1 older').click();
@@ -291,7 +293,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByText('Answered by checkout-lead', {exact: false}).waitFor();
       await fits(tab);
       await tab.getByPlaceholder('Filter').fill('holidays');
-      await tab.getByText('0 open, 1 made, 0 struck out with “holidays”.', {exact: false}).waitFor();
+      await tab.getByText('Is this goal reached?').waitFor({state: 'detached'});
     }));
 }
 
@@ -388,6 +390,17 @@ test('all the notes are a page of their own', () =>
     await tab.getByRole('button', {name: 'Say what is right'}).click();
     await tab.getByLabel(/Tell checkout-lead/).waitFor();
     await fits(tab);
+  }));
+
+test('on a phone the title of all the notes stands clear of Start new', () =>
+  at('goals', PHONE, async tab => {
+    board.goals = {...board.goals!, noted: [], notedAll: 1};
+    await tab.route('**/board/goals/notes', route => route.fulfill({json: {notes: [note('n1', 'keep it')]}}));
+    await tab.getByRole('link', {name: 'All notes (1)'}).click();
+    await tab.getByText('keep it', {exact: true}).waitFor();
+    const title = await tab.getByRole('heading', {name: 'What you told your leads'}).boundingBox();
+    const start = await tab.getByRole('button', {name: 'Start new'}).boundingBox();
+    assert.ok(title && start && title.y >= start.y + start.height, JSON.stringify({title, start}));
   }));
 
 test('a goal’s page has its newest decisions and the way to all of them', () =>

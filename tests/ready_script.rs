@@ -86,6 +86,38 @@ fn a_worktree_keeps_its_own_target_and_a_shared_one_is_dropped() {
             Some(false)
         );
     }
+    // From the tree, not from where a test stands: cargo makes it absolute.
+    let system = &parsed["env"]["GIT_CONFIG_SYSTEM"];
+    assert_eq!(system["relative"].as_bool(), Some(true));
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(system["value"].as_str().unwrap());
+    assert!(file.is_file(), "{}", file.display());
+}
+
+/// #2306: git's own upkeep outlives the call that starts it, and can write into a folder its test
+/// takes away. Asked of git in a fresh clone, wherever the setting is meant to hold: on GitHub, in
+/// a tree `ready.sh` has set up and in the merge gate.
+#[test]
+fn a_fresh_clone_of_a_test_starts_no_upkeep() {
+    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join(".cargo/config.toml");
+    let in_tree = std::fs::read_to_string(config).is_ok_and(|c| c.contains("GIT_CONFIG_SYSTEM"));
+    let named =
+        std::env::var("GIT_CONFIG_SYSTEM").is_ok_and(|f| f.ends_with("no-upkeep.gitconfig"));
+    if !in_tree && !named && std::env::var_os("GITHUB_ACTIONS").is_none() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let wt = tree(t.path());
+    let clone = t.path().join("a clone");
+    git(&wt, &["clone", "-q", ".", clone.to_str().unwrap()]);
+    let auto = [
+        "config",
+        "--type=bool",
+        "--default=true",
+        "--get",
+        "maintenance.auto",
+    ];
+    let says = git(&clone, &auto);
+    assert_eq!(says.trim(), "false", "GIT_CONFIG_SYSTEM does not reach git");
 }
 
 #[test]

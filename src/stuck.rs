@@ -12,6 +12,7 @@ use chrono::{DateTime, Datelike, Duration, Utc};
 use serde_json::json;
 
 use crate::agent_id::agent_prefix;
+use crate::doctor::AgentHold;
 use crate::event::*;
 use crate::fleet_config::quota_kind;
 use crate::fleet_config::{Profile, load_in};
@@ -355,11 +356,21 @@ pub(crate) fn same_reset(until: DateTime<Utc>, r: DateTime<Utc>) -> bool {
 /// The cause for a stopped agent: an intentional hold first, then herdr's `blocked` (a
 /// permission or trust prompt) and a legitimate resource wait, then the program's own
 /// signal, and `waiting` once the agent has worked, `unknown` before that.
-pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Cause {
-    if let Some(detail) = crate::doctor::held(s, id) {
+///
+/// The word of a lead that it rests on purpose is not asked here: it explains the rest alone and
+/// hides none of these (`kept_at_rest`).
+pub fn cause_of(
+    s: &State,
+    id: &str,
+    a: &Agent,
+    detected: Option<Cause>,
+    now: DateTime<Utc>,
+) -> Cause {
+    let mut holds = crate::doctor::holds_of(s, id, now);
+    if let Some(h) = holds.find(|h| !matches!(h, AgentHold::Kept { .. })) {
         return Cause {
             kind: StuckCause::Held,
-            detail,
+            detail: h.text(),
             until: None,
         };
     }
@@ -397,6 +408,21 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
             Cause::simple(StuckCause::Unknown, "no known cause on screen")
         }
     })
+}
+
+/// `cause`, or the word of its lead where nothing else explains why `id` rests (#2576). The last
+/// one asked: what stopped its program, a prompt or an unread tell is told as without the word.
+fn kept_at_rest(s: &State, id: &str, a: &Agent, cause: Cause, now: DateTime<Utc>) -> Cause {
+    let rests = matches!(a.state, AgentState::Idle | AgentState::Done)
+        && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown);
+    match s.kept(id, now).filter(|_| rests) {
+        Some((id, b)) => Cause {
+            kind: StuckCause::Held,
+            detail: AgentHold::Kept { id, b }.text(),
+            until: None,
+        },
+        None => cause,
+    }
 }
 
 // ---------- the action, once per episode ----------
@@ -1410,7 +1436,10 @@ fn agent_quota_kind(host: &Host, s: &State, id: &str, program: &str) -> String {
 }
 
 /// The cause of an agent whose API key has nothing left: no reset is known.
-const NO_CREDIT: &str = "the API key is out of credit";
+const NO_CREDIT: &str = "the API key cannot pay for its requests";
+
+/// The cause of an agent refused for payment with nobody above it to tell (#3260).
+const REFUSED: &str = "its model API refused the last turn for payment (402)";
 
 /// How long after it stopped an agent's account may still be read as out: the balance is asked
 /// for every few minutes, not at the stop.
@@ -1422,7 +1451,166 @@ fn refused_payment(s: &State, id: &str) -> bool {
     s.episodes
         .get(id)
         .and_then(|e| e.program.as_ref())
-        .is_some_and(|p| p.detail.contains("API Error: 402"))
+        .is_some_and(|p| says_refused(&p.detail))
+}
+
+fn says_refused(detail: &str) -> bool {
+    detail.contains("API Error: 402")
+}
+
+/// Whether nobody above `id` would hear of its stop: no lead of the fleet tree that is not down
+/// and no root coordinator, `id` itself not counted (a tell would start its next turn).
+fn nobody_above(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+    use crate::presence::Life::{Down, Gone, Retired};
+    crate::doctor::escalate(s, id)
+        .filter(|l| s.in_tree(l))
+        .or_else(|| s.coordinator())
+        .filter(|l| *l != id)
+        .is_none_or(|l| {
+            // The word `coordinator` with nobody in the role names nobody.
+            l == COORDINATOR && s.coordinator().is_none()
+                || matches!(s.life(l, now), Down { .. } | Gone { .. } | Retired)
+        })
+}
+
+/// The cause of the card about an agent of `host` refused for payment.
+fn refusal_card(id: &str, host: &str) -> String {
+    format!("refused:{id}@{host}")
+}
+
+/// Where in the log things happened that decide about the card of a refusal.
+#[derive(Default)]
+struct Refusals {
+    /// The latest card of it: its place and its id.
+    raised: Option<(usize, String)>,
+    /// When that card was answered or withdrawn.
+    closed: Option<usize>,
+    /// The agent's latest refusal.
+    refused: Option<usize>,
+    /// The agent's latest turn that ran to its end.
+    ended: Option<usize>,
+}
+
+fn refusals(events: &[Event], cause: &str, id: &str) -> Refusals {
+    let mut at = Refusals::default();
+    for (i, e) in events.iter().enumerate() {
+        match &e.body {
+            Body::Known(Known::AskRaised(c)) if c.cause.as_deref() == Some(cause) => {
+                at.raised = Some((i, e.id.clone()));
+                at.closed = None;
+            }
+            Body::Known(Known::AskAnswered(_) | Known::AskWithdrawn(_))
+                if e.re.as_deref() == at.raised.as_ref().map(|r| r.1.as_str())
+                    && e.re.is_some() =>
+            {
+                at.closed = Some(i);
+            }
+            Body::Known(Known::AgentSignal(d)) if d.agent == id => {
+                if d.signal == "turn_end" {
+                    at.ended = Some(i);
+                } else if d.detail.as_deref().is_some_and(says_refused) {
+                    at.refused = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    at
+}
+
+/// Whether the refusal `id` stands at is still to be told: no card of it is open, and none was
+/// raised or the last one was closed before it. What is not due writes no event.
+fn card_due(host: &Host, s: &State, events: &[Event], id: &str) -> bool {
+    let cause = refusal_card(id, &host.cfg.host);
+    let open = s
+        .asks
+        .values()
+        .filter_map(|a| a.open())
+        .any(|a| a.cause.as_deref() == Some(cause.as_str()));
+    let at = refusals(events, &cause, id);
+    // Raised and not closed, or closed after the latest refusal: it was told.
+    !open && (at.raised.is_none() || at.closed.is_some_and(|c| at.refused.is_some_and(|r| r > c)))
+}
+
+/// #3260: an agent refused for payment that nobody stands above is put into the operator's
+/// Inbox, in the refusal's own words.
+async fn card_refused(host: &Host, s: &State, id: &str) {
+    // Masked at its hook; once more here, as an older program on another host sends it raw.
+    let said = s
+        .episodes
+        .get(id)
+        .and_then(|e| e.program.as_ref())
+        .map(|p| crate::signal::error_line(&p.detail, CARD_KEPT));
+    // The answer to a host's card goes to the root coordinator (#1758), and to nobody else.
+    let (who, then) = if s.coordinator() == Some(id) {
+        (
+            "The coordinator",
+            "Then send a word here: the coordinator gets it and tries again.",
+        )
+    } else {
+        (
+            crate::agent_id::short(id),
+            "Then write to it in Panes, so that it tries again.",
+        )
+    };
+    host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+        addressee: None,
+        passes: vec![],
+        merge_yes: None,
+        builds: None,
+        note_options: vec![],
+        not_urgent: false,
+        rule: Some("only a person may add money or raise a key's limit".into()),
+        why: Some("Nobody stands above this agent, and it cannot go on by itself.".into()),
+        lead: None,
+        reference: None,
+        question: format!(
+            "{who} is stopped: payment for its model was refused (402). What you sent it waits."
+        ),
+        options: Vec::new(),
+        recommendation: Some(format!("Do what the refusal says. {then}")),
+        context: said,
+        cause: Some(refusal_card(id, &host.cfg.host)),
+    })))
+    .await;
+}
+
+/// The most of a refusal's words on its card, in bytes.
+const CARD_KEPT: usize = crate::signal::ERROR_KEPT + 100;
+
+/// Takes the card of a refusal out of the Inbox once its agent ended a turn since, or is gone
+/// for good. While it is only down the card stays: it may come back, still refused.
+async fn withdraw_refusal_cards(host: &Host, s: &State, events: &[Event], now: DateTime<Utc>) {
+    use crate::presence::Life::{Gone, Retired};
+    let ours = format!("@{}", host.cfg.host);
+    for (card, ask) in &s.asks {
+        let Some(cause) = ask.open().and_then(|a| a.cause.as_deref()) else {
+            continue;
+        };
+        let Some(id) = cause
+            .strip_prefix("refused:")
+            .and_then(|c| c.strip_suffix(&ours))
+        else {
+            continue;
+        };
+        let at = refusals(events, cause, id);
+        let went_on = at.ended.is_some_and(|e| {
+            at.raised.is_some_and(|(r, _)| e > r) && at.refused.is_none_or(|r| r < e)
+        });
+        let reason = if matches!(s.life(id, now), Gone { .. } | Retired) {
+            "its agent is gone"
+        } else if went_on {
+            "it ended a turn again"
+        } else {
+            continue;
+        };
+        let body = Known::AskWithdrawn(crate::event::AskWithdrawn {
+            answer: None,
+            reason: reason.into(),
+            standing: None,
+        });
+        host.publish(host.presence(body).re(card)).await;
+    }
 }
 
 /// The `on_quota` profile `id` may be handed to, when this host can use it: never a profile
@@ -1533,10 +1721,25 @@ pub async fn check(
     let pays_by_key = quota_key
         .as_deref()
         .is_some_and(|k| k.starts_with(crate::fleet_config::KEY_ACCOUNT));
+    // A key account's own way out goes first: `on_quota`, while a handoff can be made or is
+    // under way and none has failed.
+    let failed = matches!(eps.get(id), Some(Episode::Failed { retried: true, .. }))
+        || s.spawn_of(id)
+            .is_some_and(|sp| matches!(sp.handoff, crate::handoff::Handoff::Failed { .. }));
+    let moves = pays_by_key
+        && (replacement_open(s, id)
+            || !failed
+                && host.cfg.stuck_act
+                && s.in_tree(id)
+                && on_quota(host, s, id, now).is_some());
+    // With nobody above and no way out, how it pays does not matter: nobody else will hear of
+    // the refusal. One started by command has no profile to say it (#3260).
+    let unheard = refused_payment(s, id) && nobody_above(s, id, now) && !moves;
     // As devin's rule: only an agent that stopped inside the outage stopped for it.
-    let broke = pays_by_key
-        && (refused_payment(s, id)
-            || quota.is_some_and(|q| q.stopped_by_outage(a.since + BALANCE_LAG, now)));
+    let broke = unheard
+        || pays_by_key
+            && (refused_payment(s, id)
+                || quota.is_some_and(|q| q.stopped_by_outage(a.since + BALANCE_LAG, now)));
     if !eligible
         && notice.is_none()
         && !picker
@@ -1549,7 +1752,7 @@ pub async fn check(
     // The screen read is a hint only: it may ride along in the message to the lead, never
     // decide the cause or drive an action.
     let hint = stuck_cause(a.kind.as_deref(), &screen, quota, now);
-    let mut cause = cause_of(s, id, a, signal_cause(s, id, a, now));
+    let mut cause = cause_of(s, id, a, signal_cause(s, id, a, now), now);
     // A known blocking startup screen (#368) is the one screen read that decides the cause: the
     // agent cannot move until the operator answers it, so its lead hears at once, not after the
     // stall grace. An intentional hold still wins.
@@ -1606,12 +1809,16 @@ pub async fn check(
                 | StuckCause::Quota
         )
     {
-        cause = Cause::simple(StuckCause::Quota, NO_CREDIT);
+        let why = if unheard { REFUSED } else { NO_CREDIT };
+        cause = Cause::simple(StuckCause::Quota, why);
     }
     if let Some((_, d)) = &deaf
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
     {
         cause.detail = d.clone();
+    }
+    if deaf.is_none() {
+        cause = kept_at_rest(s, id, a, cause, now);
     }
     // A quota cause takes `until` from the spent window's `resets_at` when there is one: the
     // account row is absolute, while a signal detail is only the countdown as first read.
@@ -1627,6 +1834,16 @@ pub async fn check(
         && prev.cause.kind() == cause.kind
     {
         cause.until = prev.cause.until().or(cause.until);
+    }
+    // A refusal already told is not recorded again: a program that retries writes nothing here.
+    // Nor does an implementer whose work is finished need anything paid. A standing role is
+    // never finished: it goes on after a task of its own.
+    let finished = task_closed(s, id)
+        && s.roles
+            .get(id)
+            .is_some_and(|r| r.level == Level::Implementer);
+    if cause.detail == REFUSED && (finished || !card_due(host, s, events, id)) {
+        return Some((cause, last_n(&screen, 5)));
     }
     // A signal-written stop still owes the host's classified record (`recorded` unset), and a
     // reset stall ladder (`!stalls[id].is_active()`) needs `agent.stuck` republished so the
@@ -1650,6 +1867,11 @@ pub async fn check(
         .await;
     }
     let tail = last_n(&screen, 5);
+    // A program's final answer: no stall grace, and no act of the fleet would help.
+    if cause.detail == REFUSED {
+        card_refused(host, s, id).await;
+        return Some((cause, tail));
+    }
     // Never act on an agent whose work is finished. An account stop still gets its one tell: it
     // is the only notice such an agent gets (#460), and a tell acts on nothing.
     let closed = task_closed(s, id) && cause.kind != StuckCause::Account;
@@ -2662,6 +2884,7 @@ pub(crate) async fn stuck(
             }
         }
     }
+    withdraw_refusal_cards(host, state, events, now).await;
     // An agent that is down is visited by nothing below: its memory goes here.
     seen.episodes.retain(|id, _| state.agents.get(id).is_some());
     for (id, a) in &state.agents {
@@ -4134,7 +4357,8 @@ profile = "work"
                 &State::default(),
                 "agent:h/s/a",
                 &agent(AgentState::Blocked, false),
-                None
+                None,
+                now,
             )
             .kind,
             StuckCause::Permission
@@ -4146,6 +4370,7 @@ profile = "work"
                 "agent:h/s/a",
                 &agent(AgentState::Blocked, true),
                 Some(Cause::simple(kind, "the notice")),
+                now,
             );
             assert_eq!(c.kind, kind);
         }
@@ -4154,7 +4379,8 @@ profile = "work"
                 &State::default(),
                 "agent:h/s/a",
                 &agent(AgentState::Idle, true),
-                None
+                None,
+                now,
             )
             .kind,
             StuckCause::Waiting
@@ -4164,7 +4390,8 @@ profile = "work"
                 &State::default(),
                 "agent:h/s/a",
                 &agent(AgentState::Idle, false),
-                None
+                None,
+                now,
             )
             .kind,
             StuckCause::Unknown
@@ -4174,7 +4401,8 @@ profile = "work"
                 &State::default(),
                 "agent:h/s/a",
                 &agent(AgentState::Working, true),
-                None
+                None,
+                now,
             )
             .kind,
             StuckCause::Unknown
@@ -4615,6 +4843,7 @@ profile = "work"
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/1".into()),
                 what: "ships with the next release".into(),
                 owner: None,
@@ -4627,7 +4856,7 @@ profile = "work"
             },
         );
         let detected = Some(Cause::simple(StuckCause::Error, "e"));
-        assert_eq!(cause_of(&s, id, &a, detected).kind, StuckCause::Held);
+        assert_eq!(cause_of(&s, id, &a, detected, now).kind, StuckCause::Held);
         let mut ep = Episode::default();
         let ep = ep.for_cause(&a, a.since, StuckCause::Held);
         let hc = cause(StuckCause::Held, None);
@@ -4701,7 +4930,7 @@ profile = "work"
             ts: now,
             behind: None,
         });
-        let c = cause_of(&s2, id, &aq, None);
+        let c = cause_of(&s2, id, &aq, None, now);
         assert_eq!(c.kind, StuckCause::Resource);
         assert!(c.detail.contains("waiting for sim"), "{}", c.detail);
         let mut ep2 = Episode::default();
@@ -4774,7 +5003,7 @@ profile = "work"
         sig(&mut s, now - Duration::minutes(10));
         assert!(signal_cause(&s, id, &a, now).is_none());
         assert_eq!(
-            cause_of(&s, id, &a, None).kind,
+            cause_of(&s, id, &a, None, now).kind,
             StuckCause::Waiting,
             "a stale rate_limit is no cause, and no continue"
         );
@@ -4784,6 +5013,58 @@ profile = "work"
             kind(signal_cause(&s, id, &a, now)),
             Some(StuckCause::RateLimit)
         );
+    }
+
+    /// #2576: the word of a lead that its agent rests explains the rest alone.
+    #[test]
+    fn a_word_that_an_agent_rests_hides_no_other_cause() {
+        let now = Utc::now();
+        let id = "agent:h/s/a";
+        let mut s = state_with_lead();
+        s.agents.insert(id.into(), agent(AgentState::Idle, true));
+        s.blockers.insert(
+            "k1".into(),
+            crate::state::Blocker {
+                agent: Some(id.into()),
+                task: None,
+                what: "kept for a trial".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: Some(now + Duration::hours(1)),
+                pid: None,
+                started: None,
+                by: "agent:h/s/lead".into(),
+                since: now,
+            },
+        );
+        let said = |a: &Agent, c: Option<Cause>, at: DateTime<Utc>| {
+            kept_at_rest(&s, id, a, cause_of(&s, id, a, c, at), at)
+        };
+        let idle = agent(AgentState::Idle, true);
+        let c = said(&idle, None, now);
+        assert_eq!(c.kind, StuckCause::Held);
+        assert!(c.detail.starts_with("held: kept for a trial · until "));
+        let over = said(&idle, None, now + Duration::hours(1));
+        assert_eq!(over.kind, StuckCause::Waiting, "its time is over");
+        for kind in [
+            StuckCause::Account,
+            StuckCause::Quota,
+            StuckCause::RateLimit,
+            StuckCause::Error,
+            StuckCause::Question,
+            StuckCause::ContextFull,
+        ] {
+            let c = said(&idle, Some(Cause::simple(kind, "x")), now);
+            assert_eq!(c.kind, kind);
+        }
+        let c = said(&agent(AgentState::Blocked, true), None, now);
+        assert_eq!(c.kind, StuckCause::Permission);
+        // At work it is judged as any other: a hang is told.
+        let works = said(&agent(AgentState::Working, true), None, now);
+        assert_eq!(works.kind, StuckCause::Unknown);
+        let mut s = s.clone();
+        s.agents.get_mut(id).unwrap().state = AgentState::Working;
+        assert!(crate::doctor::held(&s, id, now).is_none());
     }
 
     #[test]
@@ -4807,7 +5088,7 @@ profile = "work"
         let mut a = agent(AgentState::Idle, true);
         a.since = t_out - Duration::minutes(10);
         assert!(signal_cause(&s, id, &a, now).is_none());
-        assert_eq!(cause_of(&s, id, &a, None).kind, StuckCause::Waiting);
+        assert_eq!(cause_of(&s, id, &a, None, now).kind, StuckCause::Waiting);
         // Idle since after the outage began: the quota cause.
         a.since = t_out + Duration::minutes(5);
         assert_eq!(kind(signal_cause(&s, id, &a, now)), Some(StuckCause::Quota));
@@ -4823,7 +5104,7 @@ profile = "work"
             ),
         );
         assert!(signal_cause(&s, id, &a, now).is_none());
-        assert_eq!(cause_of(&s, id, &a, None).kind, StuckCause::Waiting);
+        assert_eq!(cause_of(&s, id, &a, None, now).kind, StuckCause::Waiting);
     }
 
     impl std::fmt::Debug for Act {
@@ -5588,6 +5869,16 @@ profile = "work"
 
     #[tokio::test]
     async fn a_done_agent_deaf_to_a_rung_tell_is_stalled_once_through_its_flips() {
+        deaf_is_stalled_once(false).await;
+    }
+
+    /// #2576: the word of its lead that it rests quiets no tell it does not read.
+    #[tokio::test]
+    async fn an_agent_kept_at_rest_that_reads_no_tell_is_stalled_the_same() {
+        deaf_is_stalled_once(true).await;
+    }
+
+    async fn deaf_is_stalled_once(kept: bool) {
         // #348 x-4042 (codex): each ring flipped it `working` for a second, then `done`, so its
         // state clock restarted every few minutes and `done` was never stall-eligible. A tell
         // rung again and still unread `stall_min` after its send is the stall, whatever the flips.
@@ -5617,6 +5908,23 @@ profile = "work"
                 3,
             ),
         );
+        if kept {
+            s.blockers.insert(
+                "k1".into(),
+                crate::state::Blocker {
+                    agent: Some("agent:h/s/a".into()),
+                    task: None,
+                    what: "kept for a trial".into(),
+                    owner: None,
+                    unblocks_when: None,
+                    wake_at: Some(now + chrono::Duration::hours(1)),
+                    pid: None,
+                    started: None,
+                    by: "agent:h/s/lead".into(),
+                    since: now,
+                },
+            );
+        }
         // A claude pane takes rings mid-turn (queued input): rings piled up while it worked
         // prove nothing until it has sat stopped `stall_min` itself.
         let min = chrono::Duration::minutes(15);
@@ -6347,6 +6655,322 @@ profile = "work"
                 .collect();
             let want: &[&str] = if moved { &["sub"] } else { &[] };
             assert_eq!(asked, want, "{why}: {:?}", msgs(&host));
+        }
+    }
+
+    /// The refusal of #3260 and #3261, as Claude Code words it: money is left, too little.
+    const REFUSED_402: &str = "API Error: 402 This request requires more credits, or fewer max_tokens. You requested up to 128000 tokens, but can only afford 101787. To increase, visit https://openrouter.ai/workspaces/default/keys/example and adjust the key's weekly limit";
+
+    const ROOT: &str = "agent:h/s/coordinator";
+
+    fn logged(host: &Host) -> Vec<Event> {
+        host.replica.lock().unwrap().all().unwrap()
+    }
+
+    /// `body` as the log and the fold take it.
+    async fn happens(host: &Host, s: &mut State, body: Known, re: Option<&str>) {
+        let mut e = host.presence(body);
+        if let Some(re) = re {
+            e = e.re(re);
+        }
+        assert!(host.publish(e.clone()).await);
+        s.apply(&e.into_event());
+    }
+
+    /// The signal `sig` of `id`, as its hook writes it.
+    async fn says(host: &Host, s: &mut State, id: &str, sig: &str, detail: Option<&str>) {
+        let body = Known::AgentSignal(AgentSignal {
+            agent: id.into(),
+            program: "claude".into(),
+            signal: sig.into(),
+            detail: detail.map(Into::into),
+        });
+        happens(host, s, body, None).await;
+        s.episodes.remove(id);
+        if let Some(d) = detail {
+            signal(s, id, sig, Some(d));
+        }
+    }
+
+    /// One pass of the host, its writes folded.
+    async fn pass(host: &Arc<Host>, s: &mut State, seen: &mut crate::stuck::Seen) {
+        let before = logged(host).len();
+        stuck(host, s, &logged(host), seen).await;
+        for e in logged(host).split_off(before) {
+            if !matches!(e.body, Body::Known(Known::AgentStuck(_))) {
+                s.apply(&e);
+            }
+        }
+    }
+
+    fn cards(host: &Host) -> Vec<(String, crate::event::AskRaised)> {
+        let card = |e: Event| match e.body {
+            Body::Known(Known::AskRaised(c)) => Some((e.id, c)),
+            _ => None,
+        };
+        logged(host).into_iter().filter_map(card).collect()
+    }
+
+    fn withdrawn(host: &Host) -> Vec<String> {
+        let reason = |e: Event| match e.body {
+            Body::Known(Known::AskWithdrawn(w)) => Some(w.reason),
+            _ => None,
+        };
+        logged(host).into_iter().filter_map(reason).collect()
+    }
+
+    fn role(s: &mut State, id: &str, level: Level, lead: Option<&str>) {
+        let role = crate::state::Role {
+            level,
+            lead: lead.map(Into::into),
+            domain: None,
+            by: id.into(),
+            since: Utc::now(),
+        };
+        s.roles.insert(id.into(), role);
+    }
+
+    /// A claude coordinator as `coordinator claude` leaves it: no spawn record, nobody above.
+    fn root_state(state: AgentState) -> State {
+        let mut s = stalled_state(None);
+        let mut a = s.agents.remove("agent:h/s/a").unwrap();
+        (a.kind, a.state) = (Some("claude".into()), state);
+        s.agents.insert(ROOT.into(), a);
+        role(&mut s, ROOT, Level::RootCoordinator, None);
+        s
+    }
+
+    /// #3260: a coordinator started by command has no spawn record, no profile and nobody above
+    /// it, and herdr shows its pane `done`. Its refusal is one card to the operator, in the
+    /// message's own words, and no tell to itself; a turn that ends takes the card back.
+    #[tokio::test]
+    async fn a_coordinator_refused_for_payment_is_one_card_to_the_operator() {
+        for state in [AgentState::Done, AgentState::Idle] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = root_state(state);
+            let mut seen = crate::stuck::Seen::default();
+            says(&host, &mut s, ROOT, "error", Some(REFUSED_402)).await;
+            for _ in 0..3 {
+                pass(&host, &mut s, &mut seen).await;
+            }
+            let got = cards(&host);
+            assert_eq!(got.len(), 1, "{state:?}: {got:?}");
+            let card = &got[0].1;
+            assert!(card.context.as_deref().unwrap().contains("weekly limit"));
+            assert!(card.question.starts_with("The coordinator is stopped:"));
+            assert!(card.recommendation.as_deref().unwrap().contains("here"));
+            assert!(msgs(&host).is_empty(), "{state:?}: {:?}", msgs(&host));
+
+            says(&host, &mut s, ROOT, "turn_end", None).await;
+            pass(&host, &mut s, &mut seen).await;
+            assert_eq!(withdrawn(&host), ["it ended a turn again"], "{state:?}");
+        }
+    }
+
+    /// An older program on another host sends the words raw: the card holds no key.
+    #[tokio::test]
+    async fn the_card_of_a_refusal_holds_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = root_state(AgentState::Done);
+        let key = format!("sk-or-v1-{}", "0a1b2c3d".repeat(8));
+        let raw = format!("{REFUSED_402} {key}");
+        says(&host, &mut s, ROOT, "error", Some(&raw)).await;
+        pass(&host, &mut s, &mut crate::stuck::Seen::default()).await;
+        let context = cards(&host)[0].1.context.clone().unwrap();
+        assert!(
+            context.contains("[masked]") && !context.contains(&key),
+            "{context}"
+        );
+    }
+
+    /// A card that a person answered or closed is not raised again for the same refusal, and is
+    /// raised for the next one, though no turn ended between them.
+    #[tokio::test]
+    async fn a_refusal_after_the_card_was_closed_is_a_new_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = root_state(AgentState::Done);
+        let mut seen = crate::stuck::Seen::default();
+        says(&host, &mut s, ROOT, "error", Some(REFUSED_402)).await;
+        pass(&host, &mut s, &mut seen).await;
+        let closed = Known::AskWithdrawn(crate::event::AskWithdrawn {
+            answer: None,
+            reason: "closed by the person".into(),
+            standing: None,
+        });
+        happens(&host, &mut s, closed, Some(&cards(&host)[0].0)).await;
+        for _ in 0..2 {
+            pass(&host, &mut s, &mut seen).await;
+        }
+        assert_eq!(cards(&host).len(), 1, "the same refusal");
+        // The program tries again by itself, and again: one new card, and no other event.
+        let written = |host: &Host| {
+            let of_the_host = |e: &Event| !matches!(e.body, Body::Known(Known::AgentSignal(_)));
+            logged(host).iter().filter(|e| of_the_host(e)).count()
+        };
+        let mut after = Vec::new();
+        for _ in 0..4 {
+            says(&host, &mut s, ROOT, "error", Some(REFUSED_402)).await;
+            pass(&host, &mut s, &mut seen).await;
+            after.push(written(&host));
+        }
+        assert_eq!(cards(&host).len(), 2, "a newer refusal");
+        assert_eq!(after, vec![after[0]; 4], "an event per repeat");
+    }
+
+    /// The card stays while its agent is only down, and goes once it is gone.
+    #[tokio::test]
+    async fn the_card_of_a_refusal_goes_when_its_agent_is_gone() {
+        for (ago, gone) in [
+            (chrono::Duration::seconds(5), false),
+            (chrono::Duration::days(2), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = root_state(AgentState::Done);
+            let mut seen = crate::stuck::Seen::default();
+            says(&host, &mut s, ROOT, "error", Some(REFUSED_402)).await;
+            pass(&host, &mut s, &mut seen).await;
+            let down = Known::AgentDown(AgentDown {
+                agent: ROOT.into(),
+                reason: None,
+                session: None,
+            });
+            let mut e = host.presence(down);
+            e.ts = Utc::now() - ago;
+            s.apply(&e.into_event());
+            assert!(s.agents.get(ROOT).is_none());
+            pass(&host, &mut s, &mut seen).await;
+            assert_eq!(!withdrawn(&host).is_empty(), gone, "{ago}");
+        }
+    }
+
+    /// A coordinator and a lead stand on after a task of their own is done: the card comes.
+    #[tokio::test]
+    async fn a_closed_task_of_their_own_hides_no_refusal_of_a_standing_agent() {
+        for level in [Level::RootCoordinator, Level::DomainLead] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = root_state(AgentState::Done);
+            role(&mut s, ROOT, level, None);
+            let now = Utc::now();
+            let owner = Some(ROOT.to_string());
+            let t = crate::state::task_for_test("r", "t", TaskState::Completed, owner, now);
+            s.tasks.insert("task:r/1".into(), t);
+            says(&host, &mut s, ROOT, "error", Some(REFUSED_402)).await;
+            pass(&host, &mut s, &mut crate::stuck::Seen::default()).await;
+            assert_eq!(cards(&host).len(), 1, "{level:?}");
+        }
+    }
+
+    /// With nobody above, a key account with `on_quota` still moves there and asks nobody; the
+    /// card is for one with no such way, or whose handoff failed, and for no finished agent.
+    #[tokio::test]
+    async fn a_refused_key_account_takes_on_quota_before_a_card() {
+        use crate::handoff::Handoff;
+        for (on_quota, then, asked, carded) in [
+            (true, "", 1, 0),
+            (false, "", 0, 1),
+            (true, "the handoff failed", 0, 1),
+            (false, "its task is closed", 0, 0),
+        ] {
+            let way = if on_quota { "on_quota = \"sub\"\n" } else { "" };
+            let cfg = format!(
+                "session = \"s\"\nbrief = \"b.md\"\n[profiles.or]\nkind = \"claude\"\n{way}env_file = {{ ANTHROPIC_AUTH_TOKEN = \"~/k\" }}\nprefix = \"or-\"\n[profiles.sub]\nkind = \"claude\"\n[[rules]]\nprofile = \"or\"\n"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), cfg).unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            let a = s.agents.get_mut("agent:h/s/a").unwrap();
+            a.kind = Some("claude".into());
+            let lead = a.clone();
+            s.agents.insert("agent:h/s/lead".into(), lead);
+            role(
+                &mut s,
+                "agent:h/s/lead",
+                Level::DomainLead,
+                Some("coordinator"),
+            );
+            let down = Known::AgentDown(AgentDown {
+                agent: "agent:h/s/lead".into(),
+                reason: None,
+                session: None,
+            });
+            happens(&host, &mut s, down, None).await;
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "a".into();
+            r.profile = "or".into();
+            r.issue = None;
+            r.worktree = Some(co.to_string_lossy().into_owned());
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            if then == "the handoff failed" {
+                let key = s.spawn_entry_of("agent:h/s/a").unwrap().0.to_string();
+                s.spawns.get_mut(&key).unwrap().handoff = Handoff::Failed {
+                    spawn: "x".into(),
+                    why: "no pane".into(),
+                    at: Utc::now(),
+                };
+            }
+            if then == "its task is closed" {
+                let now = Utc::now();
+                let owner = Some("agent:h/s/a".to_string());
+                let t = crate::state::task_for_test("r", "t", TaskState::Completed, owner, now);
+                s.tasks.insert("task:r/1".into(), t);
+            }
+            says(&host, &mut s, "agent:h/s/a", "error", Some(REFUSED_402)).await;
+            pass(&host, &mut s, &mut crate::stuck::Seen::default()).await;
+            let spawns = logged(&host)
+                .into_iter()
+                .filter(|e| matches!(e.body, Body::Known(Known::SpawnRequested(_))))
+                .count();
+            let case = format!("on_quota {on_quota}, {then}");
+            assert_eq!((spawns, cards(&host).len()), (asked, carded), "{case}");
+        }
+    }
+
+    /// An implementer whose lead is down, with no coordinator up, has nobody to hear it,
+    /// whether the lead was the coordinator or stood under its name: the operator does, and is
+    /// sent to Panes, as the answer to a host's card reaches no such agent.
+    #[tokio::test]
+    async fn a_refused_agent_whose_lead_is_down_is_a_card() {
+        for (level, above) in [
+            (Level::RootCoordinator, None),
+            (Level::DomainLead, Some("coordinator")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            let a = s.agents.get_mut("agent:h/s/a").unwrap();
+            (a.kind, a.state) = (Some("claude".into()), AgentState::Done);
+            let lead = a.clone();
+            s.agents.insert("agent:h/s/lead".into(), lead);
+            role(&mut s, "agent:h/s/lead", level, above);
+            let down = Known::AgentDown(AgentDown {
+                agent: "agent:h/s/lead".into(),
+                reason: None,
+                session: None,
+            });
+            happens(&host, &mut s, down, None).await;
+            assert!(s.agents.get("agent:h/s/lead").is_none());
+            let mut seen = crate::stuck::Seen::default();
+            says(&host, &mut s, "agent:h/s/a", "error", Some(REFUSED_402)).await;
+            pass(&host, &mut s, &mut seen).await;
+            let got = cards(&host);
+            assert_eq!(got.len(), 1, "{level:?}: {:?}", msgs(&host));
+            assert!(
+                got[0]
+                    .1
+                    .recommendation
+                    .as_deref()
+                    .unwrap()
+                    .contains("Panes")
+            );
         }
     }
 

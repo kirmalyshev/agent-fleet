@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use super::real;
 use crate::event::{MAX_FILES, WorktreeState};
@@ -151,6 +152,30 @@ pub fn linked_worktrees_under(root: &Path) -> Vec<String> {
 /// pruning and a manual `rm -rf` of the tree itself, `git status` never sees it, and no
 /// worktree anyone else made can have one.
 pub const SPAWN_MARK: &str = "agent-fleet";
+
+/// The file beside the mark, a [`Birth`] (`born` writes it).
+pub(crate) const BIRTH: &str = "agent-fleet-birth";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Birth {
+    pub path: String,
+    pub agent: String,
+    /// The harness session that made it, to find its transcript.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// The task the agent was spawned for, as `owner/repo#issue`.
+    #[serde(default)]
+    pub task: Option<String>,
+    pub at: DateTime<Utc>,
+    /// The shell command that made it; `None` for the tree a spawn made.
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+/// The birth record in the git admin dir `gitdir` of a worktree, which may be gone itself.
+pub(crate) fn birth(gitdir: &Path) -> Option<Birth> {
+    serde_json::from_slice(&std::fs::read(gitdir.join(BIRTH)).ok()?).ok()
+}
 
 /// The git admin dir of the worktree at `path` (`<wt>/.git` is a `gitdir:` pointer file in a
 /// linked worktree); `None` when the tree is gone or not a worktree.

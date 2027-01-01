@@ -64,14 +64,8 @@ pub fn told_elsewhere(
         .collect();
     changes.into_iter().partition(|c| {
         let line = render_changes(std::slice::from_ref(c));
-        let values = if matches!(c, Change::Changed { .. }) {
-            2
-        } else {
-            1
-        };
-        let whole = !line.contains('…')
-            || (c.key().starts_with("pr.") && line.matches(" title=").count() >= values);
-        !whole || !lines.contains(line.as_str())
+        // A cut line may differ past the cut. A PR's never is cut.
+        line.contains('…') || !lines.contains(line.as_str())
     })
 }
 
@@ -98,12 +92,7 @@ pub fn absorbed(before: &Snapshot, told: &[Change]) -> Snapshot {
 /// not yet known: they would all be news the moment it is. `now` takes them in too, or they
 /// would be news as gone until it is.
 pub fn first_baseline(now: &mut Snapshot, unheld: Snapshot) -> Snapshot {
-    let broken = |value: &str| {
-        // The health before the title: a title may say anything.
-        value.split_once(" title=").is_some_and(|(head, _)| {
-            head.ends_with(" health=failing") || head.ends_with(" health=conflict")
-        })
-    };
+    let broken = |value: &str| value == "health=failing" || value == "health=conflict";
     let mut out = unheld;
     out.entries.extend(now.entries.clone());
     out.entries.retain(|key, value| {
@@ -144,7 +133,11 @@ pub async fn loop_on(host: Arc<crate::host::Host>, hub_db: std::path::PathBuf, a
             continue;
         }
         let run = match crate::cmdline::this_exe() {
-            Ok(exe) => one(&exe, &host.cfg.data_dir, &dir, &args, &mut tried).await,
+            Ok(exe) => {
+                // Only a sealed host has a right its tick lacks (#3239).
+                let sealed = crate::hostseal::held().map(|_| &*host);
+                one(&exe, &host.cfg.data_dir, &dir, &args, &mut tried, sealed).await
+            }
             Err(e) => Err(e),
         };
         if let Err(e) = run {
@@ -160,13 +153,14 @@ pub async fn loop_on(host: Arc<crate::host::Host>, hub_db: std::path::PathBuf, a
     }
 }
 
-/// Runs `exe args` when a tick is due.
-async fn one(
+/// Runs `exe args` when a tick is due. `sealed`: the host that posts what the tick writes.
+pub(super) async fn one(
     exe: &Path,
     data_dir: &Path,
     dir: &Path,
     args: &[String],
     tried: &mut Option<DateTime<Utc>>,
+    sealed: Option<&crate::host::Host>,
 ) -> anyhow::Result<()> {
     if !crate::fleet_config::host_tick(dir)? {
         return Ok(());
@@ -181,7 +175,10 @@ async fn one(
     *tried = Some(now);
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args(args);
-    let out = crate::kill::limited(cmd, LIMIT).await?;
+    let out = match sealed {
+        Some(host) => super::handed::run(host, cmd, LIMIT).await?,
+        None => crate::kill::limited(cmd, LIMIT).await?,
+    };
     anyhow::ensure!(
         out.status.success(),
         "{}",
@@ -230,18 +227,18 @@ mod tests {
         let runs = || std::fs::read_to_string(&ran).map_or(0, |t| t.lines().count());
         let sh = Path::new("/bin/sh");
         let mut tried = None;
-        one(sh, dir.path(), dir.path(), &args, &mut tried)
+        one(sh, dir.path(), dir.path(), &args, &mut tried, None)
             .await
             .unwrap();
         // The stand-in wrote no completion, as a tick that fails writes none.
-        one(sh, dir.path(), dir.path(), &args, &mut tried)
+        one(sh, dir.path(), dir.path(), &args, &mut tried, None)
             .await
             .unwrap();
         assert_eq!(runs(), 1);
         // A cron job's tick completed lately; this host has tried none.
         let stamp = completed_path(dir.path());
         super::super::write_completed(&stamp, Utc::now()).unwrap();
-        one(sh, dir.path(), dir.path(), &args, &mut None)
+        one(sh, dir.path(), dir.path(), &args, &mut None, None)
             .await
             .unwrap();
         assert_eq!(runs(), 1);
@@ -251,17 +248,17 @@ mod tests {
             "[vars]\nhost_tick = \"off\"\n",
         )
         .unwrap();
-        one(sh, dir.path(), dir.path(), &args, &mut None)
+        one(sh, dir.path(), dir.path(), &args, &mut None, None)
             .await
             .unwrap();
         assert_eq!(runs(), 1);
         std::fs::remove_file(dir.path().join("fleet.toml")).unwrap();
-        one(sh, dir.path(), dir.path(), &args, &mut None)
+        one(sh, dir.path(), dir.path(), &args, &mut None, None)
             .await
             .unwrap();
         assert_eq!(runs(), 2);
         let bad: Vec<String> = ["-c".into(), "echo no hub >&2; exit 1".into()].into();
-        let err = one(sh, dir.path(), dir.path(), &bad, &mut None)
+        let err = one(sh, dir.path(), dir.path(), &bad, &mut None, None)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "no hub");
@@ -285,7 +282,7 @@ mod tests {
                 4 => "conflict",
                 _ => "unowned",
             };
-            let value = format!("branch=b{n} health={health} title= health=failing");
+            let value = format!("health={health}");
             now.entries.insert(format!("pr.o/r#{n:02}"), value);
         }
         now.entries.insert("host.a".into(), "pressure=-".into());
@@ -385,12 +382,11 @@ mod tests {
         };
         let (tell, _) = told_elsewhere(&mail("host:a", 4), vec![other], "host:b", now, 2 * EVERY);
         assert_eq!(tell.len(), 1);
-        // A PR's long title is cut in the line, and it is still the same news; a probe's cut
-        // output may differ past the cut.
-        let long = |key: &str, value: &str| Change::Changed {
-            key: key.into(),
-            old: format!("{value}green title={}", "t".repeat(200)),
-            new: format!("{value}failing title={}", "t".repeat(200)),
+        // A probe's cut output may differ past the cut.
+        let long = Change::Changed {
+            key: "probe.x".into(),
+            old: format!("green {}", "t".repeat(200)),
+            new: format!("failing {}", "t".repeat(200)),
         };
         let repeat = |c: Change| {
             let mut s = mail("host:a", 4);
@@ -399,8 +395,7 @@ mod tests {
                 .1
                 .len()
         };
-        assert_eq!(repeat(long("pr.o/r#1", "branch=b health=")), 1);
-        assert_eq!(repeat(long("probe.x", "branch=b health=")), 0);
+        assert_eq!(repeat(long), 0);
 
         let base = absorbed(&Snapshot::default(), std::slice::from_ref(&change));
         assert_eq!(base.entries["pr.o/r#1"], "red");

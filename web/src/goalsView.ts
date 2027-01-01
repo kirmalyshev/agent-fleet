@@ -1,11 +1,12 @@
 // The Goals tab's own reading of its address and of times. No DOM here.
 
 /** What `#goals/<card>` shows. */
-export type Route = {page: 'projects'; /** Shown from this project's heading on. */ at?: string} | {page: 'leads'} | {page: 'map'} | {page: 'proposals'; project: string} | {page: 'goal'; id: string} | {page: 'history'; id: string} | {page: 'none'; project: string} | {page: 'decisions'; project: string; /** Open at the leads' own. */ isByLeads?: true} | {page: 'notes'};
+export type Route = {page: 'projects'; /** Shown from this project's heading on. */ at?: string} | {page: 'leads'} | {page: 'map'} | {page: 'order'} | {page: 'proposals'; project: string} | {page: 'goal'; id: string} | {page: 'history'; id: string} | {page: 'none'; project: string} | {page: 'decisions'; project: string; /** Open at the leads' own. */ isByLeads?: true} | {page: 'notes'};
 export function route(card: string | null): Route {
   if (card === 'leads') return {page: 'leads'};
   if (card?.startsWith('of/')) return {page: 'projects', at: card.slice('of/'.length)};
   if (card === 'map') return {page: 'map'};
+  if (card === 'order') return {page: 'order'};
   if (card === 'notes') return {page: 'notes'};
   if (card?.startsWith('proposals/')) return {page: 'proposals', project: card.slice('proposals/'.length)};
   if (card?.startsWith('none/')) return {page: 'none', project: card.slice('none/'.length)};

@@ -988,7 +988,23 @@ pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
     Some(real)
 }
 
-/// The PreToolUse hook for Claude Code and Devin CLI (same format): the tool call on stdin,
+/// Ends this process with a refusal (exit 2) once the time `var` gives is over, whatever the
+/// guard waits for. In the process itself: a Mac has no `timeout` program.
+pub(crate) fn refuse_after(var: impl Fn(&str) -> Option<String>) {
+    let Some(secs) = var(crate::program::start::HOOK_SECS).and_then(|s| s.parse().ok()) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        eprintln!(
+            "agent-fleet: the fleet's guard had no answer after {secs} s, so this call is refused. \
+             Try it again"
+        );
+        std::process::exit(2);
+    });
+}
+
+/// The PreToolUse hook for Claude Code, Codex and Devin CLI (same format): the tool call on stdin,
 /// refused with exit 2 when it is a shell command running a raw kill or starting an agent
 /// program outside herdr. Anything it cannot read passes.
 pub fn hook(stdin: &str) -> Option<String> {

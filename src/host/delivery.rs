@@ -2449,6 +2449,60 @@ mod tests {
         );
     }
 
+    /// #3260: what is typed on the card of a refused coordinator is rung into its pane, though it
+    /// stands stopped on quota for an error its program signalled.
+    #[tokio::test]
+    async fn a_coordinator_stopped_on_a_refusal_is_still_rung() {
+        for status in ["idle", "done"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = fake_host(dir.path(), status, "claude", ("> ", true)).await;
+            let write = |body: Known| {
+                let e = host.presence(body).into_event();
+                host.replica.lock().unwrap().append(&e).unwrap();
+            };
+            let me = "agent:h/s/a";
+            let role = coordinator_role(me).into_event();
+            host.replica.lock().unwrap().append(&role).unwrap();
+            write(Known::AgentSignal(crate::event::AgentSignal {
+                agent: me.into(),
+                program: "claude".into(),
+                signal: "error".into(),
+                detail: Some("API Error: 402 This request requires more credits".into()),
+            }));
+            write(Known::AgentStuck(crate::event::AgentStuck {
+                agent: me.into(),
+                cause: Some(crate::event::StuckCause::Quota),
+                detail: "refused".into(),
+                until: None,
+                session: host.view().unwrap().state.session_of(me),
+            }));
+            let state = host.view().unwrap().state.clone();
+            assert!(crate::stuck::limited(&state, me, chrono::Utc::now()));
+            let mut answer = tell("ANSWER");
+            if let Known::MsgSent(m) = &mut answer.body {
+                m.to = crate::event::COORDINATOR.into();
+            }
+            // As the hub writes the answer of a card (`answer_tell`).
+            answer.actor = Actor {
+                kind: ActorKind::Human,
+                id: "human:board".into(),
+            };
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&answer.into_event())
+                .unwrap();
+            tokio::spawn(host.clone().delivery_loop());
+            host.wake.notify_one();
+            assert!(
+                until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+                "{status}: not rung"
+            );
+            let prompts = fake.prompts.lock().unwrap().clone();
+            assert!(prompts[0].contains("ANSWER x: hi"), "{prompts:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_status_report_that_waited_out_a_reconnect_goes_to_the_coordinator_in_a_digest() {
         let dir = tempfile::tempdir().unwrap();
@@ -3290,6 +3344,7 @@ mod tests {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
             note_options: vec![],
             not_urgent: false,
             rule: None,
@@ -3488,6 +3543,7 @@ mod tests {
         ];
         if wait {
             events.push(by_a(Known::BlockerRaised(crate::event::BlockerRaised {
+                agent: None,
                 what: "the person's answers".into(),
                 owner: None,
                 unblocks_when: None,
@@ -3548,6 +3604,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake) = told_at_a_form(dir.path(), FORM, true, "AskUserQuestion").await;
         let errors = || host.stats().herdr_errors;
+        let reads = || fake.reads.lock().unwrap().len();
         // A try is due, so the wake makes one.
         tokio::time::sleep(RETRY_AFTER).await;
         let before = errors();
@@ -3555,15 +3612,25 @@ mod tests {
         host.wake.notify_one();
         assert!(until(|| errors() > before).await, "not read");
         *fake.unreadable.lock().unwrap() = false;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(stalled(&host).is_empty(), "one read: {:?}", stalled(&host));
-        // The form again, then the prompt.
+        // The next try is due a wait later; the read it makes sees the form again.
         tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        let seen = reads();
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(until(|| reads() > seen).await, "not read again");
+        assert!(stalled(&host).is_empty(), "one read: {:?}", stalled(&host));
+        // The form again, read by a pass of its own; only then the prompt goes up.
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        let seen = reads();
+        host.wake.notify_one();
+        assert!(until(|| reads() > seen).await, "form not read");
         *fake.screen.lock().unwrap() =
             "Allow this command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel · Tab to amend".into();
-        tokio::time::sleep(RETRY_AFTER - Duration::from_millis(100)).await;
+        // A try is due: a pass reads the prompt, and only then is nothing rung at once.
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        let seen = reads();
+        host.wake.notify_one();
+        assert!(until(|| reads() > seen).await, "prompt not read");
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(stalled(&host).is_empty(), "at once: {:?}", stalled(&host));
         for _ in 0..3 {
             tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;

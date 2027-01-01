@@ -10,7 +10,7 @@ import {Link} from '@astryxdesign/core/Link';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {pressId} from './answers.ts';
 import type {Board, Served} from './board.ts';
-import {cleanupTask} from './cleanup.ts';
+import {cleanupTask, setupSays} from './cleanup.ts';
 import {matches} from './findings.ts';
 import {SETUP, answers, setFilter, setOpen, useAnswers, useKept} from './inboxStore.ts';
 
@@ -31,7 +31,7 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
   const isAsking = !agent && !has && !waits && (isOpen || mine?.phase === 'saving' || mine?.phase === 'failed');
   /** Cancelled here: the focus goes back to the offer, not to the page's body. */
   const isBack = useRef(false);
-  // To Cancel, never to Start it: a second Enter must not send.
+  // To Cancel, never to the yes: a second Enter must not send.
   useEffect(() => {
     // Not one a reload brought back (#1963): it takes no focus from the page.
     if (isOpen && presses.has(ask)) line.current?.querySelector<HTMLButtonElement>('button[data-cancel]')?.focus();
@@ -75,7 +75,7 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
       const name = agent.split('/').pop()!;
       return (
         <Text type="supporting" color="secondary" wordBreak="break-word">
-          Cleanup scripts: <Link href="#tree" type="supporting" onClick={() => setFilter(name)}>{name}</Link>
+          Cleanup scripts: <Link href="#tree" type="supporting" hasUnderline onClick={() => setFilter(name)}>{name}</Link>
         </Text>
       );
     }
@@ -104,14 +104,12 @@ function Repository({served, isUp}: {served: Served; isUp: boolean}) {
         </HStack>
         {isAsking && (
           <VStack gap={2} aria-live="polite">
-            <Text display="block" wordBreak="break-word">
-              The coordinator starts one of your agents. It reads this repository, reports what it has and lacks, and proposes changes to its own tools. It builds only what you accept, in a draft pull request. Nothing is merged.
-            </Text>
+            {setupSays(repo).map(line => <Text key={line} display="block" wordBreak="break-word">{line}</Text>)}
             {isFailed && <Banner status="error" title={`Not sent: ${mine.error}`} />}
             {!isUp && <Text type="supporting" color="secondary">No coordinator is up</Text>}
             <HStack gap={2} wrap="wrap">
               <Button
-                label={isSending ? 'Sending…' : isFailed ? 'Try again' : 'Start it'}
+                label={isSending ? 'Sending…' : isFailed ? 'Try again' : 'Yes, set it up'}
                 variant="primary"
                 size="sm"
                 style={size}

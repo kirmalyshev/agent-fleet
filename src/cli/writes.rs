@@ -861,12 +861,15 @@ mod tests {
 
     #[test]
     fn with_the_switch_off_a_given_rule_is_refused_only_where_it_is_new() {
-        assert_eq!(answered_by([None; 2], [None; 2]).unwrap(), (None, None));
+        assert_eq!(
+            answered_by_if(false, [None; 2], [None; 2]).unwrap(),
+            (None, None)
+        );
         // `ask`'s own flags before `answer`: left unread, as they were.
-        let asks_own = answered_by([Some("cleanup"), None], [Some("y"), None]);
+        let asks_own = answered_by_if(false, [Some("cleanup"), None], [Some("y"), None]);
         assert_eq!(asks_own.unwrap(), (None, None));
         for flags in [[None, Some("cleanup")], [Some("x"), Some("cleanup")]] {
-            let refused = why(answered_by(flags, [None; 2]));
+            let refused = why(answered_by_if(false, flags, [None; 2]));
             assert_eq!(
                 refused,
                 "this release does not write the rule of an answer yet"

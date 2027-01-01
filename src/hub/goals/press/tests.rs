@@ -15,6 +15,8 @@ fn now() -> DateTime<Utc> {
 fn hub() -> Hub {
     let mut h = Hub::new(Store::memory().unwrap()).unwrap();
     h.state = Log::new().s;
+    // As this build's hub.
+    h.state.stages_off = !crate::writers::STAGES_ON;
     h
 }
 
@@ -443,6 +445,197 @@ fn a_task_is_put_under_a_goal_and_taken_off() {
     let off = json!({"do": "task", "task": "task:p/1"});
     press(&mut h, "p3", now(), off).unwrap();
     assert_eq!(under(&h, "task:p/1"), None);
+}
+
+#[test]
+fn a_press_puts_no_task_on_a_goal_that_waits_for_the_persons_yes() {
+    let mut h = hub();
+    h.state.stages_off = false;
+    lead_says(&mut h, created(false));
+    let interview = Known::GoalWorkflow(crate::event::GoalWorkflow {
+        goal: "goal:a".into(),
+        mode: crate::event::WorkflowMode::Interview,
+        words: None,
+    });
+    the_person_says(&mut h, interview);
+    task(&mut h, "task:p/1");
+    let put = json!({"do": "task", "task": "task:p/1", "goal": "goal:a"});
+    let no = why(press(&mut h, "p1", now(), put));
+    assert!(no.contains("has not confirmed"), "{no}");
+    assert_eq!(under(&h, "task:p/1"), None);
+}
+
+/// #3035: with the switch on, the hub writes what a goal's stages bring along, and the person's
+/// presses move them.
+#[test]
+fn the_hub_writes_a_goals_stages_and_the_person_answers_by_press() {
+    let mut h = hub();
+    h.state.stages_off = false;
+    let submit = |h: &mut Hub, agent: &str, body: Known| {
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: agent.into(),
+        };
+        let mut e = Envelope::new(actor, "project:p", body);
+        e.ts = now();
+        let id = e.id.clone();
+        let raw = serde_json::to_value(e).unwrap();
+        h.submit_as(&raw, &Scope::Shared(Default::default()))
+            .unwrap();
+        id
+    };
+    let waits = |h: &Hub| {
+        let waits = &h.state.goals["goal:a"].waits;
+        waits.values().map(|w| w.what.clone()).collect::<Vec<_>>()
+    };
+    let stage = |h: &Hub| serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    submit(&mut h, ROOT, created(false));
+    assert_eq!(stage(&h)["at"]["stage"], "placed");
+    submit(
+        &mut h,
+        ROOT,
+        Known::GoalGiven(GoalGiven {
+            goal: "goal:a".into(),
+            lead: LEAD.into(),
+        }),
+    );
+    let asked = |n: u32| {
+        let data = json!({"goal": "goal:a", "round": n, "questions": [
+            {"q": 1, "title": "t", "text": "x", "recommended": ["r"]},
+        ]});
+        let body = json!({"type": "goal.round_asked", "data": data});
+        serde_json::from_value::<Known>(body).unwrap()
+    };
+    let round = submit(&mut h, LEAD, asked(1));
+    assert_eq!(waits(&h), ["Questions on the board: round 1"]);
+    let press_it = |h: &mut Hub, id: &str, action: Value| press(h, id, now(), action);
+    let answer = json!({"do": "round", "goal": "goal:a", "round": round, "rest": true,
+        "via": "board"});
+    press_it(&mut h, "s1", answer.clone()).unwrap();
+    assert!(waits(&h).is_empty());
+    assert_eq!(told(&h).last().unwrap().0, LEAD);
+    why(press_it(&mut h, "s2", answer));
+    let summed = json!({"goal": "goal:a", "means": "m", "reached_when": "r", "form": "f",
+        "not_wanted": "n", "risks": "k"});
+    let summed_up = |h: &mut Hub| {
+        let body = json!({"type": "goal.summed_up", "data": summed});
+        submit(h, LEAD, serde_json::from_value(body).unwrap())
+    };
+    let first = summed_up(&mut h);
+    assert_eq!(waits(&h), ["The summary on the board waits for your yes"]);
+    let no = json!({"do": "not-understood", "goal": "goal:a", "summary": first,
+        "words": "not that", "via": "phone"});
+    press_it(&mut h, "s3", no).unwrap();
+    assert_eq!(stage(&h)["at"]["stage"], "interview");
+    let second = summed_up(&mut h);
+    let yes = |summary: &str| json!({"do": "understood", "goal": "goal:a", "summary": summary});
+    why(press_it(&mut h, "s4", yes(&first)));
+    press_it(&mut h, "s5", yes(&second)).unwrap();
+    assert_eq!(stage(&h)["at"]["stage"], "understood");
+    let change = |act: &str| json!({"do": "stages", "goal": "goal:a", "act": act, "why": "the bank", "ends": "its word"});
+    assert!(waits(&h).is_empty(), "the yes ends the summary's wait");
+    press_it(&mut h, "s6", change("pause")).unwrap();
+    assert_eq!(stage(&h)["state"], "paused");
+    press_it(&mut h, "s7", change("resume")).unwrap();
+    press_it(&mut h, "s8", change("interview")).unwrap();
+    submit(&mut h, LEAD, asked(2));
+    press_it(&mut h, "s9a", change("pause")).unwrap();
+    assert!(waits(&h).is_empty(), "a paused goal calls for no answer");
+    press_it(&mut h, "s9b", change("resume")).unwrap();
+    assert_eq!(waits(&h), ["Questions on the board: round 2"]);
+    press_it(&mut h, "s9", change("skip")).unwrap();
+    assert_eq!(stage(&h)["at"]["stage"], "work");
+    assert!(waits(&h).is_empty(), "a skip ends the round's wait");
+}
+
+/// A goal the hub writes itself, not from a submitted event (a proposal started, a new goal for
+/// a sent text), begins with its interview too.
+#[test]
+fn a_goal_the_hub_writes_itself_begins_with_its_interview() {
+    let mut h = hub();
+    h.state.stages_off = false;
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Human,
+        id: "human:board".into(),
+    };
+    let e = Envelope::new(actor, "project:p", created(false)).into_event();
+    let id = e.id.clone();
+    assert_eq!(h.append_all(vec![e]).unwrap().id, id);
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    // No lead yet: it waits for one, and its interview begins with the lead.
+    assert_eq!(written["at"]["stage"], "placed");
+}
+
+/// A goal that works already, from before the switch: it has a lead and no stages.
+fn working_goal() -> Hub {
+    let mut h = hub();
+    says(&mut h, ROOT, created(false));
+    let given = GoalGiven {
+        goal: "goal:a".into(),
+        lead: LEAD.into(),
+    };
+    says(&mut h, ROOT, Known::GoalGiven(given));
+    h.state.stages_off = false;
+    h
+}
+
+/// No interview came of what was just done, and new work still goes on the goal.
+fn works_as_before(h: &Hub) {
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    assert_eq!(written["state"], "none", "{written}");
+    let held = h
+        .state
+        .refuses_holding("goal:a", "task:p/1", Some(ROOT), false);
+    assert_eq!(held, None);
+}
+
+#[test]
+fn the_persons_accept_of_a_working_goals_words_starts_no_interview() {
+    let mut h = working_goal();
+    let accept = json!({"do": "accept", "goal": "goal:a", "version": 1});
+    press(&mut h, "p1", now(), accept).unwrap();
+    works_as_before(&h);
+}
+
+#[test]
+fn a_reword_with_accept_of_a_working_goal_starts_no_interview() {
+    let mut h = working_goal();
+    let reword = json!({"do": "reword", "goal": "goal:a", "on": 1, "text": "other words",
+        "why": "w", "accept": true});
+    press(&mut h, "p1", now(), reword).unwrap();
+    assert_eq!(h.state.goals["goal:a"].words.version, 2);
+    works_as_before(&h);
+}
+
+#[test]
+fn a_second_goal_created_of_a_working_goals_id_starts_no_interview() {
+    let mut h = working_goal();
+    says(&mut h, ROOT, created(false));
+    works_as_before(&h);
+}
+
+#[test]
+fn a_proposed_goal_the_person_accepts_begins_with_its_interview() {
+    let mut h = hub();
+    h.state.stages_off = false;
+    says(&mut h, ROOT, created(true));
+    let accept = json!({"do": "accept", "goal": "goal:a", "version": 1});
+    press(&mut h, "p1", now(), accept).unwrap();
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    assert_eq!(written["at"]["stage"], "placed", "{written}");
+}
+
+/// "Start without questions" at a Start new text is kept by the text. With the switch off the
+/// press is refused.
+#[test]
+fn a_start_without_questions_is_pressed_and_refused_with_the_switch_off() {
+    let mut h = hub();
+    let press_it = json!({"do": "no-questions", "start": "01TEXT"});
+    let no = why(press(&mut h, "p1", now(), press_it.clone()));
+    assert!(no.contains("does not write"), "{no}");
+    h.state.stages_off = false;
+    press(&mut h, "p2", now(), press_it).unwrap();
+    assert!(h.state.no_questions.contains("01TEXT"));
 }
 
 /// A Start new text with `tasks` given for it.
@@ -1202,6 +1395,7 @@ async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() 
         json!({"press": "p1", "do": "lead", "project": "p", "lead": LEAD}),
         json!({"press": "p2", "do": "order", "projects": ["p"]}),
         json!({"press": "p3", "do": "proposal", "proposal": "one", "accept": true}),
+        json!({"press": "p4", "do": "place", "goal": "goal:a", "up": true, "past": "goal:b"}),
     ] {
         let post = || http.post(format!("{base}/board/goals")).json(&press);
         assert_eq!(post().send().await.unwrap().status(), 401, "no sign-in");
@@ -1234,6 +1428,131 @@ async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() 
         let got = post().bearer_auth(token).send().await.unwrap().status();
         assert_eq!(got, 403, "{token}");
     }
+}
+
+/// Goals `a`, `b` and `c`, each in a project of its own, `a` with three tasks nobody has begun.
+fn ordered() -> Hub {
+    let mut h = hub();
+    for p in ["a", "b", "c"] {
+        let body = Known::GoalCreated(GoalCreated {
+            goal: format!("goal:{p}"),
+            project: p.into(),
+            text: p.into(),
+            known: None,
+            proposed: false,
+        });
+        says(&mut h, ROOT, body);
+    }
+    for n in ["1", "2", "3"] {
+        let task = format!("task:a/{n}");
+        let body = Known::TaskCreated(serde_json::from_value(json!({ "title": n })).unwrap());
+        says_of(&mut h, ROOT, &task, body);
+        let under = Known::TaskGoalSet(crate::event::TaskGoalSet {
+            goal: Some("goal:a".into()),
+        });
+        says_of(&mut h, ROOT, &task, under);
+    }
+    h
+}
+
+/// The goals as "In order" lists them, and the first one's tasks nobody has begun.
+fn listed(h: &Hub) -> (Vec<String>, Vec<String>) {
+    let view = serde_json::to_value(board(&h.state, &Default::default(), None, now())).unwrap();
+    let goals = view["inOrder"]["goals"].as_array().unwrap();
+    let id = |x: &Value| x["id"].as_str().unwrap().to_string();
+    let a = goals.iter().find(|g| g["id"] == "goal:a").unwrap();
+    (
+        goals.iter().map(id).collect(),
+        a["free"].as_array().unwrap().iter().map(id).collect(),
+    )
+}
+
+fn place(
+    h: &mut Hub,
+    n: u32,
+    what: &str,
+    id: &str,
+    up: bool,
+    past: &str,
+) -> Result<Value, Refused> {
+    let mut action = json!({"do": "place", "up": up, "past": past});
+    action[what] = json!(id);
+    press(h, &format!("press-{n}"), now(), action)
+}
+
+fn written(h: &Hub) -> Vec<crate::event::Event> {
+    let all = h
+        .store
+        .of_types(&["goal.ordered", "task.ordered"], 0, "", 100);
+    all.unwrap().into_iter().map(|(_, e)| e).collect()
+}
+
+#[test]
+fn an_arrow_moves_one_row_past_the_one_the_page_showed_beside_it() {
+    let mut h = ordered();
+    let (goals, tasks) = listed(&h);
+    assert_eq!(goals, ["goal:a", "goal:b", "goal:c"]);
+    assert_eq!(tasks, ["task:a/1", "task:a/2", "task:a/3"]);
+    place(&mut h, 1, "goal", "goal:c", true, "goal:b").unwrap();
+    assert_eq!(listed(&h).0, ["goal:a", "goal:c", "goal:b"]);
+    place(&mut h, 2, "goal", "goal:a", false, "goal:c").unwrap();
+    assert_eq!(listed(&h).0, ["goal:c", "goal:a", "goal:b"]);
+    // Down with one row left below: that one is written above instead.
+    place(&mut h, 3, "goal", "goal:a", false, "goal:b").unwrap();
+    assert_eq!(listed(&h).0, ["goal:c", "goal:b", "goal:a"]);
+    place(&mut h, 4, "task", "task:a/1", false, "task:a/2").unwrap();
+    assert_eq!(listed(&h).1, ["task:a/2", "task:a/1", "task:a/3"]);
+    place(&mut h, 5, "task", "task:a/1", false, "task:a/3").unwrap();
+    assert_eq!(listed(&h).1, ["task:a/2", "task:a/3", "task:a/1"]);
+    place(&mut h, 6, "task", "task:a/1", true, "task:a/3").unwrap();
+    assert_eq!(listed(&h).1, ["task:a/2", "task:a/1", "task:a/3"]);
+    let all = written(&h);
+    assert_eq!(all.len(), 6);
+    assert!(all.iter().all(|e| e.actor.id == crate::event::BOARD_ACTOR));
+}
+
+#[test]
+fn an_arrow_on_an_old_page_moves_nothing() {
+    let mut h = ordered();
+    place(&mut h, 1, "task", "task:a/3", true, "task:a/2").unwrap();
+    // The page that still shows 1, 2, 3: what it showed beside the row is not there.
+    for (what, id, up, past) in [
+        ("task", "task:a/2", true, "task:a/1"),
+        ("task", "task:a/2", false, "task:a/3"),
+        ("task", "task:a/1", true, "task:a/2"),
+        ("task", "task:a/9", true, "task:a/1"),
+        ("goal", "goal:a", true, "goal:b"),
+        ("goal", "goal:c", false, "goal:b"),
+    ] {
+        let got = place(&mut h, 2, what, id, up, past);
+        assert_eq!(
+            why(got),
+            "the order changed; look again",
+            "{id} past {past}"
+        );
+    }
+    assert_eq!(written(&h).len(), 1);
+    assert_eq!(listed(&h).1, ["task:a/1", "task:a/3", "task:a/2"]);
+}
+
+#[test]
+fn a_goal_arrow_does_not_cross_the_place_of_a_project() {
+    let mut h = ordered();
+    // One project placed, two not: those two share a place.
+    let first = Known::ProjectOrdered(crate::event::ProjectOrdered {
+        project: "b".into(),
+        before: None,
+    });
+    the_person_says(&mut h, first);
+    assert_eq!(listed(&h).0, ["goal:b", "goal:a", "goal:c"]);
+    for (id, up, past) in [("goal:a", true, "goal:b"), ("goal:b", false, "goal:a")] {
+        let got = place(&mut h, 1, "goal", id, up, past);
+        let said = "projects stand in their own order first; change it there";
+        assert_eq!(why(got), said);
+    }
+    assert!(written(&h).is_empty());
+    place(&mut h, 2, "goal", "goal:c", true, "goal:a").unwrap();
+    assert_eq!(listed(&h).0, ["goal:b", "goal:c", "goal:a"]);
 }
 
 #[test]
@@ -1458,4 +1777,375 @@ fn the_person_adds_a_web_link_to_a_goal() {
     let full = add(&mut h, "https://example.com/more", true);
     assert_eq!(why(full), "this goal has as many links as it can");
     add(&mut h, "https://example.com/1", true).unwrap();
+}
+
+/// The goal page is sent the goal's stages as the state holds them, and nothing where it has none.
+#[test]
+fn the_goal_page_carries_the_goals_stages() {
+    let mut h = working_goal();
+    let page = |h: &Hub| serde_json::to_value(h.goal_page("goal:a", now()).unwrap()).unwrap();
+    assert!(page(&h).get("course").is_none());
+    assert_eq!(page(&h)["stages"], true);
+    assert!(!page(&h)["behind"].is_null(), "the lead has not confirmed");
+    let stages = json!({"do": "stages", "goal": "goal:a", "act": "interview"});
+    press(&mut h, "p1", now(), stages).unwrap();
+    assert_eq!(page(&h)["course"]["at"]["stage"], "placed");
+    // Before the yes the interview is the confirming: nothing says the lead has not.
+    assert!(page(&h)["behind"].is_null(), "{}", page(&h)["behind"]);
+}
+
+#[test]
+fn an_answer_to_one_case_is_among_all_the_notes_and_does_not_stand_open() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    for (words, standing) in [
+        ("from now on", Some(true)),
+        ("this once", Some(false)),
+        ("old", None),
+    ] {
+        lead_says(
+            &mut h,
+            Known::DecisionNoted(crate::event::DecisionNoted {
+                words: words.into(),
+                question: None,
+                goal: Some("goal:a".into()),
+                said: "chat".into(),
+                corrects: None,
+                changes: None,
+                standing,
+            }),
+        );
+    }
+    let board = serde_json::to_value(h.goals_board(Utc::now())).unwrap();
+    let open: Vec<&str> = (board["noted"].as_array().unwrap().iter())
+        .map(|n| n["words"].as_str().unwrap())
+        .collect();
+    assert_eq!(board["notedAll"], 3);
+    assert_eq!(open.len(), 2, "{open:?}");
+    assert!(open.contains(&"from now on") && open.contains(&"old"));
+    // The mark hides it nowhere else: the decisions page and `agent-fleet decisions` have it.
+    let book = h.book.get().unwrap();
+    let page = super::super::decisions::page(&h.state, book, "project:p", false);
+    let page = serde_json::to_value(page).unwrap();
+    assert!(page["groups"].to_string().contains("this once"), "{page}");
+    let sought = crate::state::decisions::search::Sought {
+        words: "this once",
+        all: true,
+        ..Default::default()
+    };
+    let found = book.search(&h.state, &sought);
+    assert!(found.iter().any(|f| f.words == "this once"), "{found:?}");
+    // Under "All notes" it is struck as any other, and stays there, struck.
+    let id = (h.book.get().unwrap().entries.iter())
+        .find(|(_, e)| e.words == "this once")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    press(&mut h, "p1", now(), json!({"do": "strike", "note": id})).unwrap();
+    let book = h.book.get().unwrap();
+    assert!(!book.holds(&id));
+    let all = serde_json::to_value(super::super::decisions::noted(&h.state, book)).unwrap();
+    let line = (all.as_array().unwrap().iter()).find(|n| n["id"] == id.as_str());
+    assert!(line.unwrap()["struck"].is_string(), "{all}");
+}
+
+/// #2584: the person's standing word stays open when its note is put right without the flag.
+#[test]
+fn a_note_that_takes_a_standing_ones_place_holds_from_now_on_too() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let mut note = |words: &str, standing, corrects: Option<&str>, changes: Option<&str>| {
+        let body = Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: corrects.map(Into::into),
+            changes: changes.map(Into::into),
+            standing: Some(standing),
+        });
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let e = Envelope::new(actor, "project:p", body);
+        let raw = serde_json::to_value(&e).unwrap();
+        h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()))
+            .unwrap();
+        let holds = h.book.get().unwrap().entries[&e.id].holds;
+        (e.id, holds)
+    };
+    let (first, _) = note("tabs", true, None, None);
+    let (fixed, holds) = note("tabs, four wide", false, Some(&first), None);
+    assert_eq!(holds, Some(true), "a correction");
+    let (_, holds) = note("spaces", false, None, Some(&fixed));
+    assert_eq!(holds, Some(true), "a change");
+    let (once, _) = note("today only", false, None, None);
+    let (_, holds) = note("tonight only", false, Some(&once), None);
+    assert_eq!(holds, Some(false), "one case stays one case");
+}
+
+/// #2584: a note said again to add the flag is written as a correction of the first, so the
+/// person's standing word is not answered "written down already" and dropped.
+#[test]
+fn a_note_said_again_with_the_flag_corrects_the_first() {
+    // The flag forgotten, and a note written before there was one.
+    for unmarked in [Some(false), None] {
+        let mut h = hub();
+        let state = h.state.clone();
+        lead_says(&mut h, created(false));
+        h.take_book(state, Default::default(), None).unwrap();
+        let mut note = |words: &str, standing, corrects: Option<&str>| {
+            let body = Known::DecisionNoted(crate::event::DecisionNoted {
+                words: words.into(),
+                question: None,
+                goal: Some("goal:a".into()),
+                said: "chat".into(),
+                corrects: corrects.map(Into::into),
+                changes: None,
+                standing,
+            });
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: LEAD.into(),
+            };
+            let e = Envelope::new(actor, "project:p", body);
+            let raw = serde_json::to_value(&e).unwrap();
+            h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()))
+                .unwrap()
+        };
+        let first = note("tabs", unmarked, None);
+        assert!(note("tabs", unmarked, None).duplicate, "a retry");
+        let marked = note("tabs", Some(true), None);
+        assert!(!marked.duplicate && marked.id != first.id);
+        // With the flag or without it, the marked one is a retry and keeps its mark.
+        for again in [Some(true), Some(false)] {
+            let got = note("tabs", again, None);
+            assert!(got.duplicate && got.id == marked.id, "{again:?}");
+        }
+        let board = serde_json::to_value(h.goals_board(Utc::now())).unwrap();
+        let open = board["noted"].as_array().unwrap();
+        assert_eq!(open.len(), 1, "{board}");
+        assert_eq!(open[0]["id"], marked.id.as_str());
+        assert_eq!(open[0]["standing"], true);
+        assert_eq!(board["notedAll"], 1);
+        let book = h.book.get().unwrap();
+        assert!(!book.holds(&first.id) && book.holds(&marked.id));
+    }
+    // Corrected without the flag, then the same command with it: it names the first one, and
+    // what it replaces is the note that stands now.
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let mut note = |words: &str, standing, corrects: Option<&str>| {
+        let body = Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: corrects.map(Into::into),
+            changes: None,
+            standing,
+        });
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let e = Envelope::new(actor, "project:p", body);
+        let raw = serde_json::to_value(&e).unwrap();
+        h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()))
+            .unwrap()
+    };
+    let a = note("spaces", Some(false), None);
+    let b = note("tabs", Some(false), Some(&a.id));
+    let c = note("tabs", Some(true), Some(&a.id));
+    assert!(!c.duplicate && c.id != b.id);
+    let board = serde_json::to_value(h.goals_board(Utc::now())).unwrap();
+    let open = board["noted"].as_array().unwrap();
+    assert_eq!(open.len(), 1, "{board}");
+    assert_eq!(open[0]["id"], c.id.as_str());
+    assert_eq!(board["notedAll"], 1);
+    let book = h.book.get().unwrap();
+    assert!(!book.holds(&a.id) && !book.holds(&b.id) && book.holds(&c.id));
+}
+
+/// #2584: what is written for every old note, way of writing on it, and flag.
+#[test]
+fn what_a_note_on_an_older_one_comes_to() {
+    const T: Option<bool> = Some(true);
+    const F: Option<bool> = Some(false);
+    const NONE: Option<bool> = None;
+    #[derive(Debug, Clone, Copy)]
+    enum Way {
+        Correction,
+        Change,
+        Retry,
+        /// The same words, with `--changes` naming the very note that says them.
+        RetryNamed,
+    }
+    use Way::*;
+    // The old note's mark, the way, then what stands without the flag and with it.
+    for (old, way, without, with) in [
+        (T, Correction, T, T),
+        (T, Change, T, T),
+        (T, Retry, T, T),
+        (T, RetryNamed, T, T),
+        (F, Correction, F, T),
+        (F, Change, F, T),
+        (F, Retry, F, T),
+        (F, RetryNamed, F, T),
+        (NONE, Correction, NONE, T),
+        (NONE, Change, F, T),
+        (NONE, Retry, NONE, T),
+        (NONE, RetryNamed, NONE, T),
+    ] {
+        for (flag, expected) in [(false, without), (true, with)] {
+            let case = format!("{old:?} {way:?} flag {flag}");
+            let mut h = hub();
+            let state = h.state.clone();
+            lead_says(&mut h, created(false));
+            h.take_book(state, Default::default(), None).unwrap();
+            let mut note = |words: &str, standing, corrects, changes| {
+                let body = Known::DecisionNoted(crate::event::DecisionNoted {
+                    words: words.into(),
+                    question: None,
+                    goal: Some("goal:a".into()),
+                    said: "chat".into(),
+                    corrects,
+                    changes,
+                    standing,
+                });
+                let actor = crate::event::Actor {
+                    kind: crate::event::ActorKind::Agent,
+                    id: LEAD.into(),
+                };
+                let e = Envelope::new(actor, "project:p", body);
+                let raw = serde_json::to_value(&e).unwrap();
+                h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()))
+                    .unwrap()
+            };
+            let first = note("tabs", old, None, None).id;
+            let (words, corrects, changes) = match way {
+                Correction => ("spaces", Some(first.clone()), None),
+                Change => ("spaces", None, Some(first.clone())),
+                Retry => ("tabs", None, None),
+                RetryNamed => ("tabs", None, Some(first.clone())),
+            };
+            let got = note(words, Some(flag), corrects.clone(), changes.clone());
+            // The same command once more writes nothing.
+            let twice = note(words, Some(flag), corrects, changes);
+            assert!(twice.duplicate && twice.id == got.id, "{case}");
+            // Only a retry that adds nothing is no new note.
+            let is_new = !matches!(way, Retry | RetryNamed) || (flag && old != T);
+            assert_eq!(!got.duplicate, is_new, "{case}");
+            let book = h.book.get().unwrap();
+            assert!(book.holds(&got.id), "{case}");
+            assert_eq!(book.entries[&got.id].holds, expected, "{case}");
+        }
+    }
+}
+
+/// #2584: the flag does not bring back a note the person struck out.
+#[test]
+fn a_struck_note_said_again_with_the_flag_stays_struck() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let body = |standing| {
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: "tabs".into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes: None,
+            standing,
+        })
+    };
+    let first = lead_says(&mut h, body(Some(false)));
+    press(&mut h, "p1", now(), json!({"do": "strike", "note": first})).unwrap();
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: LEAD.into(),
+    };
+    let e = Envelope::new(actor, "project:p", body(Some(true)));
+    let raw = serde_json::to_value(&e).unwrap();
+    let why = h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()));
+    let why = format!("{:?}", why.unwrap_err());
+    assert!(why.contains("Undo is the way back"), "{why}");
+    let board = serde_json::to_value(h.goals_board(Utc::now())).unwrap();
+    assert_eq!(board["noted"].as_array().unwrap().len(), 0, "{board}");
+}
+
+/// #2584: the flag on words another note says, naming one that still stands: nothing written.
+#[test]
+fn a_flagged_retry_that_names_a_note_still_standing_is_refused() {
+    // Marked or not, the note that says the words is left as it is.
+    for of_the_retried in [Some(false), Some(true)] {
+        let mut h = hub();
+        let state = h.state.clone();
+        lead_says(&mut h, created(false));
+        h.take_book(state, Default::default(), None).unwrap();
+        let body = |words: &str, standing, corrects: Option<&str>| {
+            Known::DecisionNoted(crate::event::DecisionNoted {
+                words: words.into(),
+                question: None,
+                goal: Some("goal:a".into()),
+                said: "chat".into(),
+                corrects: corrects.map(Into::into),
+                changes: None,
+                standing,
+            })
+        };
+        let a = lead_says(&mut h, body("spaces", Some(false), None));
+        let b = lead_says(&mut h, body("tabs", of_the_retried, None));
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let e = Envelope::new(actor, "project:p", body("tabs", Some(true), Some(&a)));
+        let raw = serde_json::to_value(&e).unwrap();
+        let why = h.submit_as(&raw, &crate::hub::Scope::Shared(Default::default()));
+        let why = format!("{:?}", why.unwrap_err());
+        assert!(why.contains(&a) && why.contains(&b), "{why}");
+        let book = h.book.get().unwrap();
+        assert_eq!(book.entries.len(), 2);
+        assert!(book.holds(&a) && book.holds(&b));
+        assert_eq!(book.entries[&b].holds, of_the_retried);
+    }
+}
+
+/// #3035: rolled back to the switch off, a hub still takes the person's resume and yes on a goal
+/// that has stages, and no other press of them.
+#[test]
+fn with_the_switch_off_a_resume_and_the_yes_are_still_pressed() {
+    let mut h = working_goal();
+    let stages = |act: &str| json!({"do": "stages", "goal": "goal:a", "act": act, "why": "w"});
+    press(&mut h, "p1", now(), stages("interview")).unwrap();
+    let sum = Known::GoalSummedUp(crate::event::GoalSummedUp {
+        goal: "goal:a".into(),
+        means: "m".into(),
+        reached_when: "r".into(),
+        form: "f".into(),
+        not_wanted: "n".into(),
+        risks: "k".into(),
+    });
+    let summary = says(&mut h, LEAD, sum);
+    press(&mut h, "p2", now(), stages("pause")).unwrap();
+    h.state.stages_off = true;
+    press(&mut h, "p3", now(), stages("resume")).unwrap();
+    let yes = json!({"do": "understood", "goal": "goal:a", "summary": summary});
+    press(&mut h, "p4", now(), yes).unwrap();
+    for (i, act) in ["interview", "pause", "skip"].iter().enumerate() {
+        let no = why(press(&mut h, &format!("no{i}"), now(), stages(act)));
+        assert!(no.contains("does not write"), "{act}: {no}");
+    }
+    h.state.stages_off = false;
+    let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
+    assert_eq!(written["at"]["stage"], "understood", "{written}");
 }

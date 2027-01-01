@@ -957,7 +957,10 @@ pub fn seat_idle(
         .tasks
         .iter()
         .filter(|(_, t)| t.project == project && t.state() == crate::event::TaskState::Submitted)
-        .map(|(id, t)| format!("{id} ({})", t.title))
+        .map(|(id, t)| match t.own_title(id) {
+            Some(title) => format!("{id} ({title})"),
+            None => id.clone(),
+        })
         .collect();
     queued.extend(
         s.queued
@@ -979,7 +982,7 @@ pub fn seat_idle(
             if sp.request.profile != *profile || sp.request.repo != repo {
                 continue;
             }
-            let held_on = held(s, id);
+            let held_on = held(s, id, now);
             if held_on.is_none() && !matches!(a.state, AgentState::Idle | AgentState::Done) {
                 continue;
             }
@@ -2372,6 +2375,11 @@ pub enum AgentHold<'a> {
     Dep { task: &'a str, dep: &'a str },
     /// Its own `agent-fleet wait`.
     Wait(&'a crate::state::Blocker),
+    /// Somebody above it keeps it at rest on purpose (`State::kept`, #2576).
+    Kept {
+        id: &'a str,
+        b: &'a crate::state::Blocker,
+    },
 }
 
 impl AgentHold<'_> {
@@ -2393,21 +2401,33 @@ impl AgentHold<'_> {
                 Some(w) => format!("held: {} · until {w}", b.what),
                 None => format!("held: {}", b.what),
             },
+            AgentHold::Kept { b, .. } => {
+                format!("held: {} · until {}", b.what, b.rests_until())
+            }
         }
     }
 
     /// When it was set; a dependency records no such moment.
     pub fn since(&self) -> Option<DateTime<Utc>> {
         match self {
-            AgentHold::Blocker { b, .. } | AgentHold::Wait(b) => Some(b.since),
+            AgentHold::Blocker { b, .. } | AgentHold::Wait(b) | AgentHold::Kept { b, .. } => {
+                Some(b.since)
+            }
             AgentHold::Dep { .. } => None,
         }
     }
 }
 
 /// Every intentional hold on `id`: per open task of its, the open blockers and unfinished deps,
-/// then its own declared wait.
-pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold<'a>> {
+/// then its own declared wait, then the word of a lead that keeps it. That word holds no agent
+/// that works: it speaks of its rest alone.
+pub fn holds_of<'a>(
+    s: &'a State,
+    id: &'a str,
+    now: DateTime<Utc>,
+) -> impl Iterator<Item = AgentHold<'a>> {
+    let works = (s.agents.get(id)).is_some_and(|a| a.state == AgentState::Working);
+    let kept = s.kept(id, now).filter(|_| !works);
     let tasks = s
         .tasks
         .iter()
@@ -2428,11 +2448,12 @@ pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold
                 .chain(deps.map(|dep| AgentHold::Dep { task: tid, dep }))
         })
         .chain(s.wait_of(id).map(AgentHold::Wait))
+        .chain(kept.map(|(id, b)| AgentHold::Kept { id, b }))
 }
 
 /// The intentional hold on an agent: the first of [`holds_of`]. `None` when nothing holds it.
-pub fn held(s: &State, id: &str) -> Option<String> {
-    holds_of(s, id).next().map(|h| h.text())
+pub fn held(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
+    holds_of(s, id, now).next().map(|h| h.text())
 }
 
 /// A "~21m" or "ETA 3h" in a hold's scope, as a duration.
@@ -2510,8 +2531,8 @@ pub fn resource_wait(
 /// #1177: why an agent holds its seat without working, as `ps` shows it: `held` when a task of
 /// it is held on a blocker or a dependency, else the resource it queues for. A resource it only
 /// holds while it runs is not parked.
-pub fn parked(s: &State, id: &str, a: &Agent) -> Option<String> {
-    if held(s, id).is_some() {
+pub fn parked(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<String> {
+    if held(s, id, now).is_some() {
         return Some("held".into());
     }
     let (what, _, _) = resource_wait(s, id, a)?;
@@ -2529,14 +2550,14 @@ pub fn parked(s: &State, id: &str, a: &Agent) -> Option<String> {
 
 /// #1177: per profile and repository, the seats `ps` counts: busy (working, not parked), parked
 /// (see `parked`) and idle (up and neither). Only agents with a spawn record have a profile.
-pub fn seat_counts(s: &State) -> BTreeMap<(String, String), [usize; 3]> {
+pub fn seat_counts(s: &State, now: DateTime<Utc>) -> BTreeMap<(String, String), [usize; 3]> {
     let mut out: BTreeMap<(String, String), [usize; 3]> = BTreeMap::new();
     for (id, a) in &s.agents {
         let Some(sp) = s.spawn_of(id) else { continue };
         let n = out
             .entry((sp.request.profile.clone(), sp.request.repo.clone()))
             .or_default();
-        if parked(s, id, a).is_some() {
+        if parked(s, id, a, now).is_some() {
             n[1] += 1;
         } else if a.state == AgentState::Working {
             n[0] += 1;
@@ -3003,7 +3024,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "rotate",
                 id,
                 format!(
-                    "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and a pane left at its shell needs a start by hand (the BLOCKED tell has the command)",
+                    "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and where the old session is gone its host starts a new one by itself (the card says what stands in the way)",
                     ago(now, *at),
                     reason,
                     crate::rotate::RENUDGE.num_hours()
@@ -3083,7 +3104,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 format!("{}{}", asks.words(), told(s, id)),
             ));
         }
-        if let Some(h) = held(s, id) {
+        if let Some(h) = held(s, id, now) {
             out.push(finding("held", id, format!("{h}{}", told(s, id))));
         } else if resource_wait(s, id, a).is_none()
             && let Some(detail) = stalled(a, now, STALLED)
@@ -7943,6 +7964,7 @@ mod tests {
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/1".into()),
                 what: "waits for the perf run".into(),
                 owner: None,
@@ -7955,7 +7977,7 @@ mod tests {
             },
         );
         assert_eq!(
-            held(&s, "agent:h/s/held").as_deref(),
+            held(&s, "agent:h/s/held", now).as_deref(),
             Some("held: waits for the perf run")
         );
         let f = findings(&s, now);
@@ -7981,15 +8003,18 @@ mod tests {
         );
         s.blockers.insert("b2".into(), w.clone());
         assert_eq!(
-            held(&s, me).as_deref(),
+            held(&s, me, now).as_deref(),
             Some("held: waits for the review · until Friday")
         );
         w.owner = Some("agent:h/s/boss".into()); // a BLOCKED tell has an owner: not a wait
         s.blockers.insert("b2".into(), w);
-        assert!(held(&s, me).is_none());
+        assert!(held(&s, me, now).is_none());
         s.blockers.get_mut("b2").unwrap().owner = None;
         s.agents.get_mut(me).unwrap().worked = Some(h(1) + Duration::hours(1));
-        assert!(held(&s, me).is_none(), "it worked since: the wait lapsed");
+        assert!(
+            held(&s, me, now).is_none(),
+            "it worked since: the wait lapsed"
+        );
         // a working agent 1st in the sim queue behind a "~21m" e2e is a legitimate wait
         s.agents.insert(
             "agent:h/s/q".into(),
@@ -8687,6 +8712,7 @@ profile = "devin"
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:r/1".into()),
                 what: "waits for the sim".into(),
                 owner: None,
@@ -8700,12 +8726,12 @@ profile = "devin"
         );
         let a = |n: &str| s.agents[&format!("agent:h/s/{n}")].clone();
         assert_eq!(
-            parked(&s, "agent:h/s/held", &a("held")).as_deref(),
+            parked(&s, "agent:h/s/held", &a("held"), now).as_deref(),
             Some("held")
         );
-        assert_eq!(parked(&s, "agent:h/s/idle", &a("idle")), None);
+        assert_eq!(parked(&s, "agent:h/s/idle", &a("idle"), now), None);
         assert_eq!(
-            seat_counts(&s)[&("devin".to_string(), "o/r".to_string())],
+            seat_counts(&s, now)[&("devin".to_string(), "o/r".to_string())],
             [1, 1, 1]
         );
         let ps = crate::ui::ps(&s, now, &Default::default());

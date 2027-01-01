@@ -121,7 +121,21 @@ fn with_no_goal_the_board_has_the_goals_block_all_the_same() {
 }
 
 #[test]
-fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
+fn a_goals_page_says_who_said_the_lead_line() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "Faster", false);
+    let said = Known::GoalSaid(GoalSaid {
+        goal: "goal:a".into(),
+        text: "Half of it is done.".into(),
+    });
+    l.say(LEAD, said, None);
+    let page = l.page("goal:a");
+    assert_eq!(page["said"]["text"], "Half of it is done.");
+    assert_eq!(page["said"]["by"], LEAD);
+}
+
+#[test]
+fn a_goals_page_carries_its_web_links_and_offers_new_ones() {
     let mut l = Log::new();
     l.goal(LEAD, "goal:a", "Faster", false);
     assert!(l.page("goal:a").get("links").is_none());
@@ -137,7 +151,7 @@ fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
     }
     let page = l.page("goal:a");
     assert_eq!(page["links"], json!([{"url": "https://example.com/1"}]));
-    assert!(page.get("writes").is_none());
+    assert_eq!(page["writes"], true);
 }
 
 #[test]
@@ -146,10 +160,7 @@ fn the_board_sends_who_leads_a_project_and_says_when_that_one_is_gone() {
     l.goal(LEAD, "goal:a", "Faster", false);
     let b = l.board();
     assert!(b["projects"][0].get("lead").is_none());
-    assert!(
-        b.get("writes").is_none(),
-        "the switch is off: no page offers the new"
-    );
+    assert_eq!(b["writes"], true, "the page offers the new");
     let named = Known::ProjectLead(ProjectLead {
         project: "p".into(),
         lead: Some(IDLE.into()),
@@ -376,6 +387,7 @@ impl Log {
             addressee: None,
             passes: vec![],
             merge_yes: None,
+            builds: None,
         });
         self.say(LEAD, ask, Some(task));
     }
@@ -516,6 +528,32 @@ fn a_reached_goal_leaves_the_rows_and_is_counted() {
     let b = l.board();
     assert_eq!(b["rows"].as_array().unwrap().len(), 1);
     assert_eq!(b["projects"][0]["reached"], 1);
+}
+
+#[test]
+fn a_goals_page_dates_a_reached_goals_close() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    let closed = Known::GoalClosed(GoalClosed {
+        goal: "goal:a".into(),
+        outcome: GoalOutcome::Reached,
+        why: None,
+    });
+    l.say(BOARD_ACTOR, closed, None);
+    let steps = l.page("goal:a")["steps"].clone();
+    let close = steps.as_array().unwrap().last().unwrap();
+    assert_eq!(close["at"], json!(l.at), "{steps}");
+}
+
+#[test]
+fn a_goals_page_names_the_task_a_question_holds() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.task("task:p/1", Some("goal:a"));
+    let q = json!({"question": "keep it?", "addressee": crate::state::OPERATOR});
+    let q = Known::AskRaised(serde_json::from_value(q).unwrap());
+    l.say(ROOT, q, Some("task:p/1"));
+    assert_eq!(l.page("goal:a")["asks"][0]["holds"]["task"], "task:p/1");
 }
 
 #[test]
@@ -670,4 +708,175 @@ fn a_lead_handed_over_without_its_name_is_not_gone_and_its_successor_is_named() 
     l.at += Duration::hours(2);
     assert_eq!(gone(&l).keys().collect::<Vec<_>>(), [NEW]);
     assert_eq!(gone(&l)[NEW].len(), 2);
+}
+
+/// #2576: every row has its bar and its one line, and the line over the lists counts each once.
+#[test]
+fn a_row_says_how_far_its_goal_is_and_why_it_stands() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(LEAD, "goal:b", "B", false);
+    l.goal(ROOT, "goal:c", "C", true);
+    l.task("task:p/1", Some("goal:a"));
+    let wait = Known::GoalWaitAdded(GoalWaitAdded {
+        goal: "goal:b".into(),
+        what: "Say which bank".into(),
+        on: "operator".into(),
+        pr: None,
+        since: None,
+    });
+    l.say(LEAD, wait, None);
+    let b = l.board();
+    let row = |id: &str| {
+        let rows = b["rows"].as_array().unwrap();
+        let found = rows.iter().find(|r| r["id"] == id);
+        found.unwrap_or_else(|| panic!("{id}: {rows:?}")).clone()
+    };
+    let a = row("goal:a");
+    assert_eq!(a["way"]["todo"], 1, "{a}");
+    assert_eq!(a["holds"]["line"], "stuck");
+    assert_eq!(a["mark"], "idle");
+    assert_eq!(row("goal:b")["mark"], "asking");
+    assert_eq!(a["holds"]["text"], "Nobody works on it");
+    let waits = row("goal:b")["holds"].clone();
+    assert_eq!(waits["line"], "operator");
+    assert_eq!(waits["text"], "Waits for you");
+    assert_eq!(waits["rest"], "Say which bank");
+    assert!(waits["since"].is_string());
+    // A proposed goal stands nowhere yet.
+    assert!(row("goal:c").get("holds").is_none());
+    assert_eq!(
+        b["sums"],
+        json!({"goals": 2, "moving": 0, "waiting": 1, "stuck": 1})
+    );
+    // "In order" takes both from the row of the same id.
+    assert!(b["inOrder"]["goals"][0].get("holds").is_none());
+}
+
+/// Nobody works, and a lead that holds a task was at it a moment ago: the row says when, never
+/// that it works, and names it "its lead" only where it leads this goal. The line over the lists
+/// counts it where its mark says.
+#[test]
+fn a_row_whose_lead_was_at_work_a_while_ago_says_who_and_when() {
+    for (holder, says) in [
+        (LEAD, "Its lead was at work 12 min ago"),
+        (IDLE, "idle was at work 12 min ago"),
+    ] {
+        let mut l = Log::new();
+        l.goal(LEAD, "goal:a", "A", false);
+        l.owned("task:p/1", "goal:a", holder);
+        for state in [AgentState::Working, AgentState::Done] {
+            let turn = Known::AgentState(AgentStateChanged {
+                agent: holder.into(),
+                state,
+                session: None,
+                bg_job: None,
+            });
+            l.say("host:h", turn, None);
+        }
+        l.at += Duration::minutes(12);
+        let b = l.board();
+        let row = &b["rows"][0];
+        assert_eq!(row["holds"]["text"], says, "{row}");
+        assert!(row["holds"].get("since").is_none());
+        assert_eq!(row["holds"]["line"], "moves");
+        assert_eq!(row["mark"], "working");
+        assert_eq!(
+            b["sums"],
+            json!({"goals": 1, "moving": 1, "waiting": 0, "stuck": 0})
+        );
+    }
+}
+
+/// #3254: one that is no lead has ten minutes, and what it was told is said with its own time.
+#[test]
+fn a_row_whose_agent_was_told_something_says_so_until_it_has_not_answered() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.owned("task:p/1", "goal:a", WORKER);
+    for state in [AgentState::Working, AgentState::Done] {
+        let turn = Known::AgentState(AgentStateChanged {
+            agent: WORKER.into(),
+            state,
+            session: None,
+            bg_job: None,
+        });
+        l.say("host:h", turn, None);
+    }
+    let says = |l: &Log, line: &str, text: &str| {
+        let row = l.board()["rows"][0].clone();
+        assert_eq!(row["holds"]["text"], text, "{row}");
+        assert_eq!(row["holds"]["line"], line, "{row}");
+        let mark = if line == "moves" { "working" } else { "idle" };
+        assert_eq!(row["mark"], mark, "{row}");
+        row["holds"]["since"].is_string()
+    };
+    l.at += Duration::minutes(7);
+    assert!(!says(&l, "moves", "worker was at work 7 min ago"));
+    let tell = Known::MsgSent(crate::event::MsgSent {
+        to: WORKER.into(),
+        kind: "FYI".into(),
+        reference: "task:p/1".into(),
+        text: "look at it".into(),
+        closes: vec![],
+        group: None,
+        answer_by: None,
+    });
+    l.say(LEAD, tell, None);
+    l.at += Duration::minutes(3);
+    assert!(!says(&l, "moves", "worker was told something 3 min ago"));
+    l.at += Duration::minutes(7);
+    let after = "worker was told something and has not answered";
+    assert!(says(&l, "stuck", after), "with its time");
+}
+
+/// #3035: a paused goal is counted apart, and "In order" offers nothing of it, nor of one before
+/// the person's yes, as anybody's next.
+#[test]
+fn a_paused_goal_is_said_counted_apart_and_offers_no_next_task() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(LEAD, "goal:b", "B", false);
+    l.given("goal:a", LEAD);
+    l.given("goal:b", LEAD);
+    l.task("task:p/1", Some("goal:a"));
+    l.task("task:p/2", Some("goal:b"));
+    let next = |l: &Log| {
+        let b = l.board();
+        let goals = b["inOrder"]["goals"].as_array().unwrap().clone();
+        let next = goals.iter().filter(|g| !g["next"].is_null());
+        next.map(|g| g["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(next(&l), ["goal:a"]);
+
+    let interview = Known::GoalWorkflow(GoalWorkflow {
+        goal: "goal:a".into(),
+        mode: WorkflowMode::Interview,
+        words: None,
+    });
+    l.say(BOARD_ACTOR, interview, None);
+    assert_eq!(next(&l), ["goal:b"], "before the yes");
+
+    let paused = Known::GoalPaused(GoalPaused {
+        goal: "goal:a".into(),
+        why: "the bank".into(),
+        ends: "its answer".into(),
+        until: None,
+    });
+    l.say(BOARD_ACTOR, paused, None);
+    assert_eq!(next(&l), ["goal:b"], "paused");
+
+    let b = l.board();
+    let rows = b["rows"].as_array().unwrap();
+    let a = rows.iter().find(|r| r["id"] == "goal:a").unwrap();
+    assert_eq!(a["holds"]["line"], "paused", "{a}");
+    assert_eq!(a["holds"]["text"], "Paused by you");
+    assert_eq!(a["holds"]["rest"], "the bank");
+    assert!(a["holds"]["since"].is_string());
+    assert_eq!(a["mark"], "idle");
+    assert_eq!(
+        b["sums"],
+        json!({"goals": 2, "moving": 0, "waiting": 0, "stuck": 1, "paused": 1})
+    );
 }

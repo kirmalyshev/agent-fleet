@@ -15,7 +15,7 @@ export type Worktree = {
   last_commit?: string | null;
 };
 export type Procs = {host: string; path: string; procs: number; rss_kb: number; names: string[]; orphaned?: boolean};
-export type Blocker = {task?: string | null; what: string; unblocks_when?: string | null};
+export type Blocker = {task?: string | null; what: string; unblocks_when?: string | null; since?: string};
 
 export type Fleet = Board & {
   state: Board['state'] & {
@@ -24,7 +24,7 @@ export type Fleet = Board & {
     worktrees: Record<string, {state: Worktree}>;
     worktree_procs?: Record<string, {procs?: Procs | null}>;
     blockers?: Record<string, Blocker>;
-    episodes?: Record<string, {cause?: string; detail?: string}>;
+    episodes?: Record<string, {cause?: string; detail?: string; since?: string}>;
   };
   worktree_of?: Record<string, string>;
   /** Each machine's heavy queue (#2598); a hub from before sends none. */

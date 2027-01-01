@@ -56,8 +56,12 @@ fn has_file(checkout: &Path, path: &str) -> bool {
 
 /// `fleet-rules`: a value the per-key reading of `fleet.toml` found and does not take, as it
 /// would loosen a gate or a protection (#2823), and a repository's file that cannot be read
-/// with the machine's.
-pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
+/// with the machine's. `on`: [`crate::writers::WRITERS_ON`].
+pub fn held_rule_findings(
+    checkouts: &BTreeMap<String, PathBuf>,
+    machine: &Path,
+    on: bool,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     for (repo, dir) in checkouts {
         // A file that does not load is another finding's to tell.
@@ -75,13 +79,19 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
             found
                 .iter()
                 .filter(|d| d.held.is_some() || d.note.is_some())
-                // Nothing is decided by `[decide]` yet, so nothing of it is held to settle.
-                .filter(|d| !d.key.starts_with("decide."))
+                // While the switch is off nothing is decided by `[decide]`, so nothing of it is
+                // held to settle. With it on a held key is said here alone: `decide_findings`
+                // names only the words that no row reads.
+                .filter(|d| on || !d.key.starts_with("decide."))
                 .map(|d| {
                     // What settles it: a value in the machine's section is read before the
                     // repository's, so writing into the repository's changes nothing there.
                     let settle = match (d.held, d.from) {
                         (None, _) => "",
+                        // The repository's file has the key already, and is read over yours.
+                        (Some(_), _) if d.key.starts_with("decide.") => {
+                            "; make the two the same to settle it"
+                        }
                         (Some(_), Source::MachineRepo) => {
                             "; take the key out of the machine's section for the repository, or \
                              make the two the same"
@@ -95,7 +105,6 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
         );
     }
     out.extend(mode_findings(checkouts, machine));
-    let on = crate::writers::WRITERS_ON;
     out.extend(decide_findings(checkouts, machine, on));
     out
 }
@@ -273,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_decide_key_is_said_once_as_without_effect() {
+    fn a_held_decide_key_is_said_once() {
         let (machine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         std::fs::write(
             machine.path().join("fleet.toml"),
@@ -281,18 +290,24 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir(repo.path().join(".agent-fleet")).unwrap();
-        let theirs =
-            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[decide]\ndeploy = \"lead\"\n";
+        let theirs = "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n\
+                      [[rules]]\nprofile = \"p\"\n[decide]\ndeploy = \"lead\"\n";
         std::fs::write(repo.path().join(".agent-fleet/fleet.toml"), theirs).unwrap();
         let checkouts = BTreeMap::from([("o/r".to_string(), repo.path().to_path_buf())]);
-        let found = held_rule_findings(&checkouts, machine.path());
+        let said = |on| {
+            let found = held_rule_findings(&checkouts, machine.path(), on);
+            let found = found.into_iter().filter(|f| f.kind == "fleet-rules");
+            found.map(|f| f.detail).collect::<Vec<_>>()
+        };
+        let off = said(false);
+        assert!(off.iter().all(|d| !d.contains("settle")), "{off:?}");
+        assert!(off.iter().any(|d| d.contains("no effect")), "{off:?}");
+        let on = said(true);
+        assert_eq!(on.len(), 1, "{on:?}");
+        assert!(on[0].starts_with("decide.deploy: stays \"you\""), "{on:?}");
         assert!(
-            found.iter().all(|f| !f.detail.contains("settle")),
-            "{found:?}"
-        );
-        assert!(
-            found.iter().any(|f| f.detail.contains("no effect")),
-            "{found:?}"
+            on[0].ends_with("make the two the same to settle it"),
+            "{on:?}"
         );
     }
 
@@ -324,20 +339,18 @@ mod tests {
         );
     }
 
-    /// The finding names `setup --merges`, which is no flag yet. A word nobody knows is named
-    /// all the same.
+    /// The finding names `setup --merges`. A word nobody knows is named too.
     #[test]
-    fn a_repository_with_no_mode_is_not_named_while_none_may_be_set() {
-        const { assert!(!crate::writers::WRITERS_ON) }
+    fn a_repository_with_no_mode_is_named() {
         let dir = tempfile::tempdir().unwrap();
         let checkouts = BTreeMap::from([("o/r".to_string(), dir.path().join("co"))]);
         let said = |toml: &str| {
             std::fs::write(dir.path().join("fleet.toml"), toml).unwrap();
-            let found = held_rule_findings(&checkouts, dir.path());
+            let found = held_rule_findings(&checkouts, dir.path(), true);
             found.into_iter().map(|f| f.detail).collect::<Vec<_>>()
         };
         let none = said("[merge]\n");
-        assert!(!none.iter().any(|d| d.contains("--merges")), "{none:?}");
+        assert!(none.iter().any(|d| d.contains("--merges")), "{none:?}");
         let odd = said("[merge]\nmode = \"later\"\n");
         assert!(
             odd.iter().any(|d| d.contains("\"later\" is not known")),
@@ -358,7 +371,7 @@ mod tests {
         .unwrap();
         let repos = BTreeMap::from([("o/r".to_string(), co.clone())]);
         let rules = |repos| {
-            let all = held_rule_findings(repos, &machine).into_iter();
+            let all = held_rule_findings(repos, &machine, true).into_iter();
             all.filter(|f| f.kind == "fleet-rules").collect::<Vec<_>>()
         };
         let named = rules(&repos);
@@ -385,7 +398,7 @@ mod tests {
         )
         .unwrap();
         let repos = BTreeMap::from([("o/r".to_string(), co)]);
-        let named = format!("{:?}", held_rule_findings(&repos, &machine));
+        let named = format!("{:?}", held_rule_findings(&repos, &machine, true));
         assert!(named.contains("out of the machine's section"), "{named}");
         assert!(!named.contains("into the repository's"), "{named}");
     }

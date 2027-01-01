@@ -6,7 +6,7 @@ use super::screen::{
     Blocking, Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open,
     draft,
 };
-use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
+use super::start::{At, BeforeBrief, Coordinator, Guard, Old, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, SignIn, TokenLog};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
@@ -23,6 +23,7 @@ pub(super) const CLAUDE: Program = Program {
     queues_input: true,
     takes_in: true,
     token_log: TokenLog::Transcripts,
+    conversations: &[],
     compaction: Compaction::Before,
     cache_dir: Some("claude"),
     ends_turn_with: None,
@@ -44,11 +45,13 @@ pub(super) const CLAUDE: Program = Program {
         home: Some(("CLAUDE_CONFIG_DIR", ".claude")),
         before_brief: BeforeBrief::InputBox,
         args: Some(args),
+        proof: None,
         log_flag: None,
         resume: Some(resume),
         resume_word: "--resume",
         command_env: Some("CLAUDE_ENV_FILE"),
         coordinator: Coordinator::PromptFile,
+        guard: Guard::OnStart(None),
         strongest: &["fable", "opus", "sonnet", "haiku"],
         t3code: Some("claudeAgent"),
     },
@@ -65,6 +68,7 @@ pub(super) const CLAUDE: Program = Program {
         sessions: Sessions::Claude,
     },
     version_of: Some(version_of),
+    model_words: Some(model_words),
     asking: super::Asking {
         levels: &[
             &["--permission-mode", "acceptEdits"],
@@ -86,6 +90,19 @@ pub(super) const CLAUDE: Program = Program {
         login: "claude auth login",
     }),
 };
+
+/// `claude-opus-5-6` is `Opus 5.6`.
+fn model_words(id: &str) -> Option<String> {
+    let (family, version) = id.strip_prefix("claude-")?.split_once('-')?;
+    // A date after the version is the build's, not a name anybody says.
+    let version: Vec<&str> = version.split('-').filter(|p| p.len() < 8).collect();
+    let is_number = |p: &&str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    let is_named = family.starts_with(|c: char| c.is_ascii_lowercase());
+    (is_named && !version.is_empty() && version.iter().all(is_number)).then(|| {
+        let (first, rest) = family.split_at(1);
+        format!("{}{rest} {}", first.to_ascii_uppercase(), version.join("."))
+    })
+}
 
 /// Its native install keeps `…/claude/versions/<x.y.z>`, one executable each, and links
 /// `claude` to one of them. An npm install runs as `node` and tells nothing.

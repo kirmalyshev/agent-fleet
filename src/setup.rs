@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use crate::fleet_config::{
     MuxKind, coordinator_config, coordinator_model, coordinator_rules, registered, repos_of,
 };
-use crate::program::start::{Coordinator, coordinator_args};
+pub(crate) use crate::program::start::on;
+use crate::program::start::{At, Coordinator, Fit, Guard, coordinates, coordinator_args};
 use crate::program::{self, Offer, Program};
 use anyhow::{Context, Result, bail};
 
@@ -31,14 +32,6 @@ fn version_of(program: &Path) -> std::process::Command {
         .stdin(std::process::Stdio::null())
         .env("GROK_DISABLE_AUTOUPDATER", "1");
     c
-}
-
-/// `path`'s `name`, the one a shell would start.
-pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
 }
 
 /// A program the fleet needs that this machine lacks, or a `gh` that cannot do its work: its
@@ -1052,45 +1045,79 @@ pub fn write_prompt(cfg_dir: &Path, file: &str, prompt: &str) -> Result<PathBuf>
 /// exec with E2BIG, so refuse it here with a reason.
 const ARG_STRLEN_MAX: usize = 128 * 1024;
 
-/// Start a coordinator with the layered prompt and the same first assignment on either program.
+/// How `program` is told of a prompt it cannot take as an argument.
+fn read_first(file: &Path) -> String {
+    format!(
+        "Your standing instructions are in the file `{}`: read it whole now, in parts if one read \
+         is cut off, and follow it. Read it again after each compaction of your context.",
+        file.display()
+    )
+}
+
+/// Start a coordinator with the layered prompt and the same first assignment on any program that
+/// may be one (`start::coordinates`). `folder` is where it will work.
 pub fn coordinator_argv(
     program: &str,
     cfg_dir: &Path,
     prompt: String,
     pane: Option<(&str, &str)>,
+    folder: &Path,
 ) -> Result<Vec<String>> {
-    match Program::of(program).map(|p| p.start.coordinator) {
-        Some(Coordinator::PromptFile) => Ok(claude_argv(
-            &write_prompt(cfg_dir, PROMPT_FILE, &with_rules(cfg_dir, prompt)?)?,
-            pane,
-            COORDINATOR_OPENING,
-            coordinator_model(cfg_dir)?.as_deref(),
-            &lean_args(cfg_dir)?,
-        )),
-        Some(Coordinator::Args(_)) if pane.is_some() => {
+    if let Fit::Refused(why) = coordinates(program) {
+        bail!("{why}");
+    }
+    let p = Program::of(program).context("a program that coordinates is known")?;
+    let file = |prompt| write_prompt(cfg_dir, PROMPT_FILE, &with_rules(cfg_dir, prompt)?);
+    let (args, by_path) = match p.start.coordinator {
+        Coordinator::PromptFile => {
+            return Ok(claude_argv(
+                &file(prompt)?,
+                pane,
+                COORDINATOR_OPENING,
+                coordinator_model(cfg_dir)?.as_deref(),
+                &lean_args(cfg_dir)?,
+            ));
+        }
+        // One whose guard is asked about starts in a pane by `coordinator_pane`.
+        _ if pane.is_some() => {
             bail!("coordinator {program}: --pane is not supported; run it in the current terminal")
         }
-        Some(Coordinator::Args(_)) if prompt.len() >= ARG_STRLEN_MAX => bail!(
+        Coordinator::Args(args) => (args, false),
+        Coordinator::ByPath(args) => (args, true),
+    };
+    if !by_path && prompt.len() >= ARG_STRLEN_MAX {
+        bail!(
             "coordinator {program}: the prompt is {} bytes; one argument may not exceed 128 KiB",
             prompt.len()
-        ),
-        Some(Coordinator::Args(args)) => {
-            let mut argv = vec![executable(program).to_string()];
-            argv.extend(coordinator_args(args, &prompt, COORDINATOR_OPENING));
-            Ok(argv)
-        }
-        Some(Coordinator::No) | None => {
-            let can = program::all()
-                .iter()
-                .filter(|p| !matches!(p.start.coordinator, Coordinator::No));
-            let can: Vec<String> = can.map(|p| format!("`{}`", p.kind)).collect();
-            let (last, first) = can.split_last().expect("a program can coordinate");
-            bail!(
-                "coordinator: `{program}` is not supported; use {} or {last}",
-                first.join(", ")
-            )
-        }
+        );
     }
+    let mut argv = vec![executable(program).to_string()];
+    if let Guard::OnStart(Some(guard)) = p.start.guard {
+        argv.extend(guard(&At {
+            tree: &folder.to_string_lossy(),
+            real: crate::scan::real(&folder.to_string_lossy()),
+            home: None,
+            level: Some(crate::event::Level::RootCoordinator),
+            scratch: None,
+            args: &[],
+            given: true,
+        })?);
+    }
+    let prompt = match by_path {
+        true => read_first(&file(prompt)?),
+        false => prompt,
+    };
+    argv.extend(coordinator_args(args, &prompt, COORDINATOR_OPENING));
+    Ok(argv)
+}
+
+/// herdr's start of a program of `kind` in `pane`, up to the program's own arguments.
+fn herdr_start(kind: &str, pane: &str, name: &str) -> Vec<String> {
+    [
+        "herdr", "agent", "start", name, "--kind", kind, "--pane", pane, "--",
+    ]
+    .map(String::from)
+    .into()
 }
 
 /// The root's lean flags (#1162): the spawned agents' own (`lean::root_args`), with the
@@ -1106,6 +1133,9 @@ pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
     };
     crate::lean::root_args(&cfg_dir.join("lean"), &keep).context("lean start")
 }
+
+/// The program a rotation starts the fresh coordinator on.
+pub(crate) const ROTATES_TO: &str = "claude";
 
 /// Claude takes the prompt by file, including for a rotation. In a pane, herdr types the
 /// command into a shell, so `opening` must be one line.
@@ -1134,12 +1164,8 @@ pub fn claude_argv(
     // config path and the session dies at start (#1207).
     args.extend(["--".into(), opening.into()]);
     let mut argv: Vec<String> = match pane {
-        Some((p, name)) => [
-            "herdr", "agent", "start", name, "--kind", "claude", "--pane", p, "--",
-        ]
-        .map(String::from)
-        .into(),
-        None => vec!["claude".into()],
+        Some((p, name)) => herdr_start(ROTATES_TO, p, name),
+        None => vec![ROTATES_TO.into()],
     };
     argv.extend(args);
     argv
@@ -2018,7 +2044,7 @@ digest_sec = 0
         let d = tempfile::tempdir().unwrap();
         let c = CoordinatorConfig::default();
         assert!(c.mcp.is_empty() && !c.connectors && c.rules.is_none());
-        let a = coordinator_argv("claude", d.path(), "P".into(), None).unwrap();
+        let a = coordinator_argv("claude", d.path(), "P".into(), None, d.path()).unwrap();
         assert!(a.contains(&"--strict-mcp-config".to_string()));
         assert_eq!(
             std::fs::read_to_string(d.path().join(PROMPT_FILE)).unwrap(),
@@ -2041,7 +2067,7 @@ digest_sec = 0
         machine(d.path(), "[coordinator]\nmcp = [\"no-such-server\"]\n");
         let e = lean_args(d.path()).unwrap_err();
         assert!(format!("{e:#}").contains("no-such-server"), "{e:#}");
-        let e = coordinator_argv("claude", d.path(), "P".into(), None).unwrap_err();
+        let e = coordinator_argv("claude", d.path(), "P".into(), None, d.path()).unwrap_err();
         assert!(format!("{e:#}").contains("no-such-server"), "{e:#}");
     }
 
@@ -2049,10 +2075,10 @@ digest_sec = 0
     fn coordinator_rules_are_appended_to_the_prompt_and_a_missing_file_is_an_error() {
         let d = tempfile::tempdir().unwrap();
         machine(d.path(), "[coordinator]\nrules = \"root-rules.md\"\n");
-        let e = coordinator_argv("claude", d.path(), "P".into(), None).unwrap_err();
+        let e = coordinator_argv("claude", d.path(), "P".into(), None, d.path()).unwrap_err();
         assert!(format!("{e:#}").contains("root-rules.md"), "{e:#}");
         std::fs::write(d.path().join("root-rules.md"), "RULES").unwrap();
-        coordinator_argv("claude", d.path(), "P".into(), None).unwrap();
+        coordinator_argv("claude", d.path(), "P".into(), None, d.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(d.path().join(PROMPT_FILE)).unwrap(),
             "P\n\nRULES"
@@ -2088,7 +2114,7 @@ digest_sec = 0
     fn the_root_claude_starts_lean_with_the_fleet_hooks() {
         let d = tempfile::tempdir().unwrap();
         for a in [
-            coordinator_argv("claude", d.path(), "P".into(), None).unwrap(),
+            coordinator_argv("claude", d.path(), "P".into(), None, d.path()).unwrap(),
             // A rotation builds its argv from the same lean flags.
             claude_argv(
                 Path::new("/p.md"),
@@ -2165,7 +2191,7 @@ digest_sec = 0
     #[test]
     fn omp_takes_the_prompt_as_one_argument_and_writes_no_file() {
         let d = tempfile::tempdir().unwrap();
-        let a = coordinator_argv("omp", d.path(), "PROMPT".into(), None).unwrap();
+        let a = coordinator_argv("omp", d.path(), "PROMPT".into(), None, d.path()).unwrap();
         assert_eq!(
             a,
             [
@@ -2176,27 +2202,106 @@ digest_sec = 0
             ]
         );
         assert!(!d.path().join(PROMPT_FILE).exists());
-        for (program, pane) in [("omp", Some(("p1", "c"))), ("codex", None)] {
-            let err = coordinator_argv(program, d.path(), "P".into(), pane).unwrap_err();
-            assert!(!d.path().join(PROMPT_FILE).exists(), "{program}: {err}");
-        }
         // Linux caps one argv element at 128 KiB: a huge prompt is refused before exec.
         let huge = "x".repeat(128 * 1024);
-        let err = coordinator_argv("omp", d.path(), huge, None).unwrap_err();
+        let err = coordinator_argv("omp", d.path(), huge, None, d.path()).unwrap_err();
         assert!(err.to_string().contains("128 KiB"), "{err}");
     }
 
     #[test]
     fn cursor_takes_the_rules_as_its_first_message() {
         let d = tempfile::tempdir().unwrap();
-        let a = coordinator_argv("cursor", d.path(), "PROMPT".into(), None).unwrap();
+        let a = coordinator_argv("cursor", d.path(), "PROMPT".into(), None, d.path()).unwrap();
         assert_eq!(
             a,
             ["cursor-agent", &format!("PROMPT\n\n{COORDINATOR_OPENING}")]
         );
         assert!(!d.path().join(PROMPT_FILE).exists());
-        let e = coordinator_argv("cursor", d.path(), "P".into(), Some(("p1", "c"))).unwrap_err();
-        assert!(e.to_string().contains("--pane is not supported"), "{e}");
+    }
+
+    /// The live coordinator runs on this: the general start leaves claude's as it was, word for
+    /// word.
+    #[test]
+    fn claudes_start_is_what_it_was() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join(PROMPT_FILE).display().to_string();
+        let own = [
+            "--name",
+            "coordinator",
+            "--append-system-prompt-file",
+            &file,
+        ];
+        let words = |w: &[&str]| w.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let pane = "herdr agent start coordinator --kind claude --pane p1 --";
+        let pane: Vec<&str> = pane.split(' ').collect();
+        for (at, head) in [
+            (None, &["claude"][..]),
+            (Some(("p1", "coordinator")), &pane),
+        ] {
+            let got = coordinator_argv("claude", d.path(), "P".into(), at, d.path()).unwrap();
+            let want = [
+                words(head),
+                words(&own),
+                lean_args(d.path()).unwrap(),
+                words(&["--", COORDINATOR_OPENING]),
+            ];
+            assert_eq!(got, want.concat());
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "P");
+    }
+
+    /// The prompt by its file's name, one opening line, and the guard with the start.
+    #[test]
+    fn codex_reads_its_prompt_from_the_file_and_starts_with_the_guard() {
+        let d = tempfile::tempdir().unwrap();
+        machine(d.path(), "[coordinator]\nrules = \"r.md\"\n");
+        std::fs::write(d.path().join("r.md"), "RULES").unwrap();
+        let guard = crate::program::codex_guard_args();
+        let file = d.path().join(PROMPT_FILE);
+        let got = coordinator_argv("codex", d.path(), "P\nQ".into(), None, d.path()).unwrap();
+        let (own, last) = got[1..].split_at(guard.len());
+        assert_eq!((got[0].as_str(), own), ("codex", guard.as_slice()));
+        assert_eq!((last.len(), last[0].as_str()), (2, "--"));
+        assert!(
+            last[1].contains(&format!("`{}`", file.display())),
+            "{last:?}"
+        );
+        assert!(last[1].ends_with(COORDINATOR_OPENING), "{last:?}");
+        for said in [
+            "in parts if one read is cut off",
+            "do not go on",
+            "best by a profile of its own",
+            "--level root-coordinator --profile",
+            "sandbox_mode = \"danger-full-access\"",
+            "approval_policy = \"never\"",
+            "opens every codex",
+        ] {
+            assert!(last[1].contains(said), "{said}: {last:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "P\nQ\n\nRULES");
+        for other in ["codex", "omp", "cursor"] {
+            let pane = Some(("p1", "coordinator"));
+            let e = coordinator_argv(other, d.path(), "P".into(), pane, d.path()).unwrap_err();
+            assert!(e.to_string().contains("--pane is not supported"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_program_the_guard_does_not_reach_in_place_is_refused_before_anything_is_written() {
+        let d = tempfile::tempdir().unwrap();
+        for (program, why) in [
+            ("grok", "does not reach `grok` there"),
+            ("agy", "does not reach `agy` there"),
+            ("devin", "does not reach `devin` there"),
+            ("opencode", "does not reach `opencode` there"),
+            ("no-such", "is not supported"),
+        ] {
+            let e = coordinator_argv(program, d.path(), "P".into(), None, d.path()).unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains(why), "{e}");
+            assert!(e.contains("use `claude`, `codex`"), "{e}");
+            assert!(!d.path().join(PROMPT_FILE).exists());
+        }
     }
 
     #[test]
@@ -2296,7 +2401,17 @@ digest_sec = 0
         assert!(changed);
         assert_eq!(got, top(&co));
         let after = std::fs::read_to_string(cfg.path().join("fleet.toml")).unwrap();
-        assert!(after.starts_with(&before), "only a line is added:\n{after}");
+        let mut rest: Vec<&str> = after.lines().collect();
+        let same = before
+            .lines()
+            .zip(after.lines())
+            .take_while(|(a, b)| a == b);
+        rest.remove(same.count());
+        assert_eq!(
+            rest,
+            before.lines().collect::<Vec<_>>(),
+            "only a line is added:\n{after}"
+        );
         assert_eq!(
             registered(cfg.path()).unwrap(),
             BTreeMap::from([("o/r".into(), top(&co))])

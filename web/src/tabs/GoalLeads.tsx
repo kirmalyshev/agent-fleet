@@ -16,59 +16,13 @@ import {Composer} from '../Attach.tsx';
 import {composed, isUploading} from '../attach.ts';
 import type {Board} from '../board.ts';
 import type {GoalPage} from '../goals.ts';
-import {ago, brief, day, rulesAddress, short, spelled} from '../goalsView.ts';
+import {ago, brief, rulesAddress, short, spelled} from '../goalsView.ts';
 import type {Item} from '../inbox.ts';
 import {answers, setCard, useAnswers, useKept} from '../inboxStore.ts';
 import {Name} from '../Name.tsx';
 import {Dim, Section, Words} from './goalParts.tsx';
 import {Answered, FailedPress, OnTheWay, sendFromField, useActions, useBoardTruth} from './Inbox.tsx';
 
-type Step = NonNullable<GoalPage['steps']>[number];
-const NAMES: Record<Step['is'], string> = {proposed: 'New goal', checked: 'Checked', yes: 'Your yes', open: 'Open', close: 'Your yes to close'};
-const HUES: Record<Step['mark'], string> = {done: 'var(--color-success)', now: 'var(--color-text-primary)', later: 'var(--color-border)'};
-
-/** What stands under a step's name. */
-function under({mark, by, at}: Step) {
-  if (mark === 'now') return 'now';
-  if (mark === 'later') return 'not yet';
-  return [by === undefined ? undefined : by === 'you' ? 'you' : short(by), at && day(at)].filter(Boolean).join(', ');
-}
-
-/** Where the goal is on its way: beside each other, and on a phone under each other. */
-export function Steps({steps}: {steps: GoalPage['steps']}) {
-  const {isMobile} = useAppShellMobile();
-  if (!steps?.length) return null;
-  if (isMobile) {
-    return (
-      <Card padding={0}>
-        <List hasDividers density="balanced">
-          {steps.map(s => (
-            <ListItem
-              key={s.is}
-              startContent={<span aria-hidden="true" style={{width: 12, height: 12, flex: 'none', borderRadius: 'var(--radius-full)', boxSizing: 'border-box', border: `2px solid ${HUES[s.mark]}`, background: s.mark === 'later' ? 'transparent' : HUES[s.mark]}} />}
-              label={
-                <HStack gap={2} vAlign="center" wrap="wrap">
-                  <Text weight="semibold">{NAMES[s.is]}</Text>
-                  {s.mark !== 'later' && <Text type="supporting" color="secondary">{under(s)}</Text>}
-                </HStack>
-              }
-            />
-          ))}
-        </List>
-      </Card>
-    );
-  }
-  return (
-    <ol aria-label="The goal's way" style={{display: 'grid', gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))`, gap: 'var(--spacing-2)', margin: 0, padding: 0, listStyle: 'none'}}>
-      {steps.map(s => (
-        <li key={s.is} style={{borderTop: `4px solid ${HUES[s.mark]}`, paddingTop: 'var(--spacing-2)'}}>
-          <Text weight="semibold" display="block">{NAMES[s.is]}</Text>
-          <Text type="supporting" color="secondary" display="block">{under(s)}</Text>
-        </li>
-      ))}
-    </ol>
-  );
-}
 
 type Between = NonNullable<GoalPage['between']>[number];
 
@@ -133,8 +87,6 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
 /** One question between two agents. */
 function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}) {
   const now = Date.now() + skew;
-  const {reminder} = ask;
-  const late = reminder && (reminder.read ? `Reminder read ${spelled(reminder.read, now)} ago` : 'Reminder delivered, not read');
   return (
     <InLeadsPlace
       ask={ask}
@@ -160,7 +112,6 @@ function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}
           </HStack>
           {ask.escalated && <HStack><Token size="sm" color="yellow" label="Now with the coordinator" /></HStack>}
           {ask.silent && <Dim>{`${short(ask.to)} did not answer in time.`}</Dim>}
-          {late && <Dim>{late}</Dim>}
         </>
       }
     />

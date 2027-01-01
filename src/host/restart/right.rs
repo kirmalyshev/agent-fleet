@@ -76,6 +76,8 @@ impl Start {
             settings: None,
             args: self.args.clone(),
             cwd: self.cwd.clone(),
+            env: self.env.clone(),
+            unset: self.unset_env.clone(),
         }
     }
 }
@@ -381,6 +383,14 @@ impl Host {
         {
             return Outcome::NotTyped(why);
         }
+        let mut plan = start.plan();
+        match self.restart_asked(agent, &plan).await {
+            Ok(more) => plan.args.extend(more),
+            Err(Stop::Fail(why) | Stop::Refuse(why)) => return Outcome::NotTyped(why),
+            Err(Stop::Later) => {
+                return Outcome::NotTyped("the program was not asked before its start".into());
+            }
+        }
         // Again, right before the line: the setup takes seconds, and the multiplexer or a
         // person may have started the program meanwhile.
         if let Err(why) = self.shell_ready(pane, &start.cwd).await {
@@ -391,7 +401,6 @@ impl Host {
                 "it could not be written down that it is about to be typed".into(),
             );
         }
-        let plan = start.plan();
         if let Err(why) = self.right_start(agent, pane, &plan, &mut may_type).await {
             return Outcome::Failed(why);
         }
@@ -601,6 +610,8 @@ impl Host {
         let permits = self.restarts.lock().unwrap().typed.0.clone();
         let (start, plan, shell, _busy, _permit) = loop {
             if resting(&self.restart_agent(pane).await?) {
+                let plan = self.right_proof(agent, pane).await?.plan();
+                let more = self.restart_asked(agent, &plan).await?;
                 // Before the typing lock, never while holding it.
                 let Ok(permit) = permits.clone().acquire_owned().await else {
                     return refuse("no turn to start it");
@@ -622,7 +633,8 @@ impl Host {
                     if let Err(e) = crate::lean::refresh_status_line(&start.settings) {
                         eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
                     }
-                    let plan = start.plan();
+                    let mut plan = start.plan();
+                    plan.args.extend(more);
                     self.restart_exit(id, agent, pane, &plan).await?;
                     break (start, plan, shell, busy, permit);
                 }

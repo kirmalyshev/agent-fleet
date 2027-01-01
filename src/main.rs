@@ -31,6 +31,7 @@ mod client;
 mod cmdline;
 mod comeback;
 mod connected;
+mod connected_since;
 mod context_snapshot;
 mod daemon_log;
 mod decide;
@@ -47,6 +48,7 @@ mod follow;
 mod forge;
 mod freed;
 mod git;
+mod goal_stands;
 mod handoff;
 mod heavy;
 mod held;
@@ -61,6 +63,9 @@ mod hub;
 mod hub_file;
 mod idle;
 mod idle_state;
+mod idle_watch;
+mod idle_work;
+mod issue_list;
 mod job;
 mod kill;
 mod lead_advice;
@@ -71,6 +76,7 @@ mod limits;
 mod load_watch;
 mod lock;
 mod lockowner;
+mod machine_watch;
 mod mask;
 mod merge;
 mod mux;
@@ -99,10 +105,12 @@ mod prs;
 mod queued;
 mod quiet;
 mod quota;
+mod quota_pace;
 mod recommend;
 mod red_main;
 mod rejects;
 mod release;
+mod release_wait;
 mod remote_pane;
 mod replay;
 mod repo_scripts;
@@ -161,6 +169,7 @@ mod wakes;
 mod watch;
 mod whose;
 mod work_ended;
+mod work_path;
 mod worktree;
 mod writers;
 
@@ -245,7 +254,10 @@ fn every_instance(matches: &clap::ArgMatches, base: &std::path::Path) -> Result<
 }
 
 fn main() -> Result<()> {
+    // First: a tick of a sealed host hides before anything else (#3239).
     // SAFETY: no thread has started yet, here and at the `set_var` below.
+    unsafe { tick::handed::take() };
+    // SAFETY: as above.
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
@@ -355,6 +367,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     eprintln!("{why}");
                     std::process::exit(2);
                 };
+                kill::refuse_after(|k| std::env::var(k).ok());
                 let mut input = String::new();
                 let read = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
                 if *grok {
@@ -1164,7 +1177,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     }
                 }
             }
-            print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
+            print!("{}", ui::ps_in(&s, now, &checkouts, &roots));
+            print!("{}", ui::waiting_tasks(&s, now))
         }
         Cmd::Room => {
             let client = ctx.client()?;
@@ -1173,10 +1187,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let events = client
                 .events_of(&["agent.usage"], room::cursor(&state, since))
                 .await?;
-            let peaks = scorecard::resources(&events, now, now - since)
-                .into_iter()
-                .map(|r| (r.agent, (r.rss_peak_gb * (1u64 << 30) as f64) as u64))
-                .collect();
+            let peaks = scorecard::peaks(&events, now, since);
             print!("{}", room::render(&room::room(&state, &peaks, now), &state));
         }
         Cmd::Top => print!(
@@ -1728,6 +1739,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 &state,
                 crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
             )));
+            f.extend(idle_watch::findings(&state, &ctx.paths.dir));
             let waits = host::comeback_waits(&ctx.paths.dir);
             f.extend(doctor::comeback_findings(waits));
             let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
@@ -1816,7 +1828,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::stale_fleet_toml_findings(&c));
                 let held = held_checkout::long_held(&ctx.paths.dir, &c, Utc::now()).await;
                 f.extend(doctor::held_checkout_findings(held));
-                f.extend(merge::rules::held_rule_findings(&c, &d));
+                f.extend(merge::rules::held_rule_findings(
+                    &c,
+                    &d,
+                    writers::WRITERS_ON,
+                ));
                 let installed = std::env::var_os("BUN_INSTALL")
                     .map(std::path::PathBuf::from)
                     .or_else(|| {
@@ -1889,6 +1905,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 false => Ok(Vec::new()),
             };
             f.extend(doctor::ownerless_findings(&state, &host, &others));
+            f.extend(connected::findings(&ctx.cli.instance, &ctx.paths.dir));
             f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,

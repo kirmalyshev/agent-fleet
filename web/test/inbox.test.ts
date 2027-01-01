@@ -103,7 +103,9 @@ test('no answer right after the focus moved on, nor from a held key', () => {
 
 test('only http(s) becomes a link, and a labelled line reads as one', () => {
   assert.deepEqual(linkify('see https://example.com/a(b). now'), [{text: 'see '}, {text: 'example.com/a(b)', url: 'https://example.com/a(b)'}, {text: '. now'}]);
-  assert.deepEqual(linkify('Preview: https://example.com/x'), [{text: 'Open preview', url: 'https://example.com/x'}]);
+  assert.deepEqual(linkify('Preview: https://example.com/x'), [{text: 'Preview', url: 'https://example.com/x'}]);
+  // The asker's label as written: none reads "Open" twice (#3277).
+  assert.deepEqual(linkify('Открыть макет: https://example.com/x'), [{text: 'Открыть макет', url: 'https://example.com/x'}]);
   assert.deepEqual(linkify('javascript:alert(1) data:text/html,x'), [{text: 'javascript:alert(1) data:text/html,x'}]);
   assert.ok(!webUrl('javascript:alert(1)') && !webUrl('data:x') && webUrl('HTTPS://example.com'));
 });
@@ -265,6 +267,8 @@ test('the card about the worktrees from before the fleet reads as its names and 
   // The words of a project's own cleanup script stand on the first line (#2968).
   const words = "Their commits are pushed. Files git ignores, such as .env, go too. shop's own cleanup script runs too and may remove more, such as the branch.";
   assert.deepEqual(oldTrees({cause, context: `${words}\n\n- cart: /w/cart`}), {words, trees: [{name: 'cart', path: '/w/cart'}]});
+  // The card of a project connected later names it in between.
+  assert.equal(oldTrees({cause: 'ownerless@studio/acme/shop/before-fleet', context})?.trees.length, 2);
   assert.equal(oldTrees({cause: 'ownerless@studio', context}), null);
   assert.equal(oldTrees({context}), null);
   for (const other of [null, 'Words alone.', `${context}\nand one line more`]) assert.equal(oldTrees({cause, context: other}), null);

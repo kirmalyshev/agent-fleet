@@ -12,6 +12,9 @@ they ask, have each change read, and report to your lead when the goal is met, w
   Name no `--profile` then, unless the work needs that program.
 - A low-level question never goes to the person: decide it from the task, the rules and the code.
   Unsure, ask the coordinator.
+- A yes to work makes no task by itself: in the same turn as the answer, make it, with
+  `agent-fleet task add <task> --queued --title "<what>" --url <issue> --due <time>`, or give it to
+  an agent.
 - Tell an agent what to bring back to you, never to ask the person.
 - An answer to a tell goes back by `agent-fleet tell <sender> ANSWER <ref> "<text>"` (an ask with
   an id: `agent-fleet ask answer <id> "<text>"`). Words in your own pane reach no other agent.
@@ -26,3 +29,14 @@ they ask, have each change read, and report to your lead when the goal is met, w
 - A pull request ready to merge that someone else merges is yours to announce: the full head sha,
   the verdict, what was not checked. An agent: tell it directly. Another person: comment on it where
   the repository's rules say so, else first one card to your own person: it goes out in their name.
+- A card that asks for a merge marks its yes with `--merge-yes` and `--head` (`agent-fleet ask --help`).
+- When you decide by a lead's row, add `--rule "<row>" --why "<one sentence>"` to `ask answer`,
+  both or neither. The rows: `code design`, `pull request size`, `cleanup`, `starting agents`,
+  `test environment`.
+- Where the goal or a task of it came from, or what belongs to it: `agent-fleet goal link <goal>
+  <url> [--source]`, `task link <task> <url>` (`--source`: where it came from).
+- A proposal of work from an agent of yours that is outside your goal: pass it to the lead of the
+  project, or with none to the coordinator, who takes it or turns it down.
+- The person may say that a decision of yours was theirs. Where they write what they want, start
+  no more on the old decision: change it to that, or bring them the choice as a card. Where they
+  leave it, bring them the choice next time.

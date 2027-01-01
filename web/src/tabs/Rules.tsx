@@ -60,7 +60,7 @@ const wordOf = (value: string) => (value === 'you' ? 'You' : value === 'lead' ? 
 
 /** That a Save's pull request waits, for what, and how it is taken back. */
 function Waiting({waits}: {waits: Waits}) {
-  const link = <ExtLink href={waits.url} hasUnderline>{`${waits.holds ? 'pull request' : 'Pull request'} #${waits.number}`}</ExtLink>;
+  const link = <ExtLink href={waits.url}>{`${waits.holds ? 'pull request' : 'Pull request'} #${waits.number}`}</ExtLink>;
   return (
     <Text display="block">
       {waits.holds ? (
@@ -83,7 +83,7 @@ function Waiting({waits}: {waits: Waits}) {
 function Saved({waits, mode}: {waits?: Waits; mode?: true}) {
   if (!waits) return null;
   const {is, value, mine, holds} = waits;
-  const link = (word: string) => <ExtLink href={waits.url} hasUnderline>{`${word} #${waits.number}`}</ExtLink>;
+  const link = (word: string) => <ExtLink href={waits.url}>{`${word} #${waits.number}`}</ExtLink>;
   const [pr, Pr] = [link('pull request'), link('Pull request')];
   const then = mode ? 'The new rule holds' : value === 'you' ? 'You decide again' : 'The goal lead decides';
   const again = mode ? 'choose it and press Save again' : 'press Change to save again';

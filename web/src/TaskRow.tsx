@@ -8,10 +8,10 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Text} from '@astryxdesign/core/Text';
 import {X} from 'lucide-react';
+import {AgentLink} from './agentLink.tsx';
 import {SentFiles} from './Attach.tsx';
 import {plain} from './attach.ts';
 import {age, type ChatTask, type Given, type Started} from './board.ts';
-import {setFilter} from './inboxStore.ts';
 import {agentSays, startedTree, taskSays, type Says} from './started.ts';
 
 export type Line = {
@@ -86,16 +86,8 @@ function Report({text}: {text: string}) {
   );
 }
 
-/** An agent's short name, which leads to it on the Tree; one that is not up is not there. */
-function AgentName({agent}: {agent: Started}) {
-  const name = agent.id.split('/').pop()!;
-  if (!agent.state) return <>{name}</>;
-  return (
-    <Link type="supporting" href="#tree" onClick={() => setFilter(name)}>
-      {name}
-    </Link>
-  );
-}
+/** Plain where the list itself says it is not up: the board can be a moment behind. */
+const StartedName = ({agent}: {agent: Started}) => (agent.state ? <AgentLink agent={agent.id} type="supporting" /> : <>{agent.id.split('/').pop()}</>);
 
 /** One agent of a task, under its row once '+N' is opened. */
 function AgentRow({agent, depth}: {agent: Started; depth: number}) {
@@ -105,7 +97,7 @@ function AgentRow({agent, depth}: {agent: Started; depth: number}) {
       <StatusDot variant="neutral" label={says.word} style={{backgroundColor: `var(--color-icon-${says.hue})`, flexShrink: 0}} />
       <StackItem size="fill" style={{minWidth: 0}}>
         <Text type="supporting" display="block" maxLines={1} hasTruncateTooltip={false}>
-          <AgentName agent={agent} />
+          <StartedName agent={agent} />
         </Text>
       </StackItem>
       <Text type="supporting" color="secondary">
@@ -136,11 +128,11 @@ export function TaskRow({line, skew, hasHosts, onClear, under}: {line: Line; ske
             {line.from.map(part => `${part} · `)}
             {agent && (
               <>
-                <AgentName agent={agent} />
+                <StartedName agent={agent} />
                 {tree.length > 1 && (
                   <>
                     {' '}
-                    <Link type="supporting" href="#inbox" aria-expanded={isTree} onClick={event => (event.preventDefault(), setTree(!isTree))}>
+                    <Link type="supporting" hasUnderline href="#inbox" aria-expanded={isTree} onClick={event => (event.preventDefault(), setTree(!isTree))}>
                       +{tree.length - 1}
                     </Link>
                   </>

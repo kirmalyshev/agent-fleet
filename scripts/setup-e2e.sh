@@ -386,15 +386,16 @@ said "Nothing to fix."
 [ "$(panes)" -eq "$before" ]
 
 # A person at a terminal is given the time to stop after the lines (#2957), whether they gave
-# everything or, as README has it, are asked for the repository before them. Ctrl-C there leaves
-# nothing, and the next run is as the first; Enter goes on.
+# everything or, as README has it, are asked for the repository before them. Who says yes to a
+# merge is asked there, so that question is the time to stop. Ctrl-C there leaves nothing, and the
+# next run is as the first; Enter takes "ask" and goes on.
 port5=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 theirs=$(run herdr workspace create --label theirs --no-focus)
 theirs_ws=$(echo "$theirs" | grep -o '"workspace_id":"[^"]*"' | head -1 | cut -d'"' -f4)
 theirs_pane=$(echo "$theirs" | grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
 by_person="agent-fleet --instance lane setup --session lane --port $port5 --repo o/r --checkout $t/repo --program claude"
 run herdr pane run "$theirs_pane" "$by_person" >/dev/null
-run herdr pane wait-output "$theirs_pane" --match "Press Enter to go on" --timeout 30000 >/dev/null
+run herdr pane wait-output "$theirs_pane" --match "Your choice" --timeout 30000 >/dev/null
 run herdr pane read "$theirs_pane" | tee "$t/out"
 # The end of the lines: the pane may be too low for all of them.
 said "All the rules:"
@@ -414,10 +415,12 @@ run herdr pane run "$theirs_pane" \
   "clear; cd $t/repo && agent-fleet --instance lane setup --session lane --port $port5 --program claude" >/dev/null
 run herdr pane wait-output "$theirs_pane" --match "Which repository" --timeout 30000 >/dev/null
 run herdr pane send-keys "$theirs_pane" enter >/dev/null
-run herdr pane wait-output "$theirs_pane" --match "Press Enter to go on" --timeout 30000 >/dev/null
-nothing_yet "at the pause after a question"
+run herdr pane wait-output "$theirs_pane" --match "Your choice" --timeout 30000 >/dev/null
+nothing_yet "at the question after the lines"
 run herdr pane send-keys "$theirs_pane" enter >/dev/null
 run herdr pane wait-output "$theirs_pane" --match "the coordinator is up" --timeout 180000 >/dev/null
+grep -qx 'mode = "ask"' "$config/instances/lane/fleet.toml" ||
+  { echo "setup-e2e: Enter at the merge question did not write ask" >&2; exit 1; }
 for _ in $(seq 60); do [ "$(wc -l <"$t/opened")" -eq 4 ] && break; sleep 1; done
 opens 4
 run herdr pane wait-output "$theirs_pane" --match "$talk" --timeout 30000 >/dev/null

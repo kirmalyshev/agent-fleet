@@ -4,7 +4,7 @@ import type {Item, Pending} from './inbox.ts';
 
 /** `press` is made once per press and sent again on a retry, so the hub takes it once. */
 /** `avoidable`: true on a card sent back, else left out (#2881). */
-export type Press = {ask: string; press: string; answer: string; approve: boolean; replaces?: string; avoidable?: boolean};
+export type Press = {ask: string; press: string; answer: string; approve: boolean; replaces?: string; avoidable?: boolean; /** A new text whose goal begins with no questions (#3035). */ withoutQuestions?: boolean};
 
 /** `crypto.randomUUID` needs https; a hub is often plain http. */
 export const pressId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');

@@ -16,7 +16,7 @@ use super::screen::{
     Blocking, BlockingLines, Phrases, ProgramScreen, StatePhrases, StateReader, USUAL,
     prompt_glyph_shows,
 };
-use super::start::{BeforeBrief, Coordinator, Setup, Start};
+use super::start::{BeforeBrief, Coordinator, Guard, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 /// The programs shipped as files: `(kind, text)`.
@@ -75,6 +75,7 @@ const CAREFUL: Program = Program {
     queues_input: false,
     takes_in: false,
     token_log: TokenLog::No,
+    conversations: &[],
     compaction: Compaction::Before,
     cache_dir: None,
     ends_turn_with: None,
@@ -96,11 +97,13 @@ const CAREFUL: Program = Program {
         home: None,
         before_brief: BeforeBrief::Nothing,
         args: None,
+        proof: None,
         log_flag: None,
         resume: None,
         resume_word: "--resume",
         command_env: None,
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::USUAL,
+        guard: Guard::No,
         strongest: &[],
         t3code: None,
     },
@@ -114,6 +117,7 @@ const CAREFUL: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking::NONE,
     detaching: None,
     commands: Commands {
@@ -275,7 +279,7 @@ fn parse(kind: &str, text: &str, shipped: bool) -> Result<Program> {
         "`offered` is for a file shipped with agent-fleet"
     );
     let coordinator = match file.coordinator {
-        None => Coordinator::No,
+        None => Coordinator::USUAL,
         Some(c) => {
             for word in ["{prompt}", "{opening}"] {
                 ensure!(
@@ -453,20 +457,28 @@ mod tests {
             start,
             account,
             version_of,
+            model_words,
             detaching,
             commands,
             sign_in,
             skills,
             token_log: _,
             asking,
+            conversations,
         } = parse(kind, text, true).unwrap();
+        assert!(conversations.is_empty());
         assert_eq!((k, process), ("omp", "omp"));
         assert!(offered == Offer::Alone && !queues_input && !takes_in);
         assert!(turn_prompt.is_none() && !stop_check && typed.is_none());
         assert_eq!(newline, Some("\n"));
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());
-        assert!(version_of.is_none() && detaching.is_none() && skills.is_none());
+        assert!(
+            model_words.is_none()
+                && version_of.is_none()
+                && detaching.is_none()
+                && skills.is_none()
+        );
         assert_eq!(
             asking.level(&["--approval-mode".into(), "yolo".into()]),
             "--approval-mode yolo"
@@ -505,17 +517,19 @@ mod tests {
             home,
             before_brief,
             args,
+            proof,
             log_flag,
             resume,
             resume_word,
             command_env,
             coordinator,
+            guard,
             strongest,
             t3code,
         } = start;
-        assert!(strongest.is_empty());
+        assert!(strongest.is_empty() && matches!(guard, Guard::No));
         assert!(setup == Setup::Untouched && before_brief == BeforeBrief::Nothing);
-        assert!(home.is_none() && args.is_none() && log_flag.is_none());
+        assert!(home.is_none() && args.is_none() && log_flag.is_none() && proof.is_none());
         assert!(resume.is_none() && t3code.is_none() && command_env.is_none());
         assert_eq!(resume_word, "--resume");
         let Coordinator::Args(args) = coordinator else {

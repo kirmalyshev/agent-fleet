@@ -1,6 +1,8 @@
 // What the Tasks and Agents tabs list, ported from the board at `/` (`tasksTab`, `gatesPanel`,
 // `agentsTab`, `findingBadges`).
+import type {TaskWait} from './waits.ts';
 import {seatOf} from './team.ts';
+import {restWord} from './atRest.ts';
 import {taskState, TERMINAL, type Board, type Finding} from './board.ts';
 import {findingPlain, matches, shortId} from './findings.ts';
 import {taskRef, type TaskRef, heavyWait} from './fleet.ts';
@@ -31,7 +33,7 @@ export function findingTags(findings: Finding[], subject: string): FindingTag[] 
 export type AgentRow = {
   id: string;
   state: string;
-  /** Said in place of the state: its job waits in the heavy queue. */
+  /** Said in place of the state: its job waits in the heavy queue, or why it rests. */
   waits?: string;
   stuck?: {cause: string; detail?: string};
   since: string;
@@ -47,7 +49,7 @@ export type AgentRow = {
 /** Why the agent stopped, as the host classified it. */
 const stuckOf = (stop?: {cause?: string; detail?: string}) => (stop?.cause ? {cause: stop.cause, detail: stop.detail} : undefined);
 
-export function agentRows({state: s, findings, worktree_of = {}, heavy}: Board, filter: string): AgentRow[] {
+export function agentRows({state: s, findings, worktree_of = {}, heavy, rest}: Board, filter: string): AgentRow[] {
   const agents = s.agents as Record<string, Agent & {usage?: Usage | null}>;
   const owned: Record<string, TaskRef[]> = {};
   for (const [id, task] of Object.entries(s.tasks as Record<string, KTask>).sort(([, a], [, b]) => Date.parse(b.since) - Date.parse(a.since))) {
@@ -66,7 +68,7 @@ export function agentRows({state: s, findings, worktree_of = {}, heavy}: Board, 
       return {
         id,
         state: a.state ?? 'unknown',
-        waits: heavyWait({heavy}, id, a.state),
+        waits: heavyWait({heavy}, id, a.state) ?? restWord(rest, id),
         stuck: stuckOf(s.episodes?.[id]),
         since: a.since,
         usage: a.usage,
@@ -91,10 +93,10 @@ export function outsideRows({state: s}: Board, filter: string): OutsideRow[] {
 }
 
 /** `head` is whom the row names for `owner` (#1718): the lead of its team. */
-export type TaskRow = {id: string; state: string; owner: string; head: string; blockers: string[]; since: string; title: string; url?: string | null};
+export type TaskRow = {id: string; state: string; owner: string; head: string; blockers: string[]; since: string; title: string; url?: string | null; wait?: TaskWait};
 
 /** A task's states in the order the work goes through them, not by letter. */
-const TASK_ORDER = ['submitted', 'working', 'input-required', ...TERMINAL];
+const TASK_ORDER = ['submitted', 'working', 'waits', 'input-required', ...TERMINAL];
 const workRank = (state: string) => (TASK_ORDER.indexOf(state) + 1 || TASK_ORDER.length + 1) - 1;
 
 /** `task:<project>/<name>`; a task named without a project has none. */
@@ -121,7 +123,10 @@ function everyTask(board: Board): TaskRow[] {
   for (const b of Object.values(s.blockers ?? {})) if (b.task) (blockers[b.task] ??= []).push(b.what);
   return Object.entries(s.tasks as Record<string, KTask>).map(([id, t]) => {
     const owner = ownerOrFinisher(t) ?? '';
-    return {id, state: taskState(t) ?? '', owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url};
+    // A task in work that waits is shown, filtered and sorted as `waits`; what is stored stays `working`.
+    const wait = board.waits?.[id];
+    const stored = taskState(t) ?? '';
+    return {id, state: wait?.holds && stored === 'working' ? 'waits' : stored, owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url, wait};
   });
 }
 
@@ -141,10 +146,13 @@ export function taskChoices(board: Board, view: TaskView): Record<Facet, string[
  * `showAll`: the open ones and those ended in the last 7 days. `matched` counts what the filters
  * leave before that cut, `unfiltered` what the cut leaves with no filter.
  */
-export function taskRows(board: Board, filter: string, showAll: boolean, now: number, view: TaskView = NO_VIEW): {rows: TaskRow[]; matched: number; unfiltered: number} {
-  const isShown = (r: TaskRow) => showAll || !TERMINAL.includes(r.state) || now - Date.parse(r.since) < WEEK_MS;
+export function taskRows(board: Board, filter: string, showAll: boolean, now: number, view: TaskView = NO_VIEW, hasEnded = true): {rows: TaskRow[]; matched: number; unfiltered: number} {
+  // What failed is never folded away: a week's failures stand with the open ones.
+  const isShown = (r: TaskRow) => r.id === view.task || !TERMINAL.includes(r.state)
+    || ((hasEnded || r.state === 'failed') && (showAll || now - Date.parse(r.since) < WEEK_MS));
   const every = everyTask(board);
   const all = every
+    .filter(r => !view.task || r.id === view.task)
     .filter(r => matches(filter, r.id, r.title, r.owner, r.head, r.state))
     // A link kept from before #1718 names the agent itself in `owner`: it still finds that agent's tasks.
     .filter(r => (Object.keys(FACET_OF) as Facet[]).every(f => !view[f].length || view[f].includes(FACET_OF[f](r)) || (f === 'owner' && view[f].includes(r.owner))))

@@ -117,8 +117,9 @@ GitHub.
 Show them this too, as it stands. A worktree or a program that is there before you run setup stays.
 
 ```text
-The fleet cleans up your project by itself. What was here before the fleet
-stays until you say yes. What comes later:
+The fleet cleans up your project by itself. What was here before the fleet,
+or in a project before you connect it, stays until you say yes. What comes
+later:
   - Worktrees with no commit or checkout for 3 days are deleted, ignored files
     (.env) too, once the rest is pushed. Temporary ones and those of ended
     agents go sooner; an agent's uncommitted changes are saved first.
@@ -133,9 +134,11 @@ For you, not to read out: answer their questions about it from these rules.
 
 - What was on the computer before the fleet stays until the person says yes: worktrees, by when they
   were made, and running programs, by when they started. After 3 days one card asks, once, about the
-  old worktrees nobody used; programs are left alone. The rules below are for what comes later. A
-  fleet from before there was this rule does not know what was there before it: there the 3 days hold
-  for every worktree, and `agent-fleet doctor` says "no record of when the fleet started here".
+  old worktrees nobody used; programs are left alone. What was in a project before it was connected
+  counts the same, with a card of its own for each project connected later. The rules below are for
+  what comes later. A fleet from before there was this rule does not know what was there before it:
+  there the 3 days hold for every worktree, and `agent-fleet doctor` says "no record of when the
+  fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
   3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
   program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
@@ -180,7 +183,7 @@ tested and nothing is spent on a test.
 A new fleet may have more to ask than this: where they talk to the coordinator (a chat in T3 Code,
 when T3 Code is open on this computer, or herdr), and services. Then setup starts nothing and prints
 `Show this to the person and ask. Do not answer for them.` Show them all of it, do what it says,
-and run the command it names with the word of each yes added. Never pick for them.
+and run the command it names with the word of each yes and choice added. Never pick for them.
 
 With the coordinator in a chat, the person approves in T3 Code what the new chat asks, right after
 the start: tell them so before you run the command. setup waits for that; if your command is cut
@@ -216,6 +219,11 @@ It installs nothing and signs in nowhere.
 
 Other flags:
 
+- `--merges <ask|visible|leads|never>`: who says yes to merging a change that is ready. `ask`: the
+  person, every time. `visible`: the person for what users see, the agent that leads the work for the
+  rest. `leads`: that agent, always. `never`: the fleet merges nothing, people do. In each the
+  required checks must pass and another agent must have read the change. The person chooses, never
+  you. If they do not choose, pass `--merges ask`.
 - `--port <number>`: when another program has the usual port, 7710. Try `--port 7711`.
 - `--session <name>`: the herdr session (a named group of its windows) to use. For the only fleet
   on this computer, leave it out unless the person has one they want.

@@ -44,8 +44,7 @@ use crate::fleet_config::{self, MuxKind, host_lock_stays_free, host_runs};
 use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
-use crate::program::start::Coordinator;
-use crate::program::start::claude_setup;
+use crate::program::start::{Coordinator, Place, claude_setup, unguarded};
 use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
 use crate::store::Store;
@@ -708,6 +707,11 @@ fn fleet_env() -> Vec<(String, String)> {
 
 /// `agent-fleet <args>` of this instance, as typed into a shell.
 fn command_line(ctx: &Ctx, args: &[&str]) -> Result<String> {
+    typed_command(&ctx.cli.instance, args)
+}
+
+/// [`command_line`] of `instance`.
+pub(in crate::cli) fn typed_command(instance: &str, args: &[&str]) -> Result<String> {
     let mut words = Vec::new();
     let env = fleet_env();
     if !env.is_empty() {
@@ -716,8 +720,8 @@ fn command_line(ctx: &Ctx, args: &[&str]) -> Result<String> {
     }
     let exe = own_program()?;
     words.push(sh_quote(&exe.to_string_lossy()));
-    if ctx.cli.instance != DEFAULT_INSTANCE {
-        words.extend(["--instance".into(), sh_quote(&ctx.cli.instance)]);
+    if instance != DEFAULT_INSTANCE {
+        words.extend(["--instance".into(), sh_quote(instance)]);
     }
     words.extend(args.iter().map(|a| sh_quote(a)));
     Ok(words.join(" "))
@@ -2265,6 +2269,14 @@ async fn coordinator(
     let mut failed = None;
     let (open, place) = to_open(&panes.mux, &session);
     if !panes.running(Role::Coordinator) {
+        // By its command or by a spawn, in place either way.
+        let at = Place {
+            checkout: true,
+            given: true,
+        };
+        if let Some(why) = unguarded(program, Some(crate::event::Level::RootCoordinator), at) {
+            say(note(why));
+        }
         if matches!(how, Some(Coordinator::PromptFile)) && lean::root_would_ask_trust(&folder) {
             // With no herdr pane the host starts it, and it opens none that would ask.
             if socket.is_none() {
@@ -2733,6 +2745,7 @@ async fn steps(
             Err(e) => e,
         });
     }
+    crate::connected::mend(&ctx.cli.instance, &ctx.paths.dir)?;
     std::fs::create_dir_all(&ctx.paths.dir)
         .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
     journal.begin()?;

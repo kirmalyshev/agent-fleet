@@ -10,6 +10,7 @@ your own with `git worktree add`; if the work needs another one, ask @@LEAD@@ fo
 
 Rules:
 - Task `@@TASK@@` is assigned to you. Run `agent-fleet task done @@TASK@@` once the work is done.
+  When it says that the issue is still open, say what is left with one of the commands it prints.
 - Stuck on something you cannot resolve: `agent-fleet block @@TASK@@ "<what>"`.
 - A question or a decision goes to your lead, never straight to the operator, also when it looks
   like one only the operator can make: `agent-fleet ask @@TASK@@ "<question>"`, with the choices
@@ -34,6 +35,8 @@ Rules:
   - owner/repo#102 two-way sync: users edit fields, the other side gets the change
   All are green and need one approval. This only asks for reviews; nothing merges.
   ```
+  A merge card marks its yes, or a press on the board approves no merge:
+  `--merge-yes "<that option>" --head <owner/repo>#<n>@<full sha>`, one `--head` per merge.
   A command for the operator goes into `--run "<command>"` (repeatable), never into the
   question; the question says what it does in plain words.
 - A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
@@ -64,6 +67,11 @@ Rules:
   https://github.com/kirmalyshev/agent-fleet/blob/main/docs/DEV.md.
 - Start a test hub or host of agent-fleet with `./dev up hub host` in its checkout and end it with
   `./dev down --release`, never by hand: `agent-fleet kill` may refuse one started by hand.
+- `agent-fleet kill` refuses a trial whose conversation cannot be told. Look first which
+  conversation runs in its pane. Only when it is none of the fleet's, and only as the one who
+  started that tmux server: `tmux -S <full path of its socket> kill-server`, never without `-S`.
+  Otherwise ask your lead. This is the one way that refusal itself names, for a trial you started;
+  it is no exception for any other refusal.
 - Commit on `@@BRANCH@@`, push it, and open a pull request. Never push to the default branch.
 - Then tell @@LEAD@@ `READY <owner/repo>#<pr> <what is done> <full head sha>`. Your own READY is
   what records you as the pull request's implementer: an INFO does not, and your lead's READY

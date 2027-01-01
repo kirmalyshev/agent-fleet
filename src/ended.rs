@@ -97,6 +97,14 @@ fn same_name(mine: &BTreeMap<String, String>, other: &BTreeMap<String, String>) 
         || (both("TMUX_PANE") && server(mine) == server(other))
 }
 
+/// Whether a process with the environment `env` was started in the herdr pane `pane` of `session`.
+/// It keeps that variable for life, also once its pane was moved or closed.
+pub(crate) fn of_herdr_pane(env: &[u8], pane: &str, session: &str) -> bool {
+    let pane = [("HERDR_PANE_ID", pane), ("HERDR_SESSION", session)];
+    let pane = pane.map(|(k, v)| (k.to_string(), v.to_string()));
+    same_name(&pane.into(), &marks(|k| var(env, k)))
+}
+
 /// Whether the process of `live` carries the marks of `held`'s. What cannot be read does not.
 fn carries(held: &Held, live: &Live) -> bool {
     platform::environ(live.pid).is_some_and(|env| same_name(&held.marks, &marks(|k| var(&env, k))))
@@ -115,6 +123,32 @@ pub(crate) struct Other {
 impl Other {
     fn name(&self) -> &str {
         self.live.job.as_deref().unwrap_or(&self.live.session)
+    }
+
+    /// What it is and since when, so that the next one is known by the log (#3163). Its program
+    /// alone of its command line: a prompt may stand there.
+    fn told(&self) -> String {
+        let pid = self.live.pid;
+        let program = platform::program_path(pid);
+        let program = program.as_deref().and_then(Path::file_name);
+        let started = platform::started_exact(pid);
+        let parent = platform::processes().get(&pid).map(|p| p.ppid);
+        format!(
+            "session {} {} (process {pid}, {}, started {}, parent {}{})",
+            self.name(),
+            match (self.stranger, self.moved) {
+                (true, _) => "writes under the old coordinator's name",
+                (_, true) => "is the old coordinator, moved to the background",
+                _ => "holds the old coordinator's conversation",
+            },
+            program.map_or("program unknown".into(), |p| p.to_string_lossy()),
+            started.map_or("?".into(), |t| t.format("%H:%M:%S UTC").to_string()),
+            parent.map_or("?".into(), |p| p.to_string()),
+            match self.live.job {
+                Some(_) => ", a background job",
+                None => "",
+            },
+        )
     }
 }
 
@@ -202,6 +236,18 @@ fn held_under(shell: u32, procs: &HashMap<u32, platform::Proc>) -> Result<Option
         }
     }
     Ok(None)
+}
+
+/// What still holds a conversation, for a person and for the log.
+pub(crate) fn what_runs(answer: &Answer) -> String {
+    let Answer::Still { pane, elsewhere } = answer else {
+        return "nothing of the old session runs".into();
+    };
+    let mut all: Vec<String> = elsewhere.iter().map(Other::told).collect();
+    if *pane {
+        all.push("the old session is still in its pane".into());
+    }
+    all.join("; ")
 }
 
 /// Whether the conversation of `held` runs outside its pane now; `Err` when that is not known.

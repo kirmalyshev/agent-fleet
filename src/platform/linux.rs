@@ -103,6 +103,10 @@ fn booted() -> Option<i64> {
     parse_btime(&text("/proc/stat")?)
 }
 
+pub fn booted_at() -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(booted()?, 0)
+}
+
 fn boot_id() -> Option<String> {
     let id = text("/proc/sys/kernel/random/boot_id")?.trim().to_string();
     (!id.is_empty()).then_some(id)
@@ -210,6 +214,20 @@ pub fn memory_pressed() -> bool {
     false
 }
 
+pub fn memory_word() -> super::MemoryWord {
+    text("/proc/pressure/memory")
+        .and_then(|s| super::procfs::parse_waiting(&s))
+        .map_or(super::MemoryWord::Silent, super::MemoryWord::Waiting)
+}
+
+pub fn memory_held(pid: u32) -> Option<u64> {
+    Some(super::procfs::parse_held(&of(pid, "status")?))
+}
+
+pub fn program_name(_: u32) -> Option<String> {
+    None
+}
+
 pub fn full_swap_is_a_shortage() -> bool {
     true
 }
@@ -241,6 +259,14 @@ pub fn hides_environments() -> bool {
 /// Asked only where environments are hidden.
 pub fn has_terminal(_: u32) -> Option<bool> {
     None
+}
+
+/// Whether `pid` has a controlling terminal, as `stat` says.
+pub fn on_terminal(pid: u32) -> Option<bool> {
+    // The name, in brackets, may hold anything: the fields count from its end.
+    let stat = of(pid, "stat")?;
+    let tty = stat.rsplit_once(')')?.1.split_whitespace().nth(4)?;
+    Some(tty != "0")
 }
 
 /// Asked only where environments are hidden.

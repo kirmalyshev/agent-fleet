@@ -43,7 +43,7 @@ use crate::git::text as git;
 use crate::lean::*;
 use crate::program::Program;
 use crate::program::screen::*;
-use crate::program::start::{At, Setup, claude_setup, setup_of};
+use crate::program::start::{At, Place, Setup, claude_setup, setup_of, unguarded};
 use crate::rejects::*;
 use crate::retire::retire_in;
 
@@ -126,6 +126,34 @@ struct Done {
     worktree: String,
     /// The branch the fresh tree was made on, when not the requested one (#1155).
     branch: Option<String>,
+    /// What is to be said of a start that the guard does not reach.
+    unguarded: Option<String>,
+}
+
+/// Whether `tree` is a checkout of its own, no linked worktree.
+pub(crate) fn is_checkout(tree: &str) -> bool {
+    Path::new(tree).join(".git").is_dir()
+}
+
+/// Said in the host's log, and to who started it unless their own command did
+/// (`cli::spawns`): a host's own handoff has no command, and another machine does not know that
+/// this one runs its agents in T3 Code.
+async fn say_unguarded(host: &Host, sp: &Spawn, why: &str) {
+    let r = &sp.request;
+    eprintln!("agent-fleet host: spawn {}: {why}", r.name);
+    let here = format!("agent:{}/", host.cfg.host);
+    let by_hand = !sp.by.starts_with("host:");
+    if by_hand && (host.cfg.mux.has_shell() || sp.by.starts_with(&here)) {
+        return;
+    }
+    let to = match (is_agent_id(&sp.by), &r.lead) {
+        (true, _) => sp.by.clone(),
+        (false, Some(lead)) => lead.clone(),
+        (false, None) => COORDINATOR.into(),
+    };
+    let about = format!("unguarded:{}", r.agent);
+    let text = format!("{} on {}: {why}", r.name, host.cfg.host);
+    host.tell_ref(to, "INFO", &about, text).await;
 }
 
 async fn worktree_create(
@@ -545,7 +573,10 @@ async fn run_spawn(
     check_wire_fields(&checkout, r).await?;
     let mut grok_program = None;
     if prof.kind == "grok" {
-        grok::admit(&prof.args, r.in_place).with_context(|| format!("profile {:?}", r.profile))?;
+        // A handoff may name a checkout as its tree and say nothing of it.
+        let named = r.worktree.as_deref().is_some_and(is_checkout);
+        grok::admit(&prof.args, r.in_place || named)
+            .with_context(|| format!("profile {:?}", r.profile))?;
         if !host.cfg.mux.has_shell() {
             bail!("grok needs a pane with a shell, for the agent's own HOME");
         }
@@ -1053,6 +1084,7 @@ async fn run_spawn(
             level: r.level,
             scratch: scratch.as_deref(),
             args: &prof.args,
+            given: shell,
         })?;
         prof.args.extend(more);
     }
@@ -1073,6 +1105,43 @@ async fn run_spawn(
         }
         _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
+    // Last, with every argument it will have: nothing is typed any more but the start. The file
+    // that answers is the one the pane starts, and it is asked with the variables it starts with.
+    let pane = made.pane.as_deref().unwrap_or_default();
+    let (env, unset) = (&prof.env, &prof.unset_env);
+    let mut program = crate::program::start::found(&prof.kind, env, None);
+    let proof = Program::of(&prof.kind).and_then(|p| Some((p.process, p.start.proof?.env)));
+    let checked = match (&grok_program, proof, &program) {
+        (Some(file), ..) => Some((crate::kill::GROK, file, &[][..])),
+        (None, Some((word, vars)), Some(file)) if shell => Some((word, file, vars)),
+        _ => None,
+    };
+    let checked = match checked {
+        None => None,
+        Some((word, file, vars)) => Some(Checked {
+            word,
+            file: file.clone(),
+            bin: crate::tmpdir::bin(&r.agent)
+                .with_context(|| format!("{word}: no folder for its link"))?,
+            vars,
+        }),
+    };
+    let mut told = None;
+    if let Some(c) = &checked {
+        told = Some(c.first(&host.cfg.mux, pane, &r.name).await?);
+        program = Some(c.link());
+    }
+    let more = crate::program::start::proved(
+        &prof.kind,
+        program,
+        told.clone(),
+        &prof.args,
+        &wt,
+        env,
+        unset,
+    )
+    .await?;
+    prof.args.extend(more);
     let pane = made.pane.as_deref().unwrap_or_default();
     // A coordinator or a lead (#1538), whichever brief file it was rendered from.
     let brief = match r.level {
@@ -1140,7 +1209,16 @@ async fn run_spawn(
     let _briefing = host.briefing(pane);
     let mut tries = 0;
     let started = Utc::now();
+    let mut again = false;
     let sent = loop {
+        // A line was typed since: the shell tells anew what this start meets.
+        if again
+            && let Some(c) = &checked
+            && Some(c.told(&host.cfg.mux, pane, &r.name).await?) != told
+        {
+            bail!("the pane's shell changed between two starts, so it is not started again");
+        }
+        again = true;
         agent_start(host, &r.name, &prof, pane).await?;
         host.program_started(&r.agent);
         // #2237: a command the shell dropped, or a program that ended at once.
@@ -1210,6 +1288,14 @@ async fn run_spawn(
     }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
+        unguarded: unguarded(
+            &prof.kind,
+            r.level,
+            Place {
+                checkout: is_checkout(&answer_wt),
+                given: shell,
+            },
+        ),
         worktree: answer_wt,
         branch: other_branch,
     })
@@ -2300,6 +2386,9 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 None => false,
             };
             finish_up(host, sp, landed).await;
+            if let Some(why) = &done.unguarded {
+                say_unguarded(host, sp, why).await;
+            }
         }
         Err(err) => {
             undo(host, r, &made).await;
@@ -2339,14 +2428,12 @@ fn may_run_on(why: &str) -> String {
     )
 }
 
-/// Why the pane of `old`, which somebody opened by hand, is not to be closed for what may stand in
-/// its prompt line (#3075). An agent in a turn or with a shell in the background is no reason: it
-/// handed itself over. One the log has as down may still sit in its pane, by a program not known.
-/// ponytail: a person's own pane only; every other one is #3085.
+/// Why the pane of `old` is not to be closed for what may stand in its prompt line (#3075, #3085).
+/// An agent in a turn or with a shell in the background is no reason: it handed itself over. One
+/// the log has as down may still sit in its pane, by a program not known. A program whose prompt
+/// line the fleet cannot read at all keeps only a pane somebody opened by hand: the fleet's own
+/// would never close.
 async fn unsent(host: &Host, state: &State, old: &Spawn) -> Option<&'static str> {
-    if !old.adopted {
-        return None;
-    }
     let up = state.agents.get(&old.request.agent);
     let landed = || old.result().and_then(|r| r.pane.as_deref());
     let pane = up.and_then(|a| a.pane.as_deref()).or_else(landed)?;
@@ -2354,11 +2441,14 @@ async fn unsent(host: &Host, state: &State, old: &Spawn) -> Option<&'static str>
         return None;
     }
     let kind = up.and_then(|a| a.kind.as_deref());
+    if !old.adopted && kind.is_some_and(|k| !crate::program::screen::box_reader(k)) {
+        return None;
+    }
     crate::retire::unsent_in(&host.cfg.mux, kind, pane).await
 }
 
 /// What a handoff's report says when the old pane was not closed: a forced handover held back at
-/// the close (#2506), or a person's own pane with a draft in it (#3075).
+/// the close (#2506), or a pane that may hold a draft (#3075, #3085).
 fn held_open(old: &str, why: &str) -> String {
     format!(
         " The old agent's pane was left open: {why}. Once nothing in it is wanted, \
@@ -2374,8 +2464,10 @@ fn not_proved(why: &str) -> String {
 /// How long a kept pane waits before its end is asked about again.
 const KEPT_AGAIN: Duration = Duration::from_secs(300);
 
-/// Closes each pane a handoff left up whose session is proved ended by now. Which those are is
-/// kept in this process alone: after a restart the old pane stays until `retire --pane-only`.
+/// Closes each pane a handoff left up whose session is proved ended, and whose prompt line holds
+/// nothing unsent, by now. Which those are is kept in this process alone: after a restart
+/// [`Host::handoffs_left`] asks once more of an old agent that is still up, else the pane stays
+/// until `retire --pane-only`.
 pub(crate) async fn close_kept(host: &Host, state: &State) {
     let due: Vec<String> = host
         .kept_panes
@@ -2655,6 +2747,8 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
         let mut left_open = false;
         // Why a session of the old agent may run on, outside its pane.
         let mut still = None;
+        // The fleet's own pane stays for what its prompt line may hold: asked again later.
+        let mut drafted = false;
         // Why a plain agent's old session was closed without proof that nothing of it runs on.
         let mut unproved = None;
         let old_agent = view
@@ -2707,6 +2801,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     {
                         eprintln!("agent-fleet host: {old_agent}'s pane stays open: {why}");
                         held_back = Some(why.into());
+                        drafted = !old.adopted;
                     }
                     // What the program moved out of the old pane goes first: closing the pane
                     // does not end it, and it would go on beside the replacement.
@@ -2737,6 +2832,18 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     {
                         eprintln!("agent-fleet host: {old_agent}'s pane stays open: {why}");
                         held_back = Some(why.into());
+                        drafted = !old.adopted;
+                    }
+                    // A forced handover keeps none: `close_kept` does not ask what it asks.
+                    if drafted
+                        && !forced
+                        && let Some(v) = &view
+                        && let Some((id, _)) = v.state.spawn_entry_of(&r.agent)
+                    {
+                        host.kept_panes.lock().unwrap().insert(id.into(), None);
+                        held_back = held_back.map(|why| {
+                            format!("{why}. The host closes it once that line is empty")
+                        });
                     }
                     for _ in 0..3 {
                         if still.is_some() || held_back.is_some() {
@@ -3304,27 +3411,7 @@ async fn grok_prepare(
     )
     .await
     .context("grok HOME export")?;
-    // The pane has a `PATH` of its own: it must start the file that was checked, not the first
-    // `grok` it finds.
-    let bin = scratch.join("bin");
-    let link = bin.join(crate::kill::GROK);
-    std::fs::create_dir_all(&bin).context("grok: make the agent's bin")?;
-    if let Err(e) = std::fs::remove_file(&link)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e).context("grok: replace the link");
-    }
-    std::os::unix::fs::symlink(program, &link).context("grok: link the checked program")?;
-    pane_run_confirmed(
-        &host.cfg.mux,
-        pane,
-        &r.name,
-        "grok PATH export",
-        &path_first_line(&bin),
-        &resolves_guard(crate::kill::GROK, &link),
-    )
-    .await
-    .context("grok PATH export")
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3791,6 +3878,11 @@ pub(crate) mod tests {
         script: Mutex<BTreeMap<String, Vec<Value>>>,
         /// Runs on each call's method before the reply: a test's way to change the log mid-spawn.
         on_call: OnCall,
+        /// The setup lines typed so far, after what the pane's start-up files did: the shell that
+        /// tells what a start meets has run them.
+        shell: Mutex<Vec<String>>,
+        /// What the pane's shell runs at each prompt.
+        at_prompt: Mutex<String>,
     }
 
     type OnCall = Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>;
@@ -3813,6 +3905,9 @@ pub(crate) mod tests {
                     if let Some(f) = f.on_call.lock().unwrap().as_ref() {
                         f(&m);
                     }
+                    if let Some(text) = req["params"]["text"].as_str() {
+                        f.typed(text);
+                    }
                     let reply = {
                         let mut sc = f.script.lock().unwrap();
                         // A ready claude input box: a spawn's screen reads show it unless scripted.
@@ -3820,6 +3915,17 @@ pub(crate) mod tests {
                             json!({"result": {"type": "pane_read", "read": {"text": READY_BOX}}});
                         // herdr names a shell for every live pane; pid 1 holds no session.
                         let shell = json!({"result": {"process_info": {"shell_pid": 1}}});
+                        // A styled read draws the box's suggestion dim, so it is no draft.
+                        let styled = req["params"]["format"] == "ansi";
+                        let blank = match styled {
+                            true => {
+                                let dim = READY_BOX
+                                    .replace("Try \"", "\x1b[2mTry \"")
+                                    .replace("?\"", "?\"\x1b[0m");
+                                json!({"result": {"type": "pane_read", "read": {"text": dim}}})
+                            }
+                            false => blank,
+                        };
                         let q = sc.entry(m.clone()).or_insert_with(|| {
                             vec![if m == "pane.read" || m == "agent.read" {
                                 blank
@@ -3843,6 +3949,25 @@ pub(crate) mod tests {
                 });
             }
         }
+        fn typed(&self, text: &str) {
+            let mut shell = self.shell.lock().unwrap();
+            if ["export ", "unset ", "set +x"]
+                .iter()
+                .any(|s| text.starts_with(s))
+            {
+                shell.push(text.into());
+            }
+            if !text.contains("-told") {
+                return;
+            }
+            let late = self.at_prompt.lock().unwrap();
+            let lines = format!("{}\n{late}\n{text}\n", shell.join("\n"));
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", &lines]).env_remove("CODEX_HOME");
+            sh.env("HOME", crate::tmpdir::base().unwrap());
+            sh.output().unwrap();
+        }
+
         pub(crate) fn on(&self, f: impl Fn(&str) + Send + Sync + 'static) {
             *self.on_call.lock().unwrap() = Some(Box::new(f));
         }
@@ -4137,6 +4262,24 @@ profile = "devin"
         let (s, r, task) = earlier_orphan_state(3600);
         assert!(!handoff_transferable(&s, &r, &task, "host:h"));
         assert!(handoff_moves(&s, &r).tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_briefs_title_from_the_log_is_cleaned_and_cut() {
+        let (_, r, _) = earlier_orphan_state(3600);
+        let own = title_task_id(&r.repo, &r.name);
+        let long = format!("a\u{202e}b{}", "x".repeat(300));
+        let mut s = State::default();
+        let task = crate::state::task_for_test(
+            "r",
+            &long,
+            crate::event::TaskState::Working,
+            Some(r.agent.clone()),
+            Utc::now(),
+        );
+        s.tasks.insert(own, task);
+        let got = task_title(&s, &spawn_of(r)).await;
+        assert_eq!(got, format!("ab{}", "x".repeat(198)));
     }
 
     /// #722: a `--title` agent has no issue to read a title from; its handoff's brief takes the
@@ -5614,6 +5757,18 @@ profile = "devin"
         [asked, answered]
     }
 
+    /// The replaced agent, up in its pane: its program says how its prompt line is read.
+    fn up_claude(agent: &str) -> Event {
+        let up = Known::AgentUp(AgentUp {
+            agent: agent.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w9:p1".into()),
+        });
+        Envelope::new(host_actor(), "p", up).into_event()
+    }
+
     fn task_assign(agent: &str, task: &str) -> Envelope<Known> {
         Envelope::new(
             Actor {
@@ -6836,28 +6991,6 @@ profile = "devin"
         );
     }
 
-    /// The pane's line and its proof, run by a shell: another `grok` in front fails the guard.
-    #[test]
-    fn the_pane_is_proven_to_start_the_checked_grok() {
-        let d = tempfile::tempdir().unwrap();
-        let (bin, other) = (d.path().join("a bin"), d.path().join("other"));
-        for dir in [&bin, &other] {
-            std::fs::create_dir_all(dir).unwrap();
-            crate::write_script(&dir.join("grok"), "#!/bin/sh\n");
-        }
-        let run = |setup: String| {
-            let guard = resolves_guard("grok", &bin.join("grok"));
-            let out = std::process::Command::new("/bin/sh")
-                .args(["-c", &format!("{setup}; echo $((0{guard}))")])
-                .env("PATH", format!("{}:/usr/bin:/bin", other.display()))
-                .output()
-                .unwrap();
-            out.status.success()
-        };
-        assert!(run(path_first_line(&bin)));
-        assert!(!run(":".to_string()), "the other program is still first");
-    }
-
     /// The signed-out screen of Grok Build 2.0.25 (`tmux capture-pane`), art left out.
     #[tokio::test]
     async fn a_guarded_grok_starts_asking_and_a_signed_out_one_gets_no_key() {
@@ -7140,6 +7273,7 @@ profile = "devin"
         s.blockers.insert(
             "b1".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("task:p/1".into()),
                 what: "waits on purpose".into(),
                 owner: None,
@@ -7383,6 +7517,9 @@ profile = "devin"
             std::fs::create_dir_all(&bin).unwrap();
             crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
         }
+        if kind == "codex" {
+            crate::program::codex_stand_in(None);
+        }
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         // Only claude needs its browser tools left on here (its browser-off args read a config
@@ -7554,16 +7691,226 @@ profile = "devin"
         }
     }
 
+    /// A spawn of codex in a worktree that holds `config` as the repository's, under `more` of
+    /// its profile: how it ended, and whether the program was started.
+    async fn guarded_codex(config: &str, more: &str) -> (Option<String>, bool) {
+        codex_after("", "", config, more).await
+    }
+
+    /// The same in a pane whose start-up files ran `startup` and which runs `at_prompt` at each
+    /// prompt.
+    async fn codex_after(
+        startup: &str,
+        at_prompt: &str,
+        config: &str,
+        more: &str,
+    ) -> (Option<String>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml_path = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml_path).unwrap();
+        let codex = "[profiles.codex]\nkind = \"codex\"\nprefix = \"cx-\"\n";
+        std::fs::write(&toml_path, format!("{body}\n{codex}{more}\n")).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir_all(wt.join(".codex")).unwrap();
+        std::fs::write(wt.join(".codex/config.toml"), config).unwrap();
+        let made = [("worktree.create", vec![created(wt.to_str().unwrap())])];
+        let (host, stub) = run(dir.path(), &made).await;
+        stub.shell.lock().unwrap().push(startup.into());
+        *stub.at_prompt.lock().unwrap() = at_prompt.into();
+        let mut r = req(None);
+        r.profile = "codex".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let error = result(&host).unwrap().error;
+        let calls = stub.calls.lock().unwrap();
+        (error, calls.iter().any(|(m, _)| m == "agent.start"))
+    }
+
+    /// Every program but grok may be the coordinator by a spawn in place; where the guard does not
+    /// reach, who asked is told once: by their own command, or by the host for its handoff.
+    #[tokio::test]
+    async fn a_spawn_takes_every_program_as_the_coordinator_and_says_who_has_no_guard() {
+        for (kind, by, told) in [
+            ("devin", "host:h", true),
+            ("agy", "host:h", true),
+            ("opencode", "host:h", true),
+            ("omp", "host:h", true),
+            ("omp", "human:me", false),
+            ("codex", "host:h", false),
+        ] {
+            crate::program::codex_stand_in(None);
+            let bin = crate::tmpdir::base().unwrap().join("bin");
+            crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml_path = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml_path).unwrap();
+            let profile = format!("[profiles.other]\nkind = \"{kind}\"\nprefix = \"o-\"\n");
+            std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
+            let made = vec![ws_created("unused")];
+            let (host, _stub) = run(dir.path(), &[("workspace.create", made)]).await;
+            let mut r = req(None);
+            r.profile = "other".into();
+            r.name = "coordinator".into();
+            r.agent = "agent:h/s/coordinator".into();
+            r.level = Some(Level::RootCoordinator);
+            r.lead = None;
+            r.in_place = true;
+            let mut sp = spawn_of(r);
+            sp.by = by.into();
+            execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+            let done = result(&host).unwrap();
+            assert!(done.ok, "{kind}: {done:?}");
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let said: Vec<&MsgSent> = all
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::MsgSent(m)) if m.reference.starts_with("unguarded:") => {
+                        Some(m)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(said.len(), usize::from(told), "{kind} by {by}: {said:?}");
+            assert!(said.iter().all(|m| m.text.contains(kind)), "{said:?}");
+        }
+    }
+
+    /// Its guard is a file in its tree, and a person's checkout gets none: by no way does it work
+    /// there, and nothing is opened or written.
+    #[tokio::test]
+    async fn grok_never_works_in_a_checkout() {
+        for (in_place, handed) in [(true, false), (true, true), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml_path = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml_path).unwrap();
+            let profile = "[profiles.other]\nkind = \"grok\"\nprefix = \"o-\"\n";
+            std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
+            let (host, stub) = run(dir.path(), &[]).await;
+            let mut r = req(handed.then(|| co.display().to_string()));
+            r.profile = "other".into();
+            r.level = Some(Level::RootCoordinator);
+            r.in_place = in_place;
+            r.replaces = handed.then(|| "agent:h/s/dv-7".into());
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            let why = result(&host).unwrap().error.unwrap();
+            assert!(why.contains("grok cannot work in place"), "{why}");
+            assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+            assert!(!co.join(".grok").exists());
+        }
+    }
+
+    /// It would skip the guard and run on: it is not started, and the spawn says why.
+    #[tokio::test]
+    async fn a_codex_that_would_skip_the_guard_is_not_started() {
+        let no = "does not run the fleet's guard";
+        crate::program::codex_stand_in(None);
+        assert_eq!(guarded_codex("", "").await, (None, true));
+        // The folder is trusted for the run, so the repository's own config counts.
+        let (e, started) = guarded_codex("[features]\nhooks = false\n", "").await;
+        assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
+        // The codex on the profile's PATH is the one that starts, so it is the one asked.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let old = "#!/bin/sh\n[ $1 = --help ] && echo ' --no-daemon' && exit\nread a; read b; read c\n\
+                   echo '{\"id\":2,\"result\":{\"data\":[]}}'\n";
+        crate::write_script(&elsewhere.path().join("codex"), old);
+        let path = format!("env = {{ PATH = {:?} }}", elsewhere.path());
+        let (e, started) = guarded_codex("", &path).await;
+        assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
+        let none = "#!/bin/sh\n[ $1 = --version ] && echo codex-cli 0.155.0\n";
+        crate::write_script(&elsewhere.path().join("codex"), none);
+        let (e, started) = guarded_codex("", &path).await;
+        assert!(!started && e.as_ref().unwrap().contains("0.155.0"), "{e:?}");
+        let (e, started) = guarded_codex("", "args = [\"--profile\", \"work\"]").await;
+        assert!(
+            !started && e.as_ref().unwrap().contains("--profile"),
+            "{e:?}"
+        );
+    }
+
+    fn key_file(file: &Path, value: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(file, value).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// The config that is asked is the one that starts: the pane's shell says which, not the host.
+    #[tokio::test]
+    async fn codex_is_asked_with_the_config_of_its_panes_shell() {
+        crate::program::codex_stand_in(None);
+        let d = tempfile::tempdir().unwrap();
+        let (off, on) = (d.path().join("off"), d.path().join("o n"));
+        for (home, hooks) in [(&off, false), (&on, true)] {
+            std::fs::create_dir(home).unwrap();
+            let config = format!("[features]\nhooks = {hooks}\n");
+            std::fs::write(home.join("config.toml"), config).unwrap();
+        }
+        let no = "does not run the fleet's guard";
+        for (home, starts) in [(&off, false), (&on, true)] {
+            let home = home.display().to_string();
+            let set = format!("export CODEX_HOME='{home}'");
+            let key = d.path().join("key");
+            key_file(&key, &home);
+            let by_file = format!("env_file = {{ CODEX_HOME = {key:?} }}");
+            let by_profile = format!("env = {{ CODEX_HOME = {home:?} }}");
+            for (startup, more) in [(&*set, ""), ("", &*by_file), ("", &*by_profile)] {
+                let (e, started) = codex_after(startup, "", "", more).await;
+                assert_eq!(started, starts, "{startup}{more}: {e:?}");
+                assert!(
+                    starts || e.as_ref().is_some_and(|e| e.contains(no)),
+                    "{more}: {e:?}"
+                );
+            }
+        }
+        // Set, but no program gets it.
+        let here = format!("CODEX_HOME='{}'", off.display());
+        assert_eq!(codex_after(&here, "", "", "").await, (None, true));
+    }
+
+    /// What the shell sets or takes out at each prompt stands above what the profile sets.
+    #[tokio::test]
+    async fn a_config_picked_at_each_prompt_is_asked_whatever_the_profile_says() {
+        crate::program::codex_stand_in(None);
+        let d = tempfile::tempdir().unwrap();
+        let usual = crate::tmpdir::base().unwrap().join(".codex");
+        let (off, on) = (d.path().join("off"), d.path().join("on"));
+        for (home, hooks) in [(&off, false), (&on, true), (&usual, false)] {
+            std::fs::create_dir_all(home).unwrap();
+            let config = format!("[features]\nhooks = {hooks}\n");
+            std::fs::write(home.join("config.toml"), config).unwrap();
+        }
+        let set = |home: &Path| format!("export CODEX_HOME='{}'", home.display());
+        let key = d.path().join("key");
+        for (late, profiles, starts) in [
+            (set(&off), &on, false),
+            (set(&on), &off, true),
+            ("unset CODEX_HOME".into(), &on, false),
+        ] {
+            key_file(&key, &profiles.display().to_string());
+            for more in [
+                format!("env = {{ CODEX_HOME = {profiles:?} }}"),
+                format!("env_file = {{ CODEX_HOME = {key:?} }}"),
+            ] {
+                let (e, started) = codex_after("", &late, "", &more).await;
+                assert_eq!(started, starts, "{late} {more}: {e:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_codex_start_trusts_its_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
+        crate::program::codex_stand_in(None);
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         std::fs::write(
             &toml_path,
             format!(
-                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--x\"]\nprefix = \"cx-\"\n"
+                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--search\"]\nprefix = \"cx-\"\n"
             ),
         )
         .unwrap();
@@ -7595,7 +7942,7 @@ profile = "devin"
             .clone();
         assert_eq!(start["kind"], "codex");
         let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
-        assert_eq!(args[..2], ["--x", "-c"]);
+        assert_eq!(args[..2], ["--search", "-c"]);
         let v: toml::Table = toml::from_str(&args[2]).unwrap();
         // As given and as codex's cwd sees it: a symlinked path (macOS /var, /tmp) is keyed by both.
         let real = std::fs::canonicalize(&real_dir).unwrap();
@@ -7609,6 +7956,10 @@ profile = "devin"
         }
         // An outdated codex asks to update before its prompt: the brief would wait on it.
         assert_eq!(args[3..5], ["-c", "check_for_update_on_startup=false"]);
+        // The fleet's guard, for this run only.
+        for (i, start) in crate::program::CODEX_GUARD.iter().enumerate() {
+            assert!(args[6 + 2 * i].starts_with(start), "{args:?}");
+        }
     }
 
     #[tokio::test]
@@ -8013,6 +8364,10 @@ profile = "devin"
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
         let mut state = State::default();
+        // Up in the log the close is decided by, not in the state the start is run from.
+        let up = up_claude("agent:h/s/dv-7");
+        write_replayed(&host, &up).await;
+        host.replica.lock().unwrap().append(&up).unwrap();
         for e in spawned_old("agent:h/s/dv-7") {
             write_replayed(&host, &e).await;
             state.apply(&e);
@@ -8374,7 +8729,8 @@ profile = "devin"
         r.replaces = Some(old.into());
         r.name = "dv-7-2".into();
         r.agent = "agent:h/s/dv-7-2".into();
-        let old_spawn = spawned_old(old);
+        let [spawned, spawn_ok] = spawned_old(old);
+        let old_spawn = [spawned, spawn_ok, up_claude(old)];
         let asked =
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
         let answered = replacement_answered(&asked, &r);
@@ -8443,7 +8799,7 @@ profile = "devin"
                 let up = crate::event::AgentUp {
                     agent: agent.into(),
                     host: "h".into(),
-                    kind: None,
+                    kind: Some("claude".into()),
                     state: crate::event::AgentState::Idle,
                     pane: None,
                 };
@@ -8493,10 +8849,11 @@ profile = "devin"
         }
     }
 
-    /// #3075: the pane somebody opened by hand is not closed over a draft, nor where none can be
-    /// ruled out, and no later pass closes it either. A spawned agent's closes as before.
+    /// #3075, #3085: a handoff closes no pane over a draft, nor where none can be ruled out. The
+    /// pane somebody opened by hand then stays until it is retired; a spawned agent's is closed by
+    /// a later pass, once its prompt line is empty.
     #[tokio::test]
-    async fn a_taken_in_agents_pane_stays_open_over_an_unsent_draft() {
+    async fn a_handoff_leaves_the_old_pane_open_over_an_unsent_draft() {
         let rule = "─".repeat(20);
         let screen = |typed: &str| pane_read(&format!("{rule}\n❯ {typed}\n{rule}\n"));
         let draft = || screen("half a sentence");
@@ -8516,9 +8873,25 @@ profile = "devin"
             // The log has it down while its pane lives: by a program nobody can name.
             ("down", draft(), unread),
             ("down and gone", gone(), None),
-            ("spawned", draft(), None),
+            ("spawned", draft(), unsent),
+            ("spawned", err("internal"), unread),
+            ("spawned", screen(""), None),
+            // What the program offers in an empty prompt line, drawn dim.
+            (
+                "spawned",
+                screen("\x1b[2mTry \"fix the tests\"\x1b[0m"),
+                None,
+            ),
+            // A program whose prompt line the fleet cannot read: only a person's own pane stays.
+            ("spawned grok", draft(), None),
+            ("taken in grok", draft(), unread),
         ] {
-            let adopted = case != "spawned";
+            let adopted = !case.starts_with("spawned");
+            let kind = if case.ends_with("grok") {
+                "grok"
+            } else {
+                "claude"
+            };
             let dir = tempfile::tempdir().unwrap();
             let got = match case {
                 "down and gone" => gone(),
@@ -8538,7 +8911,7 @@ profile = "devin"
                 Known::AgentUp(AgentUp {
                     agent: agent.into(),
                     host: "h".into(),
-                    kind: Some("claude".into()),
+                    kind: Some(kind.into()),
                     // It ran `handoff` itself, so it is in a turn.
                     state: AgentState::Working,
                     pane: Some(pane.into()),
@@ -8625,9 +8998,13 @@ profile = "devin"
             let closed = || called_for("pane.close");
             let to_close = why.is_none() && case != "down and gone";
             assert_eq!(closed(), to_close, "{case} {why:?}: {:?}", stub.calls());
-            assert_eq!(called_for("agent.read"), adopted, "{case}");
+            assert_eq!(called_for("agent.read"), case != "spawned grok", "{case}");
             // The workspace is the fleet's only where the fleet made it.
-            assert_eq!(called_for("workspace.close"), !adopted, "{case}");
+            assert_eq!(
+                called_for("workspace.close"),
+                to_close && !adopted,
+                "{case}"
+            );
             let logged = host.replica.lock().unwrap().all().unwrap();
             let said: Vec<&str> = (logged.iter())
                 .filter_map(|e| match &e.body {
@@ -8640,17 +9017,39 @@ profile = "devin"
                 continue;
             };
             let way = format!("agent-fleet retire {called} --pane-only");
-            let told = |t: &&str| t.contains(why) && t.contains(&way);
+            let told = |t: &&str| {
+                t.contains(why)
+                    && t.contains(&way)
+                    && t.contains("once that line is empty") != adopted
+            };
             assert!(
                 said.iter().any(told),
                 "{case}: its lead hears {why:?}: {said:?}"
             );
-            assert!(host.kept_panes.lock().unwrap().is_empty());
+            // A person's own pane is never closed by the fleet later; its own is.
+            let kept = host.kept_panes.lock().unwrap().len();
+            assert_eq!(kept, usize::from(!adopted), "{case}");
             let state = host.client.state().await.unwrap();
             close_kept(&host, &state).await;
             host.handoffs_left(&state).await;
             host.successions(&state, &mut Default::default()).await;
             assert!(!closed(), "a later pass closed it: {:?}", stub.calls());
+            if !adopted {
+                let empty = vec![screen("")];
+                stub.script
+                    .lock()
+                    .unwrap()
+                    .insert("agent.read".into(), empty);
+                // Due again, without the wait.
+                host.kept_panes
+                    .lock()
+                    .unwrap()
+                    .values_mut()
+                    .for_each(|tried| *tried = None);
+                close_kept(&host, &state).await;
+                assert!(closed(), "{case}: {:?}", stub.calls());
+                assert!(host.kept_panes.lock().unwrap().is_empty());
+            }
         }
     }
 
@@ -8863,7 +9262,8 @@ profile = "devin"
         r.replaces = Some(old.into());
         r.name = "dv-7-2".into();
         r.agent = "agent:h/s/dv-7-2".into();
-        let old_spawn = spawned_old(old);
+        let [spawned, spawn_ok] = spawned_old(old);
+        let old_spawn = [spawned, spawn_ok, up_claude(old)];
         let asked =
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
         let answered = replacement_answered(&asked, &r);
@@ -9228,7 +9628,8 @@ profile = "devin"
         let old = "agent:h/s/dv-7";
         let task = "task:r/7";
         let t0 = Utc::now();
-        let mut old_spawn = spawned_old(old);
+        let [spawned, spawn_ok] = spawned_old(old);
+        let mut old_spawn = [spawned, spawn_ok, up_claude(old)];
         old_spawn[0].ts = t0;
         old_spawn[1].ts = t0 + chrono::Duration::seconds(1);
         let mut r = req(None);
@@ -9770,7 +10171,8 @@ profile = "devin"
         .into_event();
         // The hub has the finish; the host's view still shows the task owned.
         let hub_store = Store::open(&dir.path().join("hub.db")).unwrap();
-        let old_spawn = spawned_old(old);
+        let [spawned, spawn_ok] = spawned_old(old);
+        let old_spawn = [spawned, spawn_ok, up_claude(old)];
         for e in &old_spawn {
             hub_store.append(e).unwrap();
         }
@@ -12878,14 +13280,16 @@ env = { API_KEY = "sk-made-up-env" }"#,
             args.windows(2).any(|w| w == ["--name", "coordinator"]),
             "{args:?}"
         );
+        crate::program::codex_stand_in(None);
         let more = |kind: &str, level, args: &[String]| {
             let at = crate::program::start::At {
                 tree: "/w/a",
-                real: "/w/a".into(),
+                real: "/".into(),
                 home: None,
                 level,
                 scratch: None,
                 args,
+                given: true,
             };
             Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()
         };

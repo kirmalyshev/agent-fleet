@@ -3,7 +3,7 @@
 mod common;
 use common::ClosedHome as _;
 
-use common::{HubSocket, Watch, write_script};
+use common::{HubSocket, Watch, path_without_agents, write_script};
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -202,7 +202,7 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
         &fake,
         &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", dump.display()),
     );
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let path = path_without_agents(&bin);
     let go = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
             .args(args)
@@ -240,9 +240,17 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
         rest.len() > 1 && !rest.last().unwrap().starts_with("--"),
         "{argv}"
     );
-    let out = go(&["coordinator", "codex"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
+    for (other, why) in [
+        ("grok", "does not reach `grok` there"),
+        ("no-such", "not supported"),
+        // None on this PATH to ask about the guard, so none is started.
+        ("codex", "codex is not found"),
+    ] {
+        let out = go(&["coordinator", other]);
+        assert!(!out.status.success(), "{other}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(why), "{other}: {said}");
+    }
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
 }
 
@@ -1086,6 +1094,15 @@ struct ReviewHub {
 impl ReviewHub {
     /// `more`: a (type, `data`) the host `h` wrote after the lead's role.
     fn start(more: &[(&str, &str)]) -> Self {
+        let by_host: Vec<_> = more
+            .iter()
+            .map(|(ty, data)| ("host:h", *ty, *data))
+            .collect();
+        Self::start_by(&by_host)
+    }
+
+    /// `more`: (actor, type, `data`), written to the log before the hub starts.
+    fn start_by(more: &[(&str, &str, &str)]) -> Self {
         use std::time::{Duration, Instant};
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
@@ -1107,14 +1124,15 @@ impl ReviewHub {
         assert!(ok, "git init");
         let role = r#"{"agent":"agent:h/s/lead","level":"domain-lead"}"#;
         let now = chrono::Utc::now().to_rfc3339();
-        let rows: Vec<(String, &str, String)> = [("agent.role", role)]
+        let rows: Vec<(String, &str, String)> = [("host:h", "agent.role", role)]
             .iter()
             .chain(more)
             .enumerate()
-            .map(|(i, (ty, data))| {
+            .map(|(i, (actor, ty, data))| {
+                let kind = actor.split(':').next().unwrap();
                 let id = format!("01J000000000000000000000{i:02}");
                 let json = format!(
-                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"host","id":"host:h"}},"project":"s","data":{data}}}"#
+                    r#"{{"id":"{id}","v":1,"type":"{ty}","ts":"{now}","actor":{{"kind":"{kind}","id":"{actor}"}},"project":"s","data":{data}}}"#
                 );
                 (id, *ty, json)
             })
@@ -1275,6 +1293,36 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
         pr.contains("named_reviewer") && pr.contains("agent:h/s/o-rv7"),
         "{pr}"
     );
+}
+
+/// #3035: a release whose switch over a goal's stages is off holds nobody, also on a log that has
+/// them: a lead whose only goal waits for the person's yes is not refused for it.
+#[test]
+fn with_the_stages_off_a_goal_in_its_interview_holds_no_spawn() {
+    let board = "human:board";
+    let fleet = ReviewHub::start_by(&[
+        (
+            board,
+            "goal.created",
+            r#"{"goal":"goal:a","project":"s","text":"A"}"#,
+        ),
+        (
+            board,
+            "goal.given",
+            r#"{"goal":"goal:a","lead":"agent:h/s/lead"}"#,
+        ),
+        (
+            board,
+            "goal.workflow",
+            r#"{"goal":"goal:a","mode":"interview"}"#,
+        ),
+    ]);
+    for args in [&["--no-goal", "--dry-run"][..], &["--dry-run"]] {
+        let out = fleet.spawn("agent:h/s/lead", &[&["--title", "a thing"], args].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        // It gets past the goal, as far as the checkout this test's machine does not have.
+        assert!(err.contains("no checkout of o/r"), "{args:?}: {err}");
+    }
 }
 
 /// #2830, #1268: without `--no-wait` the reviewer is named as soon as its spawn is asked for where
@@ -1507,6 +1555,96 @@ fn a_queued_spawn_goes_to_the_second_host_its_rule_lists() {
         assert_eq!(
             (&phase["phase"], &phase["outcome"]),
             (&"left".into(), &"started".into())
+        );
+    }
+}
+
+/// #3022: a queued spawn's task hangs on the goal it was queued with, or that its requester's own
+/// task hangs on, and a goal that ended while it waited starts nobody.
+#[test]
+fn a_queued_spawn_hangs_its_task_on_the_goal() {
+    let lead = "agent:h/s/lead";
+    let full = r#"{"host":"h","disk_free":2000000000,"disk_total":1000000000000,"agents":0}"#;
+    let free = r#"{"host":"h","disk_free":900000000000,"disk_total":1000000000000,"agents":0}"#;
+    let goal = r#"{"goal":"goal:a","project":"s","text":"A"}"#;
+    for (named, ended) in [(true, false), (false, false), (true, true)] {
+        let fleet = ReviewHub::start_by(&[
+            (lead, "goal.created", goal),
+            ("host:h", "host.health", full),
+        ]);
+        // `post` writes under the project `p`: the session the host then says it runs.
+        let toml = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
+        let src = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, src.replace("session = \"s\"", "session = \"p\"")).unwrap();
+        let run = |args: &[&str]| {
+            fleet
+                .cli()
+                .args(["--as", lead])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let ok = |args: &[&str]| {
+            let out = run(args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {err}");
+        };
+        if !named {
+            ok(&["task", "add", "task:s/mine", "--goal", "a"]);
+        }
+        let mut args = vec!["--title", "fix it", "--name", "w"];
+        if named {
+            args.extend(["--goal", "a"]);
+        }
+        // Without the queue the pair is refused as before.
+        if named {
+            let out = fleet.spawn(lead, &args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains("--no-wait"), "{err}");
+        }
+        args.insert(0, "o/r");
+        args.insert(0, "spawn");
+        args.extend(["--expect", "1h"]);
+        let out = run(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        // Queued: the waiting command ends well and writes no request.
+        assert!(out.status.success(), "{err}");
+        let state = fleet.state();
+        let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+        let kept: Vec<&str> = (entry["request"]["args"].as_array().unwrap().iter())
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        if ended {
+            // The person's button on the board.
+            let token = std::fs::read_to_string(fleet.token()).unwrap();
+            let drop = r#"{"press":"p1","do":"close","goal":"goal:a","outcome":"dropped"}"#;
+            let said = post(&fleet.addr, "board/goals", token.trim(), drop);
+            assert!(said.0.contains("200"), "{said:?}");
+        }
+        fleet.post(
+            9,
+            "host:h",
+            "host.health",
+            serde_json::from_str(free).unwrap(),
+            None,
+        );
+        // What the host's queue runs (`queued::retry_args`).
+        let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+        let out = run(&[&kept[..], &end].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        let state = fleet.state();
+        if ended {
+            assert!(!out.status.success(), "{err}");
+            assert!(
+                state["spawns"].as_object().is_none_or(|o| o.is_empty()),
+                "{state}"
+            );
+            continue;
+        }
+        assert!(out.status.success(), "{named}: {err}");
+        assert_eq!(
+            state["tasks"]["task:r/w"]["goal"]["goal"], "goal:a",
+            "{named}: {state}"
         );
     }
 }
@@ -3542,7 +3680,12 @@ fn logging_hub(
 
 /// Waits until `path` holds `what` `times` over, and gives its text.
 fn said(path: &Path, what: &str, times: usize) -> String {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    said_within(path, what, times, std::time::Duration::from_secs(60))
+}
+
+/// `said`, for a wait given in full.
+fn said_within(path: &Path, what: &str, times: usize, wait: std::time::Duration) -> String {
+    let until = std::time::Instant::now() + wait;
     loop {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         if text.matches(what).count() >= times {
@@ -3627,7 +3770,9 @@ fn a_hubs_exec_goes_on_in_its_file_and_on_its_old_output() {
     let new = h.join("agent-fleet.new");
     copy(&new);
     std::fs::rename(&new, &exe).unwrap();
-    let shown = said(&old, listening, 2);
+    // A new binary whose first `--version` is slow is asked again after `RETRY` (60 s): the poll,
+    // the check, that retry and a second check take about 80 s; 150 s leaves room for a slow Mac.
+    let shown = said_within(&old, listening, 2, std::time::Duration::from_secs(150));
     std::thread::sleep(std::time::Duration::from_millis(500));
     let ended = hub.try_wait().unwrap();
     let _ = hub.kill();
@@ -4146,5 +4291,65 @@ fn the_guard_of_an_antigravity_that_asks_nothing_refuses_more() {
     assert!(hook("tmux kill-server", true).contains("deny"));
     for line in ["rm -rf sub", "rm -rf \"$TMPDIR/x\"", "git status"] {
         assert_eq!(hook(line, true), "", "{line}");
+    }
+}
+
+/// #3035: rolled back to a release with the stages off, the lead who paused a goal still resumes
+/// it by the command; no other command of the stages writes.
+#[test]
+fn with_the_stages_off_goal_resume_is_written() {
+    let (board, lead) = ("human:board", "agent:h/s/lead");
+    let fleet = ReviewHub::start_by(&[
+        (
+            board,
+            "goal.created",
+            r#"{"goal":"goal:a","project":"s","text":"A"}"#,
+        ),
+        (
+            board,
+            "goal.given",
+            r#"{"goal":"goal:a","lead":"agent:h/s/lead"}"#,
+        ),
+        (
+            board,
+            "goal.workflow",
+            r#"{"goal":"goal:a","mode":"interview"}"#,
+        ),
+        (
+            lead,
+            "goal.paused",
+            r#"{"goal":"goal:a","why":"w","ends":"e"}"#,
+        ),
+    ]);
+    let run = |args: &[&str]| {
+        let out = fleet
+            .cli()
+            .args(["--as", lead])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), err)
+    };
+    let paused = |fleet: &ReviewHub| {
+        fleet.state()["goals"]["goal:a"]
+            .to_string()
+            .contains("paused")
+    };
+    assert!(paused(&fleet));
+    let (ok, err) = run(&["goal", "resume", "a"]);
+    assert!(ok, "{err}");
+    assert!(!paused(&fleet), "{}", fleet.state()["goals"]["goal:a"]);
+    let (ok, err) = run(&["goal", "pause", "a", "--why", "w", "--ends", "e"]);
+    assert!(!ok && err.contains("does not write"), "{err}");
+    let round = fleet.home.path().join("round.json");
+    let asked = r#"{"round":1,"questions":[]}"#;
+    std::fs::write(&round, asked).unwrap();
+    for args in [
+        &["goal", "stage", "a", "design"][..],
+        &["goal", "ask", "a", "--file", round.to_str().unwrap()],
+    ] {
+        let (ok, err) = run(args);
+        assert!(!ok && err.contains("does not write"), "{args:?}: {err}");
     }
 }

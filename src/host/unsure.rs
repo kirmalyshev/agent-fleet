@@ -40,6 +40,7 @@ pub(crate) fn card(host: &str) -> AskRaised {
         addressee: None,
         passes: vec![],
         merge_yes: None,
+        builds: None,
     }
 }
 

@@ -26,6 +26,7 @@ mod remote;
 mod server;
 mod writes;
 
+pub use github::issues::{close_issue, named as issues_named, open_prs_naming};
 pub use github::orphans::{
     close_orphan_pr, open_prs_of_branch, orphan_issues, orphan_merged_prs, orphan_open_prs,
     orphan_pr_now,
@@ -47,6 +48,12 @@ pub struct Head {
     pub branch: String,
     #[serde(rename = "isCrossRepository")]
     pub fork: bool,
+    /// Its head commit; `None` when this list does not ask for it.
+    #[serde(rename = "headRefOid", default)]
+    pub sha: Option<String>,
+    /// What the reviews decided, empty for nothing yet; `None` as for `sha`.
+    #[serde(rename = "reviewDecision", default)]
+    pub review: Option<String>,
 }
 
 /// How a PR ended, and its checks as they then stood: a merge before a tick saw it green.
@@ -194,9 +201,26 @@ pub async fn runs_started_by(
     github::runs_started_by(gh, repo, branch, event, fields, limit).await
 }
 
-/// The CI runs a push of `commit` started.
-pub async fn push_runs(gh: &str, repo: &str, commit: &str) -> Result<Vec<serde_json::Value>> {
-    github::push_runs(gh, repo, commit).await
+/// GitHub's time now, and how many REST calls are left this hour, from the headers of a real answer
+/// about `repo`. It costs one call: `rate_limit` costs none and gives another count, which said
+/// 4,999 left in the second a call was refused with none left.
+pub async fn clock_and_calls(gh: &str, repo: &str) -> Result<(chrono::DateTime<chrono::Utc>, u64)> {
+    github::clock_and_calls(gh, repo).await
+}
+
+/// The newest 100 CI runs of `repo` whose status is `status`.
+pub async fn runs_that_are(gh: &str, repo: &str, status: &str) -> Result<Vec<serde_json::Value>> {
+    github::runs_that_are(gh, repo, status).await
+}
+
+/// The newest 100 CI runs on `branch`.
+pub async fn runs_on(gh: &str, repo: &str, branch: &str) -> Result<Vec<serde_json::Value>> {
+    github::runs_on(gh, repo, branch).await
+}
+
+/// CI run `run` as it is now, with its `status` and `run_attempt`.
+pub async fn run_now(gh: &str, repo: &str, run: u64) -> Result<serde_json::Value> {
+    github::run_now(gh, repo, run).await
 }
 
 /// The jobs of CI run `run`: `jobs`, at most 100 of them, and `total_count`.
@@ -240,6 +264,34 @@ pub async fn closed_prs_headed(
     limit: std::time::Duration,
 ) -> Result<u32, String> {
     github::closed_prs_headed(gh, repo, sha, limit).await
+}
+
+/// The forge's answer to "what changed among the issues", with what its next question needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Changes {
+    /// 200, 304 for no change since the mark, or why it does not say.
+    pub status: u16,
+    /// The issues and pull requests as the forge words them; `None` when it did not say.
+    pub items: Option<Vec<serde_json::Value>>,
+    pub mark: Option<String>,
+    /// How many calls of the hour are left, and when the next hour begins.
+    pub left: Option<i64>,
+    pub again: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// As many as one page of `changed` holds at most.
+pub const CHANGES_A_PAGE: usize = github::changes::PAGE;
+
+/// Page `page` of the issues and pull requests of `repo` touched since `since`, or of all open
+/// ones; with the `mark` of the same question's last answer an unchanged one costs no call.
+pub async fn changed(
+    gh: &str,
+    repo: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    page: usize,
+    mark: Option<&str>,
+) -> Result<Changes> {
+    github::changes::changed(gh, repo, since, page, mark).await
 }
 
 /// Where the forge says a record stands, and since when. A reopening has no date of the forge.

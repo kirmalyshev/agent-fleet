@@ -22,17 +22,19 @@ pub(crate) use keep::{Class, Keep};
 mod copies;
 pub(crate) mod deletions;
 pub(crate) mod fetch_left;
+pub(crate) mod gone;
 pub(crate) mod handover;
 pub(crate) mod images;
 mod keep;
 pub(crate) mod leftover;
 pub(crate) mod proof;
+mod rest;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
 pub(crate) use scratchpad::kept_by_name;
 pub use scratchpad::sweep_scratchpads;
-pub use tmp::{memory_full, sweep_tmp, tmp_roots};
+pub use tmp::{Around, memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.
@@ -157,13 +159,20 @@ pub(crate) use crate::scan::made_at;
 pub(crate) use crate::scan::{made_long_ago, made_then};
 
 /// Why the fleet by itself leaves the worktree at `tree` alone (#2968): it was here before the
-/// fleet, or nobody can tell. One the fleet or its agent made is known by its birth record,
-/// whatever its times say; a bare mark proves nothing, as an agent may claim a person's tree.
+/// fleet or before its project was connected, or nobody can tell. One the fleet or its agent made
+/// is known by its birth record, whatever its times say; a bare mark proves nothing, as an agent
+/// may claim a person's tree.
 pub(crate) fn before_fleet(tree: &str) -> Option<Keep> {
-    let line = crate::since::here();
-    let old = line.older(crate::scan::first_made(tree).map(Into::into))
-        && crate::born::read(tree).is_none();
-    old.then(|| Keep::quiet(Phrase::BeforeFleet.text()))
+    let made = crate::scan::first_made(tree).map(Into::into);
+    let at = || crate::connected_since::folder(Path::new(tree));
+    let why = if crate::since::here().older(made) {
+        Phrase::BeforeFleet
+    } else if (crate::connected_since::here().age(at().as_deref())).older(made) {
+        Phrase::BeforeProject
+    } else {
+        return None;
+    };
+    (crate::born::read(tree).is_none()).then(|| Keep::quiet(why.text()))
 }
 
 /// The same for a folder or file that is no linked worktree, by its birth: a program may give
@@ -842,12 +851,21 @@ impl Report {
     }
 
     pub fn text(&self, why: &str) -> String {
+        self.written(why, |w| w.to_string())
+    }
+
+    /// `text` for the hub, whose log keeps it: without what `Keep::seen_here` names.
+    pub fn text_sent(&self, why: &str) -> String {
+        self.written(why, |w| w.sent().to_string())
+    }
+
+    fn written(&self, why: &str, said: impl Fn(&Keep) -> String) -> String {
         let mut t = self.headline(why);
         for r in &self.removed {
             t.push_str(&format!("\nremoved {r}"));
         }
         for (p, b, w) in &self.kept {
-            t.push_str(&format!("\nkept {p} ({}): {w}", size_said(p, *b)));
+            t.push_str(&format!("\nkept {p} ({}): {}", size_said(p, *b), said(w)));
         }
         for r in &self.ran {
             t.push_str(&format!("\nclean {r}"));
@@ -898,6 +916,7 @@ pub(crate) enum Phrase {
     FreshLeftovers,
     KeptByName,
     BeforeFleet,
+    BeforeProject,
     NotConnected,
 }
 
@@ -927,6 +946,7 @@ impl Phrase {
             Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
             Self::KeptByName => "a person keeps it: it holds a `keep`",
             Self::BeforeFleet => "from before the fleet, or of unknown age",
+            Self::BeforeProject => "from before its project was connected, or of unknown age",
             Self::NotConnected => "its repository is not connected",
         }
     }
@@ -3777,6 +3797,43 @@ pub async fn relieve<F: Future<Output = ()>>(
     }
 }
 
+/// Loose entries under this size are said as one line a temp folder (#2882): alone, none has weight.
+const LOOSE_SMALL: u64 = 10_000_000;
+
+/// `kept` as the hub and a card are told it, what has weight first: unique work, then by size.
+/// Small entries lying loose in a temp folder become one line, the folder's, with how many they are
+/// and their size together; the full report still names each.
+pub fn gathered(kept: &[(String, u64, Keep)]) -> Vec<(String, u64, Keep)> {
+    let folder = |(p, b, w): &(String, u64, Keep)| {
+        let dir = Path::new(p)
+            .parent()
+            .filter(|_| w.is_loose() && *b < LOOSE_SMALL);
+        dir.map(|d| d.display().to_string())
+    };
+    let mut loose: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    for k in kept {
+        if let Some(dir) = folder(k) {
+            let (count, bytes) = loose.entry(dir).or_default();
+            *count += 1;
+            *bytes += k.1;
+        }
+    }
+    // One alone keeps its name.
+    loose.retain(|_, (count, _)| *count > 1);
+    let mut out: Vec<_> = kept
+        .iter()
+        .filter(|k| folder(k).is_none_or(|dir| !loose.contains_key(&dir)))
+        .cloned()
+        .collect();
+    out.extend(loose.into_iter().map(|(dir, (count, bytes))| {
+        let said = format!("{count} small files and folders left loose");
+        (dir, bytes, Keep::plain(said))
+    }));
+    let is_other = |w: &Keep| w.class() != Class::Work;
+    out.sort_by(|a, b| (is_other(&a.2), b.1, &a.0).cmp(&(is_other(&b.2), a.1, &b.0)));
+    out
+}
+
 /// The one decision card (#577) a host sends when it is still under the floor once every
 /// regenerable thing is gone: what is left, with sizes, for one ask: unique work, which only a
 /// person may decide on, before the rest (#2473), each largest first. `None` when nothing is
@@ -3794,8 +3851,6 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
         ));
     }
     let other = |w: &Keep| w.class() != Class::Work;
-    let mut k: Vec<_> = kept.iter().collect();
-    k.sort_by(|a, b| (other(&a.2), b.1, &a.0).cmp(&(other(&b.2), a.1, &b.0)));
     let mut t = format!(
         "DECIDE disk floor: still short after every regenerable thing was removed ({}). \
          Raise ONE ask with these sizes where measured; only the unique work is a person's \
@@ -3803,7 +3858,8 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
         short.join("; ")
     );
     let mut section = None;
-    for (p, b, w) in k {
+    for (p, b, w) in &gathered(kept) {
+        let said = w.sent();
         if section != Some(other(w)) {
             section = Some(other(w));
             t.push_str(if other(w) {
@@ -3813,9 +3869,9 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
             });
         }
         if *b == 0 {
-            t.push_str(&format!("\n{p} (size not measured): {w}"));
+            t.push_str(&format!("\n{p} (size not measured): {said}"));
         } else {
-            t.push_str(&format!("\n{p} ({}): {w}", size_said(p, *b)));
+            t.push_str(&format!("\n{p} ({}): {said}", size_said(p, *b)));
         }
     }
     Some(t)
@@ -7863,6 +7919,47 @@ mod tests {
         crate::tmpdir::hold(id, tree.to_str().unwrap()).unwrap();
         assert!(retired_tmp_dirs(&s, "h").is_empty());
         crate::tmpdir::remove(&scratch).unwrap();
+    }
+
+    /// #2882: hundreds of small files in a temp folder are one line; what has weight has its own.
+    #[test]
+    fn many_small_loose_files_are_one_line_a_folder() {
+        let loose = |path: &str, bytes| (path.to_string(), bytes, Keep::plain("fresh").loose());
+        let mut kept: Vec<_> = (0..12_345)
+            .map(|i| loose(&format!("/tmp/f{i}"), 1_000))
+            .collect();
+        kept.push(loose("/tmp/large", LOOSE_SMALL));
+        kept.push(loose("/scratch/alone", 5));
+        kept.push(("/tmp/held".into(), 7, Keep::plain("in use")));
+        kept.push(("/w/unpushed".into(), 0, Keep::work("unpushed")));
+        let lines: Vec<_> = gathered(&kept)
+            .into_iter()
+            .map(|(p, b, w)| (p, b, kept_code(&w)))
+            .collect();
+        let line = |p: &str, b, w: &str| (p.to_string(), b, w.to_string());
+        assert_eq!(
+            lines,
+            [
+                line("/w/unpushed", 0, "unpushed"),
+                line(
+                    "/tmp",
+                    12_345_000,
+                    "12345_small_files_and_folders_left_loose"
+                ),
+                line("/tmp/large", LOOSE_SMALL, "fresh"),
+                line("/tmp/held", 7, "in_use"),
+                line("/scratch/alone", 5, "fresh"),
+            ]
+        );
+        let card = floor_card(&["/tmp: 1.0 GB free".into()], &kept).unwrap();
+        assert!(card.contains("\n/tmp (0.0 GB): 12345 small files and folders left loose"));
+        assert!(!card.contains("/tmp/f1"), "{card}");
+        // The full report names each.
+        let rep = Report {
+            kept,
+            ..Report::default()
+        };
+        assert!(rep.text("asked").contains("\nkept /tmp/f12344 ("));
     }
 
     #[test]

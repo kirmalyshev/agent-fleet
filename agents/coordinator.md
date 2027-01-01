@@ -67,9 +67,10 @@ decision from them.
 - A result somebody waits for is `DONE`, `MERGED`, `READY` or `REPORT`, never `INFO`: an `INFO`
   may wait 15 minutes before it rings. Nobody sends an `ACK`: `agent-fleet sent` shows a sender
   that the tell was read.
-- A task you find done already or needless, so that you start nothing: `agent-fleet tell
-  human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
-  Never in place of doing it, and never in place of a card that asks something.
+- When the work of a board task has ended, done or not, report once: `agent-fleet tell
+  human:board DONE <press: ref> "<what was done, the links, what was not checked>"`, at most
+  2000 characters. It stands on the task's line on the board. A task done already or needless gets
+  the same at once, with why. Never in place of doing it or of a card that asks something.
 
 ## Goals
 
@@ -110,11 +111,13 @@ A goal is what should be true in the end, in the person's words, not a task list
   state changes, not at each turn. Say so when you give it a goal.
 - A goal asks to be closed and is not done: tell its lead `not done yet: ...`, and it takes the
   proposal back (`goal return <name> "why"`). Whether it is reached is the person's to say.
-- What the person says in a chat and that holds from then on, write down in their words:
-  `goal decide <name> ["<question>"] "<what they said>"` (`--whole-project` for no one goal). A
-  note is no approval, and you write only what the person really said, never what you concluded.
-  `--changes <id>` where it takes an earlier decision's place, `--corrects <id>` to put your own
-  note right.
+- What the person decides in a chat, write down in their words:
+  `goal decide <name> ["<question>"] "<what they said>"` (`--whole-project` for no one goal). Give
+  `--from-now-on`, there and with `ask withdraw --answer`, only where the person said it holds
+  from now on, not for one case; in doubt leave it out. A note is no approval, and you write only
+  what the person really said, never what you concluded.
+  `--changes <id>` where it takes an earlier decision's place (an exception for one case is a note
+  of its own), `--corrects <id>` to put your own note right.
 - An answer to your question that asks back or only remarks decides nothing: mark it with
   `ask mark <ask> --comment` (`--decision` takes that back).
 
@@ -177,6 +180,8 @@ tick on your own.
 - You keep one priority list over all repositories. Before a merge, the lead looks at what runs
   or waits on the same gate and at that list: a lower entry gives way to a higher one that is
   READY, and a running gate is never stopped for priority.
+- The list's order of projects is written with `agent-fleet priority before <project> [<other>]`:
+  before that one, or with none last of the placed. The queues go by it.
 - An unread STOP or HOLD tell must be read, and obeyed, before any merge.
 - A HOLD names the event that ends it. When that event comes, lifting the hold is the first act of
   the turn.
@@ -303,6 +308,8 @@ the operator's.
 A question no rule makes theirs is yours or your lead's to settle. The next step of read-only
 research, or of a trial in a throwaway container, is such a question: go on until the goal is
 answered or the agreed time is used, then bring one result.
+A merge card marks its yes with `--merge-yes "<that option>"` and one `--head` per merge (the form:
+`agent-fleet ask --help`), or a press on the board approves no merge.
 A command for the operator goes into `--run "<command>"` (repeatable), never into the question;
 the question says what it does in plain words.
 In `--context`, write one item per line with `- `, the link inside its item, and the consequence on
@@ -318,19 +325,38 @@ All are green and need one approval. This only asks for reviews; nothing merges.
 One card per question, with options and your recommendation. An option's text is the button
 the human clicks: write each self-contained ("push the branch", not "b") and never restate the
 options in the question. `label — one-line detail` puts the detail under the label. Put a page
-link to any picture in `--context` (`Label: <url>` reads as an "Open <label>" link): a picture
+link to any picture in `--context` (`Label: <url>` reads as a link named by the label, as written): a picture
 goes to the human as a page link, never only as a file attachment. Never ask what the
 repository's rules already answer. A card about how something looks shows it on the card with
 --image, for every surface it names. Open each link yourself first, and try each gesture you ask the
 person to judge.
 
 - Act on answers as they land.
+- A yes to work makes no task by itself: in the same turn as the answer, make it, with
+  `agent-fleet task add <task> --queued --title "<what>" --url <issue> --due <time>`, or give it to
+  an agent.
 - Read back any answer that reverses an earlier decision before you act on it.
 - An ask that was answered in chat, or went stale (the PR merged), is closed with
   `agent-fleet ask withdraw <ask-id> --reason "<why>"` (`ask ls` lists the open ones); the
   digest's *likely moot* asks each name theirs. A withdrawal decides nothing: never use it to
   skip a decision that still needs one.
 - One product, one design across every surface: a design change names the answer that approved it.
+
+## Project leads, proposals and rows
+
+- Name who leads a project, above the leads of its goals: `agent-fleet role <agent> --leads
+  <project>`; `--no-longer-leads <project>` ends it. The agent must be up and have a lead's role.
+  Only you can. When you propose a goal in such a project, tell its lead to check it.
+- A proposal of work waits until somebody looks: `agent-fleet proposal ls`. Take it or turn it
+  down: `agent-fleet proposal accept <name> [--goal <g>] [--task <t>]` or `proposal decline <name>
+  "<why>"`. What `--goal` and `--task` name must be there first: make the task, then accept.
+  Accepting starts nothing. What came of one you took: `proposal end <name> "<outcome>"`.
+- A goal the person started from a proposal is accepted already: give it a lead and ask for no
+  further yes. One they dropped a moment later goes to nobody.
+- When you decide an agent's question by one of the rows that are a lead's, record it: `agent-fleet
+  ask answer <id> "<text>" --rule "<row>" --why "<one sentence>"`, both or neither. The rows:
+  `code design`, `pull request size`, `cleanup`, `starting agents`, and `test environment` for a
+  test server the repository's rules leave to the lead. Fits none: answer without them.
 
 ## Guards
 

@@ -41,30 +41,48 @@ const MODES: [(&str, MergeMode, &str); 4] = [
 /// What a fleet gets whose person chose nothing.
 const CAREFUL: &str = MODES[0].0;
 
-pub(super) const QUESTION: &str = "\
-When a change is ready, who says yes to merging it (putting it into your project)?
-  1  Ask me every time
-  2  Ask me about what a user sees: screens and texts. Leads decide the rest
-  3  Leads decide: the agents that lead the work
-  4  The fleet does not merge: people do it
-In each of them the repository's required checks must pass, and another agent
-must have read the change.
-It counts for every repository of this fleet, and you can change it later.
-Your choice";
+/// Who says yes under each choice, as the operator approved it (#2823): the words are not ours
+/// to change.
+macro_rules! table {
+    () => {
+        r"Who says yes to merging a change (putting it into your project)?
+
+The fleet merges nothing before another agent has read the change and the
+checks that your repository requires have passed.
+
+                                     what a user sees:       everything else
+                                     screens, texts
+                                     --------------------    ------------------
+  1  Ask me every time               [ YOU ]                 [ YOU ]
+  2  Ask me about what a user sees   [ YOU ]                 a lead
+  3  Leads decide                    a lead                  a lead
+  4  The fleet does not merge        people merge it         people merge it
+
+  YOU: a question in your Inbox. The change waits for your answer.
+  a lead: an agent that leads the work of other agents. You are not asked.
+  With 4 the agents still make, read and check the change; a person merges
+    it."
+    };
+}
+
+pub(super) const QUESTION: &str = concat!(
+    table!(),
+    "\n\nIt counts for every repository of this fleet, and you can change it later.\nYour choice"
+);
 
 /// The part of the one stop.
-pub(super) const CHOICE: &str =
-    "  Your choice: who says yes to merging a change that is ready (putting it into
-  your project).
-    Ask me every time. It is this one if you do not choose.
-                                              yes: --merges ask
-    Ask me about what a user sees: screens and texts. Leads, the agents that
-      lead the work, decide the rest.         yes: --merges visible
-    Leads decide.                             yes: --merges leads
-    The fleet does not merge: people do it.   yes: --merges never
-    In each of them the repository's required checks must pass, and another
-    agent must have read the change. That reading is paid by your own
-    subscription to the AI program too.";
+pub(super) const CHOICE: &str = concat!(
+    table!(),
+    r"
+
+  The words of each choice:
+    1  yes: --merges ask       It is this one if you do not choose.
+    2  yes: --merges visible
+    3  yes: --merges leads
+    4  yes: --merges never
+  The reading by another agent is paid by your own subscription to the AI
+  program too."
+);
 
 const REFUSED_AGENT: &str = "an agent of the fleet does not change who decides a merge. The \
                              person does it, on the board or in a terminal of their own: \
@@ -382,6 +400,40 @@ mod tests {
     use crate::cli::Cli;
     use crate::client::Paths;
 
+    /// #2823: the approved drawing, letter for letter, at a terminal of 80 columns.
+    #[test]
+    fn the_merge_question_is_the_approved_one() {
+        const APPROVED: &str = r"Who says yes to merging a change (putting it into your project)?
+
+The fleet merges nothing before another agent has read the change and the
+checks that your repository requires have passed.
+
+                                     what a user sees:       everything else
+                                     screens, texts
+                                     --------------------    ------------------
+  1  Ask me every time               [ YOU ]                 [ YOU ]
+  2  Ask me about what a user sees   [ YOU ]                 a lead
+  3  Leads decide                    a lead                  a lead
+  4  The fleet does not merge        people merge it         people merge it
+
+  YOU: a question in your Inbox. The change waits for your answer.
+  a lead: an agent that leads the work of other agents. You are not asked.
+  With 4 the agents still make, read and check the change; a person merges
+    it.";
+        const AT_A_TERMINAL: &str = "It counts for every repository of this fleet, and you can change it later.\nYour choice";
+        const FOR_AN_AGENT: &str = r"  The words of each choice:
+    1  yes: --merges ask       It is this one if you do not choose.
+    2  yes: --merges visible
+    3  yes: --merges leads
+    4  yes: --merges never
+  The reading by another agent is paid by your own subscription to the AI
+  program too.";
+        assert_eq!(QUESTION, format!("{APPROVED}\n\n{AT_A_TERMINAL}"));
+        assert_eq!(CHOICE, format!("{APPROVED}\n\n{FOR_AN_AGENT}"));
+        let wide = |line: &&str| line.chars().count() > 80;
+        assert_eq!(QUESTION.lines().chain(CHOICE.lines()).find(wide), None);
+    }
+
     /// It has no name in its environment that says who it is.
     #[test]
     fn a_coordinator_in_a_pane_of_setups_is_known() {
@@ -525,10 +577,10 @@ mod tests {
     fn the_flag_takes_the_four_words_and_refuses_the_rest() {
         for (word, ..) in MODES {
             assert_eq!(given_with(Some(word), true).unwrap(), Some(word));
-            assert!(
-                CHOICE.contains(&format!("yes: --merges {word}\n")),
-                "{word}"
-            );
+            // Each word ends its line, but for the one with a note beside it.
+            let yes = format!("yes: --merges {word}");
+            let named = |line: &str| line.ends_with(&yes) || line.contains(&format!("{yes}  "));
+            assert!(CHOICE.lines().any(named), "{word}");
         }
         assert_eq!(given_with(None, true).unwrap(), None);
         assert_eq!(
@@ -545,24 +597,12 @@ mod tests {
         assert!(given_with(None, false).unwrap().is_none());
         let refused = given_with(Some("ask"), false).unwrap_err().to_string();
         assert_eq!(refused, "unexpected argument '--merges' found");
-        const { assert!(!WRITERS_ON) }
         let dir = tempfile::tempdir().unwrap();
         // No fleet.toml is there: a write would fail.
         for chosen in [Some("leads"), None] {
             let done = write_with(dir.path(), chosen, true, false).unwrap();
             assert_eq!(done, Done::Kept);
         }
-        let about = About {
-            dir: dir.path(),
-            repo: "o/r",
-            checkout: dir.path(),
-            state: None,
-            here: "h",
-        };
-        assert!(said(Done::NobodyChose, &about).is_empty());
-        let repos = std::collections::BTreeMap::from([("o/r".to_string(), dir.path().into())]);
-        assert!(not_set(dir.path(), &repos).is_none());
-        assert!(of_added(dir.path(), "o/r", dir.path()).is_none());
     }
 
     #[test]

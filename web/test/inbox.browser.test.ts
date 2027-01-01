@@ -18,8 +18,8 @@ type Hub = Awaited<ReturnType<typeof fakeHub>>;
 type Run = (page: Page, hub: Hub, context: BrowserContext) => Promise<void>;
 
 /** A signed-in Inbox on its own hub; fails on a script error or a policy violation. */
-async function open(run: Run, {hash = '', width = 1440, height = 900, holdMs = 10_000, isRealClock = false} = {}) {
-  const hub = await fakeHub(holdMs);
+async function open(run: Run, {hash = '', width = 1440, height = 900, holdMs = 10_000, isRealClock = false, state = {} as Parameters<typeof fakeHub>[1]} = {}) {
+  const hub = await fakeHub(holdMs, state);
   const context = await browser.newContext({viewport: {width, height}});
   const problems: string[] = [];
   context.on('weberror', error => problems.push(error.error().message));
@@ -988,12 +988,12 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           hub.given(g => void Object.assign(g.sent[0], {outcome: 'answered', answer: 'Already `there`.'}));
           await soon(page, page.locator('[data-given]').getByText('Already `there`.').waitFor());
           assert.equal(await page.locator('[data-given]').getByText(/^answered ·/).count(), 1);
-          assert.equal(await rows.nth(1).getByRole('link').count(), 0, 'one that is not up is not on the Tree');
+          assert.equal(await rows.nth(1).getByRole('link').count(), 0, 'one that is not up leads nowhere');
           await rows.nth(0).getByRole('link', {name: 'cart-lead'}).click();
-          await page.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();
-          assert.equal(await page.getByRole('textbox', {name: 'Filter'}).inputValue(), 'cart-lead');
+          await page.getByRole('heading', {level: 1, name: 'Agents'}).waitFor();
+          await page.locator('[data-marked]').getByText('cart-lead').waitFor();
         },
-        {width},
+        {width, state: {agents: Object.fromEntries(['export', 'cart-lead'].map(name => [`agent:studio/acme/${name}`, {host: 'studio', state: 'idle', since: new Date().toISOString()}]))}},
       ));
   }
 
@@ -1068,7 +1068,11 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           await soon(page, link('#102').waitFor());
           assert.equal(await link('#102').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/102');
           assert.equal(await link('acme/storefront-and-checkout#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/101');
-          assert.equal(await link('Open build log').count(), 1);
+          assert.equal(await link('Build log').count(), 1);
+          // A link out of the board is underlined, in the text, the head and the options (#3277).
+          const lines = await (width < 768 ? page.locator('body') : first).locator('a[target="_blank"]').evaluateAll(all => all.map(a => getComputedStyle(a).textDecorationLine));
+          assert.ok(lines.length >= 4);
+          assert.deepEqual([...new Set(lines)], ['underline']);
           assert.equal(await link('#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/101');
           await page.getByRole('tooltip').waitFor({state: 'hidden'});
           assert.doesNotMatch(await first.innerText(), /https:/);

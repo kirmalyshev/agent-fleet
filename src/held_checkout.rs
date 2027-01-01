@@ -429,8 +429,10 @@ mod tests {
         let (origin, co) = (root.join("origin"), root.join("co"));
         std::fs::create_dir(&origin).unwrap();
         git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["config", "maintenance.auto", "false"]);
         git(&origin, &["commit", "-q", "--allow-empty", "-m", "a"]);
         git(&root, &["clone", "-q", "origin", "co"]);
+        git(&co, &["config", "maintenance.auto", "false"]);
         git(&origin, &["commit", "-q", "--allow-empty", "-m", "b"]);
         git(&co, &["fetch", "-q"]);
         let checkouts = BTreeMap::from([("o/r".to_string(), co.clone())]);

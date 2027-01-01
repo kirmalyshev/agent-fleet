@@ -20,6 +20,8 @@ pub mod gone;
 pub mod lost;
 pub mod mend;
 pub mod night;
+pub mod silent;
+pub mod usual;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +176,8 @@ pub struct Cache {
     used: Mutex<BTreeMap<String, Value>>,
     /// Whether the last [`read`] with this cache found a red on a Mac.
     mac_red: AtomicBool,
+    /// The newest push runs of each repository's default branch, as the last [`read`] listed them.
+    pushes: Mutex<BTreeMap<String, Value>>,
 }
 
 impl Cache {
@@ -186,6 +190,7 @@ impl Cache {
             old: old.unwrap_or_default(),
             used: Mutex::default(),
             mac_red: AtomicBool::default(),
+            pushes: Mutex::default(),
         }
     }
 
@@ -240,6 +245,28 @@ impl Cache {
             self.used.lock().unwrap().insert(key, found.clone());
         }
         Some(found)
+    }
+
+    /// The file at `path` at the commit `sha`, which never changes; `None` when there is none, or
+    /// GitHub did not give it.
+    async fn file(&self, bin: &str, repo: &str, path: &str, sha: &str) -> Option<String> {
+        if path.is_empty() || sha.is_empty() {
+            return None;
+        }
+        let key = format!("{repo} {sha} {path}");
+        let kept = self.used.lock().unwrap().get(&key).cloned();
+        let found = match kept.or_else(|| self.old.get(&key).cloned()) {
+            Some(v) => v,
+            None => {
+                let via = crate::forge::Via {
+                    program: bin,
+                    limit: crate::forge::LIMIT,
+                };
+                Value::from(crate::forge::file(via, repo, path, sha).await.ok()??)
+            }
+        };
+        self.used.lock().unwrap().insert(key, found.clone());
+        found.as_str().map(String::from)
     }
 }
 
@@ -629,6 +656,8 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         vec!["--branch".into(), branch.into()],
     )
     .await?;
+    let listed_now = push.clone();
+    cache.pushes.lock().unwrap().insert(repo.into(), listed_now);
     let runs_of = push.as_array().map(Vec::as_slice).unwrap_or_default();
     // Each workflow's newest run is green: no second call.
     let workflows: BTreeSet<&str> = runs_of.iter().map(name_of).collect();
@@ -767,7 +796,7 @@ pub async fn read_gated(
     let branch = crate::forge::default_branch(bin, repo).await?;
     let mut ci = read(bin, repo, &branch, cache).await?;
     // #2254: a red night holds nothing, so only this reads them, not a merge.
-    match night::read(bin, repo, &branch, cache).await {
+    match night::read(bin, repo, &branch, cache, &mut ci.unread).await {
         Ok(nights) => ci.nights = nights,
         Err(e) => ci.unread.push(format!("scheduled runs: {e:#}")),
     }
@@ -994,14 +1023,13 @@ fn recipients<'a>(s: &'a crate::state::State, repo: &str) -> BTreeSet<&'a str> {
     s.coordinator().into_iter().chain(leads).collect()
 }
 
-/// Whether `to` has the `CHECKS` tell of `reference` with all of `marks`, in its mail or spooled.
-fn told(
-    s: &crate::state::State,
-    spooled: &[MsgSent],
-    to: &str,
-    reference: &str,
-    marks: &[&str],
-) -> bool {
+/// The texts of the `CHECKS` tells of `reference` that `to` has, in its mail or spooled.
+fn tells<'a>(
+    s: &'a crate::state::State,
+    spooled: &'a [MsgSent],
+    to: &'a str,
+    reference: &'a str,
+) -> impl Iterator<Item = &'a str> {
     s.mail
         .values()
         .map(|m| &m.msg)
@@ -1011,12 +1039,23 @@ fn told(
                 .iter()
                 .map(|m| (&m.to, &m.kind, &m.reference, &m.text)),
         )
-        .any(|(t, k, r, text)| {
-            t == to
-                && *k == crate::event::TellKind::Checks.wire()
+        .filter(move |(t, k, r, _)| {
+            *t == to
+                && **k == crate::event::TellKind::Checks.wire()
                 && r.eq_ignore_ascii_case(reference)
-                && marks.iter().all(|m| text.contains(m))
         })
+        .map(|(_, _, _, text)| text.as_str())
+}
+
+/// Whether `to` has the `CHECKS` tell of `reference` with all of `marks`, in its mail or spooled.
+fn told(
+    s: &crate::state::State,
+    spooled: &[MsgSent],
+    to: &str,
+    reference: &str,
+    marks: &[&str],
+) -> bool {
+    tells(s, spooled, to, reference).any(|text| marks.iter().all(|m| text.contains(m)))
 }
 
 fn checks(to: &str, reference: &str, text: String) -> MsgSent {

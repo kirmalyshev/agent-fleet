@@ -10,6 +10,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {ExtLink} from '../ExtLink.tsx';
 import {colorsOf, daysOf, heldDays, partSaid, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
 import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
@@ -25,8 +26,6 @@ const MANY = 10;
 const CLOSE = 6;
 /** The side of a square on a phone. */
 const SMALL = 11;
-/** The examples a tile shows before it is asked for all of them. */
-const SHOWN = 20;
 
 function useWidth() {
   const box = useRef<HTMLDivElement>(null);
@@ -138,6 +137,8 @@ function Days({view, days, today, frame}: {view: View; days: string[]; today: st
   );
 }
 
+const OPEN = {display: 'inline-flex', alignItems: 'center', minHeight: 44} as const;
+
 /** The tapped square's name, on a phone. */
 function Panel({mark, group, close}: {mark: Mark; group: string; close: () => void}) {
   return (
@@ -146,7 +147,7 @@ function Panel({mark, group, close}: {mark: Mark; group: string; close: () => vo
         <Text weight="bold" wordBreak="break-word">{mark.title}</Text>
         <Text color="secondary">{`${dayName(mark.day, false)} · ${group}`}</Text>
         <HStack hAlign="between">
-          {mark.url ? <Link hasUnderline style={{display: 'inline-flex', alignItems: 'center', minHeight: 44}} href={mark.url} {...(mark.url.startsWith('#') ? null : {target: '_blank', rel: 'noreferrer'})}>Open</Link> : <span />}
+          {!mark.url ? <span /> : mark.url.startsWith('#') ? <Link hasUnderline style={OPEN} href={mark.url}>Open</Link> : <ExtLink style={OPEN} href={mark.url} rel="noreferrer">Open</ExtLink>}
           <Button label="Close" variant="ghost" size="sm" onClick={close} />
         </HStack>
       </VStack>
@@ -154,37 +155,16 @@ function Panel({mark, group, close}: {mark: Mark; group: string; close: () => vo
   );
 }
 
-function TileCard({tile, isOpen, toggle}: {tile: Tile; isOpen: boolean; toggle: () => void}) {
-  const [isAll, setAll] = useState(false);
-  return (
-    <Card padding={4}>
-      <VStack gap={1}>
-        <Text color="secondary">{tile.title}</Text>
-        <span style={{fontSize: 40, fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums'}}>{tile.big}</span>
-        <Text>{tile.said}</Text>
-        <HStack>
-          <Link type="supporting" hasUnderline href="#stats" aria-expanded={isOpen} onClick={event => (event.preventDefault(), toggle())}>{isOpen ? 'Hide the examples' : 'Show the examples'}</Link>
-        </HStack>
-        {tile.better && <Text type="supporting">{tile.better}</Text>}
-        {isOpen && (
-          <ul aria-label={`${tile.title}: examples`} style={{margin: 0, padding: 0, listStyle: 'none'}}>
-            {(isAll ? tile.examples : tile.examples.slice(0, SHOWN)).map((e, i) => (
-              <li key={i} style={{borderTop: '1px solid var(--color-border)', paddingBlock: 6}}>
-                <VStack gap={0}>
-                  {e.url ? <Link href={e.url} target="_blank" rel="noreferrer"><Text wordBreak="break-word">{e.name}</Text></Link> : <Text wordBreak="break-word">{e.name}</Text>}
-                  <Text type="supporting" color="secondary">{e.note}</Text>
-                </VStack>
-              </li>
-            ))}
-          </ul>
-        )}
-        {isOpen && !isAll && tile.examples.length > SHOWN && (
-          <HStack><Button label={`Show all ${tile.examples.length}`} variant="ghost" size="sm" onClick={() => setAll(true)} /></HStack>
-        )}
-      </VStack>
-    </Card>
-  );
-}
+const TileCard = ({tile}: {tile: Tile}) => (
+  <Card padding={4}>
+    <VStack gap={1}>
+      <Text color="secondary">{tile.title}</Text>
+      <span style={{fontSize: 40, fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums'}}>{tile.big}</span>
+      <Text>{tile.said}</Text>
+      {tile.better && <Text type="supporting">{tile.better}</Text>}
+    </VStack>
+  </Card>
+);
 
 /** `view` is the page's, so that a number above can open its own. */
 export function FieldCard({field, disk, isPart, most, view, setView}: {field: Field; /** Under the view of the tokens. */ most?: ReactNode; disk: Told | null; /** The page is about more days than are drawn here. */ isPart?: boolean; view: View; setView: (view: View) => void}) {
@@ -192,7 +172,6 @@ export function FieldCard({field, disk, isPart, most, view, setView}: {field: Fi
   const [split, setSplit] = useState<By>('team');
   const [only, setOnly] = useState<number | null>(null);
   const [picked, pick] = useState<Mark | null>(null);
-  const [opened, setOpened] = useState<string | null>(null);
   const {tip, setTip, point} = useTip();
   const narrow = useMediaQuery('(max-width: 640px)');
 
@@ -259,9 +238,7 @@ export function FieldCard({field, disk, isPart, most, view, setView}: {field: Fi
             })}
           </HStack>
           <Text color="secondary">
-            {[since && since > field.from ? `Counted since ${dayName(since, false)}.` : '', about.one, view === 'tokens' ? 'Tokens are the pieces of text an AI reads and writes.' : '', by === 'team' ? 'A team is named after the agent that leads it.' : '',
-              !groups.length ? '' : narrow ? 'Tap one for its name.' : view === 'work' ? 'Point at one for its name, press it to open.' : view === 'questions' ? 'Point at one for its text.' : '',
-              cut.length ? `Too many to draw them all: ${cut.join(', ')} left out, the oldest or shortest.` : ''].filter(Boolean).join(' ')}
+            {[since && since > field.from ? `Counted since ${dayName(since, false)}.` : '', about.one, cut.length ? `Too many to draw them all: ${cut.join(', ')} left out, the oldest or shortest.` : ''].filter(Boolean).join(' ')}
           </Text>
           {view === 'tokens' && tokens.total.price && <Text type="supporting" color="secondary">A list price is not a bill: a subscription does not pay by token. “At least”: some of it has no price.</Text>}
           {view === 'tokens' && most}
@@ -277,7 +254,7 @@ export function FieldCard({field, disk, isPart, most, view, setView}: {field: Fi
       </Card>
       {tiles.length > 0 && (
         <div style={{display: 'grid', gridTemplateColumns: narrow ? 'minmax(0, 1fr)' : `repeat(${tiles.length}, minmax(0, 1fr))`, gap: 12, alignItems: 'start'}}>
-          {tiles.map(tile => <TileCard key={tile.title} tile={tile} isOpen={opened === tile.title} toggle={() => setOpened(opened === tile.title ? null : tile.title)} />)}
+          {tiles.map(tile => <TileCard key={tile.title} tile={tile} />)}
         </div>
       )}
       {tip && <TipBox tip={tip} />}

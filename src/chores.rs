@@ -852,7 +852,7 @@ async fn prompt(host: &Host, pane: &str, kind: &str, expect: Expect<'_>, text: &
 /// resource held or queued for in its tree, a kept process, or a background shell.
 fn waits(s: &State, id: &str, a: &crate::state::Agent, screen: &str, now: DateTime<Utc>) -> bool {
     use crate::recommend::Keep;
-    crate::doctor::held(s, id).is_some()
+    crate::doctor::held(s, id, now).is_some()
         || crate::stuck::background_shell(screen)
         || crate::recommend::keeps(s, id, a, now)
             .iter()
@@ -1763,6 +1763,7 @@ mod tests {
         s.blockers.insert(
             "b".into(),
             crate::state::Blocker {
+                agent: None,
                 task: Some("t".into()),
                 what: "the build".into(),
                 owner: None,
@@ -2512,6 +2513,7 @@ mod tests {
                 actor(agent, crate::event::ActorKind::Agent),
                 "p",
                 Known::BlockerRaised(BlockerRaised {
+                    agent: None,
                     what: "waiting on a review".into(),
                     owner: None,
                     unblocks_when: None,

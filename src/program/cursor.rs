@@ -5,7 +5,7 @@ use anyhow::Result;
 
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{Blocking, ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
-use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
+use super::start::{At, BeforeBrief, Coordinator, Guard, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 /// It runs on its own bundled node, so both process tables give it this name
@@ -20,6 +20,7 @@ pub(super) const PROGRAM: Program = Program {
     queues_input: false,
     takes_in: false,
     token_log: TokenLog::No,
+    conversations: &[],
     compaction: Compaction::Before,
     cache_dir: Some("cursor"),
     ends_turn_with: None,
@@ -41,12 +42,14 @@ pub(super) const PROGRAM: Program = Program {
         home: None,
         before_brief: BeforeBrief::NoBlockingScreen,
         args: Some(args),
+        proof: None,
         log_flag: None,
         resume: None,
         resume_word: "--resume",
         command_env: None,
         // It has no flag for a system prompt: the rules open its first message.
         coordinator: Coordinator::Args(&["{prompt}\n\n{opening}"]),
+        guard: Guard::No,
         strongest: &[],
         t3code: None,
     },
@@ -60,6 +63,7 @@ pub(super) const PROGRAM: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking {
         levels: &[&["--force"]],
         signalled: false,

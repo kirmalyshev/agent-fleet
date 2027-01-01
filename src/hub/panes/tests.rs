@@ -32,10 +32,14 @@ struct Mux {
     calls: Vec<(String, Value)>,
     /// How far the pane is scrolled back, and whether `pane.scroll` is refused.
     scrolled: (u64, bool),
+    /// The rows herdr keeps above the screen; `None` says none of it, as an older herdr.
+    above: Option<u64>,
     /// How many calls of a method are acted on and get no answer.
     lost: BTreeMap<&'static str, u32>,
-    /// This call is acted on, and herdr hangs from there.
+    /// This call is acted on, and herdr hangs from there for as long as it is named here.
     hangs: Option<&'static str>,
+    /// How long the answer to a call of a method is on its way: what it says is from before.
+    late: BTreeMap<&'static str, Duration>,
     /// The pane is gone.
     closed: bool,
     /// herdr's id of the pane's terminal.
@@ -88,77 +92,84 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
     let listener = UnixListener::bind(sock).unwrap();
     tokio::spawn(async move {
         while let Ok((conn, _)) = listener.accept().await {
-            let (rd, mut wr) = conn.into_split();
-            let Ok(Some(line)) = BufReader::new(rd).lines().next_line().await else {
-                continue;
-            };
-            let req: Value = serde_json::from_str(&line).unwrap();
-            let method = req["method"].as_str().unwrap().to_string();
-            if method == "pane.process_info" || method == "agent.get" {
-                let wait = {
-                    let mux = mux.lock().unwrap();
-                    match method.as_str() {
-                        "agent.get" => mux.stuck,
-                        _ => mux.slow,
-                    }
-                };
-                tokio::time::sleep(wait).await;
-            }
-            let reply = {
-                let mut mux = mux.lock().unwrap();
-                match method.as_str() {
-                    // Asked with every check, so it is not among the writes a test counts.
-                    "pane.get" => {
-                        json!({ "result": { "pane": { "terminal_id": mux.terminal, "scroll": { "offset_from_bottom": mux.scrolled.0 } } } })
-                    }
-                    // The look before a held key; a history is read with another source.
-                    "pane.read" if req["params"]["source"] == "visible" => {
-                        json!({ "result": { "read": { "text": mux.screen } } })
-                    }
-                    "pane.scroll" if mux.scrolled.1 => {
-                        json!({ "error": { "code": "unknown_method" } })
-                    }
-                    "pane.process_info" if mux.closed => {
-                        json!({ "error": { "code": "pane_not_found" } })
-                    }
-                    "pane.process_info" => {
-                        json!({ "result": { "process_info": { "shell_pid": mux.cols } } })
-                    }
-                    "agent.get" => match &mux.agent {
-                        Some(name) => {
-                            json!({ "result": { "agent": { "agent": "claude", "name": name, "terminal_id": mux.terminal, "agent_status": mux.status } } })
-                        }
-                        None => json!({ "error": { "code": "agent_not_found" } }),
-                    },
-                    _ => {
-                        if method == "pane.send_input"
-                            && let Some(hub) = mux.prompts.take()
-                        {
-                            blocked(&hub);
-                        }
-                        mux.calls.push((method.clone(), req["params"].clone()));
-                        if method == "pane.scroll" {
-                            mux.scrolled.0 = 0;
-                        }
-                        json!({ "result": { "read": { "text": "older\nlines" } } })
-                    }
-                }
-            };
-            if mux.lock().unwrap().hangs == Some(method.as_str()) {
-                tokio::time::sleep(Duration::from_secs(600)).await;
-            }
-            let is_lost = match mux.lock().unwrap().lost.get_mut(method.as_str()) {
-                Some(left @ 1..) => {
-                    *left -= 1;
-                    true
-                }
-                _ => false,
-            };
-            if !is_lost {
-                let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
-            }
+            // Side by side, as herdr does: a call that hangs holds no other.
+            tokio::spawn(answer(conn, mux.clone()));
         }
     });
+}
+
+async fn answer(conn: tokio::net::UnixStream, mux: Arc<Mutex<Mux>>) {
+    let (rd, mut wr) = conn.into_split();
+    let Ok(Some(line)) = BufReader::new(rd).lines().next_line().await else {
+        return;
+    };
+    let req: Value = serde_json::from_str(&line).unwrap();
+    let method = req["method"].as_str().unwrap().to_string();
+    if method == "pane.process_info" || method == "agent.get" {
+        let wait = {
+            let mux = mux.lock().unwrap();
+            match method.as_str() {
+                "agent.get" => mux.stuck,
+                _ => mux.slow,
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+    let reply = {
+        let mut mux = mux.lock().unwrap();
+        match method.as_str() {
+            // Asked with every check, so it is not among the writes a test counts.
+            "pane.get" => {
+                json!({ "result": { "pane": { "terminal_id": mux.terminal, "scroll": { "offset_from_bottom": mux.scrolled.0, "max_offset_from_bottom": mux.above } } } })
+            }
+            // The look before a held key; a history is read with another source.
+            "pane.read" if req["params"]["source"] == "visible" => {
+                json!({ "result": { "read": { "text": mux.screen } } })
+            }
+            "pane.scroll" if mux.scrolled.1 => {
+                json!({ "error": { "code": "unknown_method" } })
+            }
+            "pane.process_info" if mux.closed => {
+                json!({ "error": { "code": "pane_not_found" } })
+            }
+            "pane.process_info" => {
+                json!({ "result": { "process_info": { "shell_pid": mux.cols } } })
+            }
+            "agent.get" => match &mux.agent {
+                Some(name) => {
+                    json!({ "result": { "agent": { "agent": "claude", "name": name, "terminal_id": mux.terminal, "agent_status": mux.status } } })
+                }
+                None => json!({ "error": { "code": "agent_not_found" } }),
+            },
+            _ => {
+                if method == "pane.send_input"
+                    && let Some(hub) = mux.prompts.take()
+                {
+                    blocked(&hub);
+                }
+                mux.calls.push((method.clone(), req["params"].clone()));
+                if method == "pane.scroll" {
+                    mux.scrolled.0 = 0;
+                }
+                json!({ "result": { "read": { "text": "older\nlines" } } })
+            }
+        }
+    };
+    while mux.lock().unwrap().hangs == Some(method.as_str()) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let late = mux.lock().unwrap().late.get(method.as_str()).copied();
+    tokio::time::sleep(late.unwrap_or_default()).await;
+    let is_lost = match mux.lock().unwrap().lost.get_mut(method.as_str()) {
+        Some(left @ 1..) => {
+            *left -= 1;
+            true
+        }
+        _ => false,
+    };
+    if !is_lost {
+        let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+    }
 }
 
 /// Removes a rig's folder, which a stand-in may still be starting in: under another name no
@@ -248,6 +259,8 @@ esac
         ),
     );
     let mux = Arc::new(Mutex::new(Mux {
+        above: None,
+        late: BTreeMap::new(),
         cols: 80,
         slow: Duration::ZERO,
         stuck: Duration::ZERO,
@@ -903,6 +916,52 @@ async fn a_prompt_that_comes_up_during_the_paste_gets_no_enter() {
     assert_eq!(rig.calls().len(), 3);
 }
 
+/// #3253: herdr keeps nothing above the screen of a program that draws on the alternate screen, so
+/// what is read back is the screen again. The page is told, to say why. The word comes with the
+/// look at the pane each second, which a history reads and does not make.
+#[tokio::test]
+async fn a_history_with_nothing_above_the_screen_says_so() {
+    let rig = rig().await;
+    rig.mux.lock().unwrap().above = Some(0);
+    let mut socket = rig.pane(LEAD).await;
+    say(&mut socket, json!({"type": "history"})).await;
+    assert_eq!(said(&mut socket).await["none_above"], true);
+    for (above, told) in [
+        (Some(40), Value::Null),
+        (Some(0), json!(true)),
+        (None, Value::Null),
+    ] {
+        rig.mux.lock().unwrap().above = above;
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            say(&mut socket, json!({"type": "history"})).await;
+            if said(&mut socket).await["none_above"] == told {
+                break;
+            }
+            assert!(Instant::now() < until, "{above:?} was never told");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// #3253, #2879: a phone asks for a history every 2 s in the task that types. It asks herdr for
+/// the text alone: a `pane.get` that hangs delays and fails none.
+#[tokio::test]
+async fn a_history_waits_for_no_pane_get() {
+    let rig = rig().await;
+    rig.mux.lock().unwrap().above = Some(0);
+    let mut socket = rig.pane(LEAD).await;
+    rig.mux.lock().unwrap().hangs = Some("pane.get");
+    let asked = Instant::now();
+    say(&mut socket, json!({"type": "history"})).await;
+    let history = said(&mut socket).await;
+    assert_eq!(history["text"], "older\nlines");
+    assert_eq!(history["none_above"], true, "as last seen");
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    rig.mux.lock().unwrap().hangs = None;
+}
+
 /// A phone's Read asks for less than the whole history.
 #[tokio::test]
 async fn history_is_as_long_as_asked_up_to_its_limit() {
@@ -1260,6 +1319,8 @@ async fn a_pane_scrolled_back_is_said_and_brought_down_before_what_is_typed() {
             break;
         }
     }
+    // The view's own check may tell of the scroll before the key is written.
+    until("the key is written", || rig.calls().len() == 2).await;
     assert_eq!(methods(&rig), ["pane.scroll", "pane.send_text"]);
     assert_eq!(rig.calls()[0].1["offset_from_bottom"], 0);
     // At the end already: no call of its own for the next key.
@@ -2043,11 +2104,20 @@ async fn starts_again(rig: &Rig) {
 async fn a_hub_that_ends_in_order_says_up_to_where_all_is_settled() {
     let rig = rig().await;
     let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
-    rig.mux.lock().unwrap().stuck = Duration::from_millis(100);
+    rig.mux.lock().unwrap().hangs = Some("pane.send_text");
     page.types(1, "\r", false).await;
+    until("the first call is under way", || rig.typed() == "\r").await;
     page.types(2, "b", false).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    starts_again(&rig).await;
+    // Read in turn, so its answer says that the second key was read too.
+    say(&mut page.socket, json!({"type": "probe", "n": 3})).await;
+    while next(&mut page.socket).await != json!({"type": "probed", "n": 3}) {}
+    // The call ends only once the hub does.
+    let ends = rig.hub.lock().unwrap().pane_names.ends.clone();
+    let answers = async {
+        until("the hub ends", || ends.is_ending()).await;
+        rig.mux.lock().unwrap().hangs = None;
+    };
+    tokio::join!(starts_again(&rig), answers);
     assert_eq!(page.end().await, "typed 1");
     assert_eq!(next_last(&mut page).await, Some(1));
     // The page sends the rest to the next hub, which does not know the name.
@@ -2081,6 +2151,169 @@ async fn next_last(page: &mut Named) -> Option<u64> {
             return v["n"].as_u64();
         }
     }
+}
+
+/// Every call that a view or a write makes.
+const CALLS: [&str; 4] = [
+    "agent.get",
+    "pane.read",
+    "pane.send_text",
+    "pane.process_info",
+];
+
+/// #2879: a call that is slow and answers is no gap: what waited behind it goes in whole.
+#[tokio::test]
+async fn what_waits_behind_a_slow_answer_is_typed_once_and_in_order() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    let slow = Duration::from_millis(2_500);
+    (rig.mux.lock().unwrap().late).insert("pane.send_text", slow);
+    page.types(1, "a", false).await;
+    until("the first is there", || rig.typed() == "a").await;
+    for (n, text) in [(2, "b"), (3, "c"), (4, "\r"), (5, "d")] {
+        page.types(n, text, false).await;
+    }
+    assert_eq!(page.end().await, "typed 1");
+    rig.mux.lock().unwrap().late.clear();
+    loop {
+        let end = page.end().await;
+        assert!(end.starts_with("typed"), "{end}");
+        if end == "typed 5" {
+            break;
+        }
+    }
+    assert_eq!(rig.typed(), "abc\rd");
+}
+
+/// #2879: nor does it go into a question that came up while that answer was on its way, whether
+/// the screen shows it or only herdr's late word.
+#[tokio::test]
+async fn what_waits_behind_a_slow_answer_is_not_typed_into_a_question() {
+    for (screen, is_told) in [("Sure?\n❯ 1. Yes", false), ("Shall I? [y/N]", true)] {
+        let rig = rig().await;
+        let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+        let slow = Duration::from_millis(2_500);
+        (rig.mux.lock().unwrap().late).insert("pane.send_text", slow);
+        page.types(1, "a", false).await;
+        until("the first is there", || rig.typed() == "a").await;
+        page.types(2, "1", false).await;
+        page.types(3, "\r", false).await;
+        rig.mux.lock().unwrap().screen = screen.into();
+        assert_eq!(page.end().await, "typed 1");
+        if is_told {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            rig.mux.lock().unwrap().status = "blocked";
+        }
+        assert_eq!(page.end().await, "2-2 not_sent", "{screen}");
+        assert_eq!(page.end().await, "3-3 not_sent", "{screen}");
+        assert_eq!(rig.typed(), "a", "{screen}");
+    }
+}
+
+/// #2879: herdr is back and slow, its word of the question comes later than the question, and the
+/// screen's rules do not know it: one answer from before that word is no proof.
+#[tokio::test]
+async fn what_was_held_waits_for_the_late_word_of_a_slow_herdr_too() {
+    let slow = Duration::from_millis(550);
+    // Held for a moment, and for longer; and a look that began before the word and ends after it.
+    for (held, calls) in [(200, &CALLS[..]), (500, &CALLS[..]), (500, &["pane.read"])] {
+        let rig = rig().await;
+        let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+        rig.away(true);
+        page.types(1, "\r", false).await;
+        tokio::time::sleep(Duration::from_millis(held)).await;
+        {
+            let mut mux = rig.mux.lock().unwrap();
+            mux.screen = "Shall I? [y/N]".into();
+            mux.late = calls.iter().map(|c| (*c, slow)).collect();
+        }
+        rig.away(false);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        rig.mux.lock().unwrap().status = "blocked";
+        assert_eq!(page.end().await, "1-1 not_sent", "{held} ms, {calls:?}");
+        assert_eq!(rig.typed(), "", "{held} ms, {calls:?}");
+    }
+}
+
+/// #2879: each check has its own time, so a herdr that is slow at every call is typed into.
+#[tokio::test]
+async fn what_was_held_is_typed_when_every_check_is_slow_and_answered() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    rig.mux.lock().unwrap().late = CALLS.map(|c| (c, Duration::from_millis(600))).into();
+    page.types(1, "\r", false).await;
+    page.types(2, "\r", false).await;
+    page.types(3, "b", false).await;
+    for n in 1..=3 {
+        assert_eq!(page.end().await, format!("typed {n}"));
+    }
+    assert_eq!(rig.typed(), "\r\rb");
+}
+
+/// #2879: herdr takes a key and is silent from there on, to the view's own checks too. It is named
+/// on the view it was typed into, with what waits behind it.
+#[tokio::test]
+async fn a_herdr_that_never_answers_again_is_named_on_the_same_view() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    let since = Instant::now();
+    page.types(1, "a", false).await;
+    rig.mux.lock().unwrap().hangs = Some("pane.send_text");
+    until("the key is there", || rig.typed() == "a").await;
+    rig.mux.lock().unwrap().late = CALLS.map(|c| (c, Duration::from_secs(600))).into();
+    page.types(2, "b", false).await;
+    assert_eq!(page.end().await, "1-1 may_have_arrived");
+    assert_eq!(page.end().await, "2-2 not_sent");
+    let took = since.elapsed();
+    assert!(took >= Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert_eq!(rig.typed(), "a");
+}
+
+/// #2879: a call under way holds neither its page nor the view of a pane that closes.
+#[tokio::test]
+async fn a_page_or_a_pane_that_goes_while_a_write_hangs_is_gone_at_once() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    rig.mux.lock().unwrap().hangs = Some("pane.send_text");
+    page.types(1, "a", false).await;
+    until("it hangs", || rig.typed() == "a").await;
+    let since = Instant::now();
+    drop(page);
+    let (mut page, known) = Named::on(&rig, LEAD, "p", 1, 0).await;
+    assert!(known);
+    rig.mux.lock().unwrap().closed = true;
+    loop {
+        let v = next(&mut page.socket).await;
+        assert!(!v.is_null(), "the view ended without a word");
+        if v["type"] == "gone" {
+            assert_eq!(v["reason"], "the pane is closed");
+            break;
+        }
+    }
+    assert!(since.elapsed() < Duration::from_secs(3), "the write's time");
+    assert_eq!(rig.typed(), "a");
+}
+
+/// #2879: a scroll is no write: one that is slow makes the look before it old.
+#[tokio::test]
+async fn a_slow_scroll_to_the_end_is_followed_by_a_new_look() {
+    let rig = rig().await;
+    let (mut page, _) = Named::on(&rig, LEAD, "p", 0, 0).await;
+    {
+        let mut mux = rig.mux.lock().unwrap();
+        mux.scrolled.0 = 40;
+        mux.hangs = Some("pane.scroll");
+    }
+    // Until the view knows of it a key goes in with no scroll.
+    while said(&mut page.socket).await != json!({"type": "scrolled", "back": true}) {}
+    page.types(1, "\r", false).await;
+    until("it scrolls", || !rig.calls().is_empty()).await;
+    rig.mux.lock().unwrap().screen = "Sure?\n❯ 1. Yes".into();
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    rig.mux.lock().unwrap().hangs = None;
+    assert_eq!(page.end().await, "1-1 not_sent");
+    assert_eq!(rig.typed(), "");
 }
 
 /// An update in the middle of typing, again and again: whole, in order, once, and nothing named.

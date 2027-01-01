@@ -403,7 +403,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
           </StackItem>
           <TitleStart />
         </HStack>
-        <EmptyState headingLevel={2} title="Nobody to show" description="No coordinator or lead is up. Start one: agent-fleet coordinator claude" />
+        <EmptyState headingLevel={2} title="No agent to show" />
       </VStack>
     );
   }

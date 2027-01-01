@@ -164,6 +164,14 @@ pub(crate) fn save(data: &Path, r: &Record) {
     }
 }
 
+/// The record as `before` had it: the start noted since did not happen.
+pub(crate) fn put_back(data: &Path, agent: &str, before: Read) {
+    match before {
+        Read::Found(r) => save(data, &r),
+        _ => remove(data, agent),
+    }
+}
+
 pub(crate) fn remove(data: &Path, agent: &str) {
     // What the status line last named goes with the record; a later run writes it anew.
     let _ = std::fs::remove_file(crate::context_snapshot::session_file(data, agent));
@@ -413,6 +421,7 @@ impl Own {
             ["-c", v] => {
                 v.starts_with("projects={")
                     || *v == "check_for_update_on_startup=false"
+                    || crate::program::CODEX_GUARD.iter().any(|g| v.starts_with(g))
                     || (v.starts_with("mcp_servers.") && v.ends_with(".enabled=false"))
             }
             // The log file the host gives a program that writes its failures there.

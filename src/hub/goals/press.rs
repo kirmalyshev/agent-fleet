@@ -25,12 +25,15 @@ use super::super::{
 use crate::event::{
     AnswerMarked, Body, DecisionRestored, DecisionStruck, Envelope, GoalAccepted,
     GoalChangeAccepted, GoalChangeRefused, GoalChanged, GoalClosed, GoalCreated, GoalGiven,
-    GoalMoved, GoalOutcome, GoalReopened, GoalReturned, Known, LinkRole, MsgSent, TaskGoalSet,
-    over_goal_limit,
+    GoalMoved, GoalNoQuestions, GoalOrdered, GoalOutcome, GoalPaused, GoalReopened, GoalResumed,
+    GoalReturned, GoalRoundAnswered, GoalUnderstood, GoalWorkflow, Known, LinkRole, MsgSent,
+    RoundAnswer, TaskGoalSet, TaskOrdered, WorkflowMode, over_goal_limit,
 };
+use crate::priority::{goals_in_queue, project_at};
 use crate::state::decisions::{Book, Entry, Kind, Standing, because};
 use crate::state::{
-    AskState, Goal, GoalPhase, MAX_LINKS, State, WorkProposal, WorkProposalState, web_address,
+    AskState, Goal, GoalPhase, MAX_LINKS, State, TaskRow, WorkProposal, WorkProposalState,
+    web_address,
 };
 
 /// How many presses are remembered, so a retried one is taken once.
@@ -66,8 +69,23 @@ fn goal_named(k: &Known) -> Option<&str> {
         Known::GoalMoved(d) => &d.goal,
         Known::GoalReopened(d) => &d.goal,
         Known::GoalReturned(d) => &d.goal,
+        Known::GoalRoundAnswered(d) => &d.goal,
+        Known::GoalUnderstood(d) => &d.goal,
+        Known::GoalWorkflow(d) => &d.goal,
+        Known::GoalPaused(d) => &d.goal,
+        Known::GoalResumed(d) => &d.goal,
         _ => return None,
     })
+}
+
+/// What "Change" on a goal's page does to its stages.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StageAct {
+    Interview,
+    Skip,
+    Pause,
+    Resume,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +98,42 @@ pub(in crate::hub) struct GoalPress {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case")]
 enum Action {
+    /// Answers to the open round of a goal's lead (#3035); `rest`: "All as recommended".
+    Round {
+        goal: String,
+        round: String,
+        #[serde(default)]
+        answers: Vec<RoundAnswer>,
+        #[serde(default)]
+        rest: bool,
+        via: String,
+    },
+    /// "Yes, that is it" on the summary.
+    Understood {
+        goal: String,
+        summary: String,
+    },
+    /// "Not yet" on the summary, with what is not right.
+    NotUnderstood {
+        goal: String,
+        summary: String,
+        words: String,
+        via: String,
+    },
+    /// "Ask me first", "Start without questions", "Pause" and "Resume" on a goal's page.
+    Stages {
+        goal: String,
+        act: StageAct,
+        #[serde(default)]
+        why: String,
+        #[serde(default)]
+        ends: String,
+        until: Option<DateTime<Utc>>,
+    },
+    /// "Start without questions" at a Start new text.
+    NoQuestions {
+        start: String,
+    },
     /// "Add a link" on a goal's page.
     Link {
         goal: String,
@@ -105,6 +159,15 @@ enum Action {
     Lead {
         project: String,
         lead: Option<String>,
+    },
+    /// An arrow of "In order": the goal, or the task, goes `up` or down past `past`, which the
+    /// page showed beside it. The hub says where that is; the page names no order and no writer.
+    Place {
+        goal: Option<String>,
+        task: Option<String>,
+        #[serde(default)]
+        up: bool,
+        past: String,
     },
     /// "Order of projects", as the window left it.
     Order {
@@ -244,11 +307,17 @@ impl Action {
             | Self::Again { goal, .. }
             | Self::Give { goal, .. }
             | Self::Move { goal, .. }
-            | Self::Reopen { goal } => Some(goal),
+            | Self::Reopen { goal }
+            | Self::Round { goal, .. }
+            | Self::Understood { goal, .. }
+            | Self::NotUnderstood { goal, .. }
+            | Self::Stages { goal, .. } => Some(goal),
             Self::Link { .. }
+            | Self::NoQuestions { .. }
             | Self::Proposal { .. }
             | Self::Unstart { .. }
             | Self::Lead { .. }
+            | Self::Place { .. }
             | Self::Order { .. }
             | Self::Task { .. }
             | Self::Given { .. }
@@ -441,8 +510,29 @@ impl Hub {
         Ok(answer)
     }
 
+    /// "Start without questions": the goal made from the Start new text `start` begins with none.
+    pub(in crate::hub) fn no_questions(
+        &mut self,
+        start: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), Reject> {
+        let body = Known::GoalNoQuestions(GoalNoQuestions {
+            start: start.to_string(),
+        });
+        let e = checked(event("default", now, body, None))?;
+        if let Some(why) = self.state.refuses_stages(&e) {
+            return Err(Reject::Conflict(why));
+        }
+        self.append_all(vec![e])?;
+        Ok(())
+    }
+
     fn press_once(&mut self, p: &GoalPress, now: DateTime<Utc>) -> Result<Value, Refused> {
         match &p.action {
+            Action::NoQuestions { start } => {
+                self.no_questions(start, now)?;
+                return Ok(answer(now, false));
+            }
             Action::Link {
                 goal,
                 url,
@@ -474,6 +564,12 @@ impl Hub {
                 let on = crate::writers::WRITERS_ON;
                 return self.press_lead(project, lead.as_deref(), &p.press, now, on);
             }
+            Action::Place {
+                goal,
+                task,
+                up,
+                past,
+            } => return self.press_place(goal.as_deref(), task.as_deref(), *up, past, now),
             Action::Order { projects } => {
                 return self.press_order(projects, now, crate::writers::WRITERS_ON);
             }
@@ -719,11 +815,104 @@ impl Hub {
                     "the goal cannot be reopened so",
                 )
             }
-            Action::Link { .. }
+            Action::Round {
+                round,
+                answers,
+                rest,
+                via,
+                ..
+            } => {
+                let d = GoalRoundAnswered {
+                    goal: id.clone(),
+                    answers: answers.clone(),
+                    rest_as_recommended: *rest,
+                    not_yet: None,
+                    via: via.clone(),
+                };
+                let events = vec![at(Known::GoalRoundAnswered(d), Some(round))];
+                (
+                    events,
+                    format!(
+                        "answered your questions (`agent-fleet goal interview {id}` shows them)"
+                    ),
+                    "these answers change nothing",
+                )
+            }
+            Action::Understood { summary, .. } => {
+                let d = GoalUnderstood { goal: id };
+                let events = vec![at(Known::GoalUnderstood(d), Some(summary))];
+                (
+                    events,
+                    "said yes to your summary: the work may start".into(),
+                    "there is no summary to say yes to",
+                )
+            }
+            Action::NotUnderstood {
+                summary,
+                words,
+                via,
+                ..
+            } => {
+                let d = GoalRoundAnswered {
+                    goal: id,
+                    answers: Vec::new(),
+                    rest_as_recommended: false,
+                    not_yet: Some(words.clone()),
+                    via: via.clone(),
+                };
+                let events = vec![at(Known::GoalRoundAnswered(d), Some(summary))];
+                (
+                    events,
+                    format!("said not yet to your summary: {words}"),
+                    "there is no summary to say not yet to",
+                )
+            }
+            Action::Stages {
+                act,
+                why,
+                ends,
+                until,
+                ..
+            } => {
+                let workflow = |mode| {
+                    Known::GoalWorkflow(GoalWorkflow {
+                        goal: id.clone(),
+                        mode,
+                        words: None,
+                    })
+                };
+                let (body, said) = match act {
+                    StageAct::Interview => (
+                        workflow(WorkflowMode::Interview),
+                        "asks to be asked first: nothing new starts before their yes".to_string(),
+                    ),
+                    StageAct::Skip => (
+                        workflow(WorkflowMode::None),
+                        "lets the goal start without questions".into(),
+                    ),
+                    StageAct::Pause => (
+                        Known::GoalPaused(GoalPaused {
+                            goal: id.clone(),
+                            why: why.clone(),
+                            ends: ends.clone(),
+                            until: *until,
+                        }),
+                        format!("paused it: {why}"),
+                    ),
+                    StageAct::Resume => (
+                        Known::GoalResumed(GoalResumed { goal: id.clone() }),
+                        "resumed it".into(),
+                    ),
+                };
+                (vec![at(body, None)], said, "the goal does not stand so")
+            }
+            Action::NoQuestions { .. }
+            | Action::Link { .. }
             | Action::Proposal { .. }
             | Action::Unstart { .. }
             | Action::Lead { .. }
             | Action::Order { .. }
+            | Action::Place { .. }
             | Action::TakeBack { .. }
             | Action::Task { .. }
             | Action::Given { .. }
@@ -771,6 +960,9 @@ impl Hub {
                 return Err(Reject::Conflict(why).into());
             }
             let e = checked(e)?;
+            if let Some(why) = trial.refuses_stages(&e) {
+                return Err(Reject::Conflict(why).into());
+            }
             let of = |state: &State| {
                 let task = e.task.as_ref().and_then(|t| state.tasks.get(t));
                 let goal = match &e.body {
@@ -853,9 +1045,10 @@ impl Hub {
             return Err(conflict("the task is under no goal"));
         };
         self.refuses_held(&told)?;
+        let named = (t.own_title(task)).map_or(task.to_string(), |x| format!("\"{x}\""));
         let said = match goal {
-            Some(_) => format!("put \"{}\" under it", t.title),
-            None => format!("took \"{}\" off it", t.title),
+            Some(_) => format!("put {named} under it"),
+            None => format!("took {named} off it"),
         };
         let events = vec![hang(&t.project, task, goal, now)];
         let no = "no open goal to put it under";
@@ -1351,6 +1544,83 @@ impl Hub {
         if !events.is_empty() {
             self.append_all(events)?;
         }
+        Ok(json!({ "now": now }))
+    }
+
+    fn press_place(
+        &mut self,
+        goal: Option<&str>,
+        task: Option<&str>,
+        up: bool,
+        past: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value, Refused> {
+        let changed = || conflict("the order changed; look again");
+        let state = &self.state;
+        let queue = goals_in_queue(state);
+        let project = |goal: &str| state.goals.get(goal).map_or("", |g| g.project.as_str());
+        // What the page draws as one list: the goals, or a goal's tasks that nobody has begun.
+        let (moved, list): (&str, Vec<&str>) = match (goal, task) {
+            (Some(goal), None) => (goal, queue.iter().map(|(id, _)| *id).collect()),
+            (None, Some(task)) => {
+                let Some((_, tasks)) = queue.iter().find(|(_, t)| t.contains(&task)) else {
+                    return Err(changed());
+                };
+                let is_free = |id: &&str| {
+                    let t = state.tasks.get(*id);
+                    t.and_then(|t| state.task_row(id, t)) == Some(TaskRow::NotStarted)
+                };
+                (task, tasks.iter().copied().filter(is_free).collect())
+            }
+            _ => return Err(Reject::BadRequest("name a goal or a task".into()).into()),
+        };
+        let Some(at) = list.iter().position(|id| *id == moved) else {
+            return Err(changed());
+        };
+        let beside = if up { at.checked_sub(1) } else { Some(at + 1) };
+        if beside.and_then(|i| list.get(i)) != Some(&past) {
+            return Err(changed());
+        }
+        let same_place = |other: &str| {
+            goal.is_none() || project_at(state, project(other)) == project_at(state, project(moved))
+        };
+        if !same_place(past) {
+            return Err(conflict(
+                "projects stand in their own order first; change it there",
+            ));
+        }
+        // Down, with nothing left to stand before: what was below goes above instead.
+        let (id, before) = if up {
+            (moved, past)
+        } else {
+            match list.get(at + 2).filter(|next| same_place(next)) {
+                Some(next) => (moved, *next),
+                None => (past, moved),
+            }
+        };
+        let e = match goal {
+            Some(_) => {
+                let body = Known::GoalOrdered(GoalOrdered {
+                    goal: id.into(),
+                    before: Some(before.into()),
+                });
+                event(project(id), now, body, None)
+            }
+            None => {
+                let body = Known::TaskOrdered(TaskOrdered {
+                    before: Some(before.into()),
+                });
+                let of = state.tasks.get(id).map_or("", |t| t.project.as_str());
+                let mut e = event(of, now, body, None);
+                e.task = Some(id.into());
+                e
+            }
+        };
+        let e = checked(e)?;
+        if let Some(why) = state.refuses_order(&e) {
+            return Err(conflict(&why));
+        }
+        self.append_all(vec![e])?;
         Ok(json!({ "now": now }))
     }
 

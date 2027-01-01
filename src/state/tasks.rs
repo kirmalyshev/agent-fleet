@@ -134,6 +134,110 @@ pub struct Task {
     /// that gave the task up, not one that only went down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub let_go: Option<String>,
+    /// The `reason` of the `task.state` that ended it, or what was said of the end later
+    /// (#3172); gone once somebody claims it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The end of its newest blocker (#3185): `None` too in a state from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freed: Option<Freed>,
+}
+
+/// Whom a task waits for (#3241), the one that keeps the fleet furthest from going on by itself
+/// first. Worked out from what is recorded: nothing stores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskWaitKind {
+    Operator,
+    Outside,
+    /// No party is named: never guessed to be outside.
+    NotSaid,
+    Inside,
+}
+
+/// What a waiting task says instead of that it is in work.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskWait {
+    pub kind: TaskWaitKind,
+    /// As a page names them; none when not said.
+    pub who: Option<String>,
+    pub what: String,
+    /// None for a task before it: nothing records since when.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+    /// A blocker holds it, which a time can end; a question and a task before it have none.
+    pub timed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub again: Option<DateTime<Utc>>,
+    /// Its owner agent does not work, or it has none.
+    pub idle: bool,
+    /// The task reads `waits` in place of `working`: a blocker or a task before it holds it, or
+    /// nobody works on it. An open question alone stops no agent.
+    pub holds: bool,
+}
+
+impl TaskWait {
+    /// For a list: for whom, and per kind only what helps. `task show` has the whole sentence,
+    /// the `Display`.
+    pub(crate) fn short(&self, now: DateTime<Utc>) -> String {
+        let time = |t: DateTime<Utc>| match t.date_naive() == now.date_naive() {
+            true => t.format("%H:%MZ").to_string(),
+            false => t.format("%-d %b %H:%MZ").to_string(),
+        };
+        let who = self.who.as_deref().unwrap_or_default();
+        let mut out = match self.kind {
+            TaskWaitKind::Operator => "Waits for the operator".to_string(),
+            TaskWaitKind::Outside => format!("Waits for {who}, outside the fleet"),
+            TaskWaitKind::Inside => format!("Waits for {who}"),
+            TaskWaitKind::NotSaid => "Waits, for whom is not said".to_string(),
+        };
+        if let Some(since) = self.since {
+            out += &format!(" · since {}", time(since));
+        }
+        let outside = self.kind == TaskWaitKind::Outside;
+        match self.again {
+            Some(again) => out += &format!(" · next look {}", time(again)),
+            None if outside && self.timed => out += " · no next look set",
+            None => {}
+        }
+        if outside && self.idle {
+            out += " · no agent works on it";
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for TaskWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let time = |t: DateTime<Utc>| t.format("%-d %b %H:%MZ");
+        let who = self.who.as_deref().unwrap_or_default();
+        match self.kind {
+            TaskWaitKind::Operator => write!(f, "waits for the operator")?,
+            TaskWaitKind::Outside => write!(f, "waits for {who}, outside the fleet")?,
+            TaskWaitKind::Inside => write!(f, "waits for {who}, inside the fleet")?,
+            TaskWaitKind::NotSaid => write!(f, "waits (for whom is not said): {}", self.what)?,
+        }
+        if let Some(since) = self.since {
+            write!(f, ", since {}", time(since))?;
+        }
+        match self.again {
+            Some(again) => write!(f, ", looked at again {}", time(again))?,
+            None if self.timed => write!(f, ", no time is set to look again")?,
+            None => {}
+        }
+        if self.idle && self.kind != TaskWaitKind::Inside {
+            write!(f, "; no agent works on it")?;
+        }
+        Ok(())
+    }
+}
+
+/// A `blocker.resolved` of a task, and what had held it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Freed {
+    pub event: String,
+    pub at: DateTime<Utc>,
+    pub what: String,
 }
 
 /// A due time, the `task.due` that set it, and whom it has rung.
@@ -152,6 +256,9 @@ pub struct Rung {
     pub day: i64,
     /// `<recipient> <assignment>` of each ring of that day.
     pub heard: BTreeSet<String>,
+    /// When the message of the pieces nobody holds last named it (#3172).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DateTime<Utc>>,
 }
 
 /// One ring a due task asks for.
@@ -224,6 +331,12 @@ impl Serialize for Task {
         }
         if let Some(let_go) = &self.let_go {
             out.serialize_entry("let_go", let_go)?;
+        }
+        if let Some(reason) = &self.reason {
+            out.serialize_entry("reason", reason)?;
+        }
+        if let Some(freed) = &self.freed {
+            out.serialize_entry("freed", freed)?;
         }
         out.serialize_entry("state", &self.state())?;
         out.end()
@@ -337,6 +450,10 @@ struct TaskJson {
     due: Option<Due>,
     #[serde(default)]
     let_go: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    freed: Option<Freed>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -367,6 +484,8 @@ impl<'de> Deserialize<'de> for Task {
             record: t.record,
             due: t.due,
             let_go: t.let_go,
+            reason: t.reason,
+            freed: t.freed,
         })
     }
 }
@@ -414,6 +533,14 @@ impl Task {
         }
     }
 
+    /// When the owner it has, or finished with, was given it.
+    pub(crate) fn begun_at(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            TaskPhase::Finished { assignment, .. } => assignment.as_deref().map(State::ulid_ts),
+            _ => self.assigned_at(),
+        }
+    }
+
     /// When its owner released it or ended, if nobody owns it since.
     pub(crate) fn released_at(&self) -> Option<DateTime<Utc>> {
         match &self.phase {
@@ -424,7 +551,7 @@ impl Task {
 
     /// Who held it last: also once it was given back (#2576), when no phase names an owner and
     /// `before` alone does.
-    fn last_held(&self) -> Option<&str> {
+    pub(crate) fn last_held(&self) -> Option<&str> {
         let given_back = || match self.phase {
             TaskPhase::Queued => self.before.as_ref().map(|b| b.agent.as_str()),
             _ => None,
@@ -568,6 +695,8 @@ pub(crate) fn task_for_test(
         record: None,
         due: None,
         let_go: None,
+        reason: None,
+        freed: None,
     }
 }
 
@@ -582,6 +711,9 @@ pub(super) enum TaskMove<'a> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Blocker {
+    /// The agent somebody above it keeps at rest on purpose (#2576): `State::kept`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub task: Option<String>,
     pub what: String,
     pub owner: Option<String>,
@@ -598,6 +730,30 @@ pub struct Blocker {
     pub since: DateTime<Utc>,
 }
 
+/// How long the word that an agent rests on purpose keeps its lead's rings away when it names no
+/// time (#2576): a forgotten one must not hide an idle agent for ever.
+const KEPT_FOR: chrono::Duration = chrono::Duration::days(7);
+
+impl Blocker {
+    /// Until when nobody is rung about the agent it keeps at rest.
+    pub(crate) fn quiet_until(&self) -> DateTime<Utc> {
+        self.wake_at.unwrap_or(self.since + KEPT_FOR)
+    }
+
+    /// `quiet_until` as it is typed and read, the form of a due time.
+    pub(crate) fn rests_until(&self) -> impl std::fmt::Display {
+        self.quiet_until().format("%Y-%m-%dT%H:%MZ")
+    }
+}
+
+/// An agent's id as a wait names it; any other name as it is.
+fn agent_name(id: &str) -> String {
+    match crate::event::is_agent_id(id) {
+        true => id.rsplit('/').next().unwrap_or(id).to_string(),
+        false => id.to_string(),
+    }
+}
+
 /// How long after a declared wait the agent may still be seen working before the wait counts as
 /// over: the turn that raised it is still ending.
 const WAIT_GRACE: chrono::Duration = chrono::Duration::minutes(2);
@@ -606,16 +762,15 @@ const WAIT_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 /// and gives it away seconds later, and in between it is nobody's news.
 const UNOWNED_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 
+/// Under a text that names a task by its id alone.
+pub const WHERE_TO_LOOK: &str = "What one is about: agent-fleet task show <task>";
+
 /// The start of the `WAKE` that tells an idle coordinator which tasks it can act on (#1779).
 pub const IDLE_WITH: &str = "idle with ";
 
 /// The 3 oldest of `tasks` by title, then how many more: one line, to type into a pane.
 pub fn named_tasks(tasks: &[(&str, &Task)]) -> String {
-    let shown: Vec<_> = tasks
-        .iter()
-        .take(3)
-        .map(|(_, t)| t.title.as_str())
-        .collect();
+    let shown: Vec<_> = tasks.iter().take(3).map(|(id, t)| t.said(id)).collect();
     match tasks.len().saturating_sub(3) {
         0 => shown.join("; "),
         more => format!("{} and {more} more", shown.join("; ")),
@@ -675,50 +830,39 @@ impl State {
     /// The rings open tasks past their due time ask for at `now` (#2656): one for each whole
     /// day of 24 hours since the due time, to the owner, else the task's lead, else the
     /// coordinator, whoever of them is an agent in the fleet tree. One that is away for a moment
-    /// is waited for. Who has heard a day is not asked again.
+    /// is waited for. Who has heard a day is not asked again. What nobody holds goes to each
+    /// lead in one message a day (#3172), which begins again when a piece joins it.
     pub fn due_rings(&self, now: DateTime<Utc>) -> Vec<DueRing> {
         let mut out = Vec::new();
+        let mut unheld: BTreeMap<String, Vec<(bool, &String, &Task, &Due)>> = BTreeMap::new();
         for (tid, t) in &self.tasks {
-            let Some(due) = &t.due else { continue };
-            if t.state().is_terminal() || now < due.at {
-                continue;
-            }
-            let owner = match &t.phase {
-                TaskPhase::Owned { owner, .. } => Some(owner),
-                TaskPhase::Orphaned {
-                    last_owner,
-                    assignment,
-                    ..
-                } if t.let_go.as_ref() != Some(assignment) => Some(last_owner),
-                _ => None,
-            };
-            let mut to = None;
-            let mut wait = false;
-            for id in [owner, t.lead.as_ref()].into_iter().flatten() {
-                match self.hears(id, now) {
-                    Hears::Yes(id) => to = Some(id),
-                    Hears::Wait => wait = true,
-                    Hears::No => continue,
-                }
-                break;
-            }
-            if wait {
-                continue;
-            }
-            let Some(to) = to.or_else(|| self.coordinator().map(str::to_string)) else {
+            let Some((due, to, held)) = self.due_to(t, now) else {
                 continue;
             };
             let day = (now - due.at).num_days();
-            let heard = due.rung.as_ref().is_some_and(|r| {
+            let rung = due.rung.as_ref();
+            let heard = rung.is_some_and(|r| {
                 day < r.day || day == r.day && r.heard.contains(&heard_as(&to, t))
             });
+            if !held {
+                let last = rung.and_then(|r| r.at);
+                let heard = match last {
+                    Some(at) => {
+                        now - at < chrono::Duration::days(1)
+                            && rung.is_some_and(|r| r.heard.contains(&heard_as(&to, t)))
+                    }
+                    None => heard,
+                };
+                unheld.entry(to).or_default().push((heard, tid, t, due));
+                continue;
+            }
             if heard {
                 continue;
             }
             let mut text = format!(
                 "due since {}: {}",
                 due.at.format("%Y-%m-%dT%H:%MZ"),
-                t.title
+                t.said(tid)
             );
             if let Some((_, b)) = self.holding(tid).next() {
                 text += &format!(" (blocked: {})", b.what);
@@ -731,7 +875,91 @@ impl State {
                 text,
             });
         }
+        for (to, mut all) in unheld {
+            // What was not named yet comes first.
+            all.sort_by_key(|(heard, _, _, due)| (*heard, due.at));
+            let (heard, first, t, _) = all[0];
+            if heard {
+                continue;
+            }
+            out.push(DueRing {
+                task: first.clone(),
+                project: t.project.clone(),
+                to,
+                text: self.unheld_text(&all),
+            });
+        }
         out
+    }
+
+    /// The one message of the due pieces that do not ring who holds them: nobody does, or one
+    /// the fleet cannot ring, such as a person.
+    fn unheld_text(&self, all: &[(bool, &String, &Task, &Due)]) -> String {
+        const NAMED: usize = 20;
+        let mut text = format!("{} due, for you to look at:", all.len());
+        for (_, tid, t, due) in all.iter().take(NAMED) {
+            let begun = match (t.owner(), t.last_held()) {
+                (Some(owner), _) => format!("{owner} holds it and is not rung"),
+                (None, None) => "nobody has begun".into(),
+                (None, Some(_)) => "nobody has it now".into(),
+            };
+            let since = due.at.format("%Y-%m-%dT%H:%MZ");
+            text += &format!("\n- {}: {begun}, due since {since}", t.said(tid));
+            if let Some((_, b)) = self.holding(tid).next() {
+                text += &format!(" (blocked: {})", b.what);
+            }
+            // Named by its id, it has that already.
+            if t.said(tid) != *tid {
+                text += &format!(" ({tid})");
+            }
+        }
+        if all.len() > NAMED {
+            text += &format!("\n- and {} more: agent-fleet task ls", all.len() - NAMED);
+        }
+        if (all.iter().take(NAMED)).any(|(_, tid, t, _)| t.own_title(tid).is_none()) {
+            text += &format!("\n{WHERE_TO_LOOK}");
+        }
+        text + "\nWhat nobody holds, give away: agent-fleet task add <task> --to <agent>. Later: agent-fleet task \
+                due <task> <time>. Not to be done: agent-fleet task done <task> --given-up \"<why>\""
+    }
+
+    /// The due time of `t` if it has passed at `now`, whom it rings, and whether that is the one
+    /// that holds it. None too while whom it would ring is away for a moment.
+    fn due_to<'a>(&self, t: &'a Task, now: DateTime<Utc>) -> Option<(&'a Due, String, bool)> {
+        let due = t.due.as_ref()?;
+        if t.state().is_terminal() || now < due.at {
+            return None;
+        }
+        let owner = match &t.phase {
+            TaskPhase::Owned { owner, .. } => Some(owner.as_str()),
+            TaskPhase::Orphaned {
+                last_owner,
+                assignment,
+                ..
+            } if t.let_go.as_ref() != Some(assignment) => Some(last_owner.as_str()),
+            _ => None,
+        };
+        let lead = t.lead.as_deref();
+        // Work nobody was given yet has no lead of its own: who planned it, if that one leads,
+        // else the leads above.
+        let planned = match (&t.phase, lead, t.created_by.as_deref()) {
+            (TaskPhase::Queued, None, Some(by)) => {
+                let by = self.current(by);
+                let own = self.lead_or_root(by).then_some(by);
+                own.into_iter().chain(self.chain(by)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let asked = owner.into_iter().map(|o| (o, true));
+        let others = lead.into_iter().chain(planned).map(|l| (l, false));
+        for (id, held) in asked.chain(others) {
+            match self.hears(id, now) {
+                Hears::Yes(id) => return Some((due, id, held)),
+                Hears::Wait => return None,
+                Hears::No => {}
+            }
+        }
+        Some((due, self.coordinator()?.to_string(), false))
     }
 
     fn hears(&self, id: &str, now: DateTime<Utc>) -> Hears {
@@ -745,26 +973,42 @@ impl State {
         }
     }
 
-    /// The hub's ring of a due task, as the log holds it: who heard which day.
+    /// The hub's ring of a due task, as the log holds it: who heard which day. A ring of a
+    /// piece nobody holds named all of them that were that recipient's.
     pub(super) fn note_due_ring(&mut self, task: &str, to: &str, at: DateTime<Utc>) {
-        let Some(t) = self.tasks.get_mut(task) else {
-            return;
+        let of = |t: &Task| {
+            let (_, who, held) = self.due_to(t, at)?;
+            (!held).then_some(who)
         };
-        let heard = heard_as(to, t);
-        let Some(due) = t.due.as_mut().filter(|d| d.at <= at) else {
-            return;
-        };
-        let day = (at - due.at).num_days();
-        let rung = due.rung.get_or_insert_with(|| Rung {
-            day,
-            heard: BTreeSet::new(),
-        });
-        if day > rung.day {
-            rung.day = day;
-            rung.heard.clear();
+        let unheld = self.tasks.get(task).and_then(of).is_some();
+        let mut named = vec![task.to_string()];
+        if unheld {
+            let theirs = |t: &Task| of(t).as_deref() == Some(to);
+            let others = self.tasks.iter().filter(|(id, t)| *id != task && theirs(t));
+            named.extend(others.map(|(id, _)| id.clone()));
         }
-        if day == rung.day {
-            rung.heard.insert(heard);
+        for task in named {
+            let Some(t) = self.tasks.get_mut(&task) else {
+                continue;
+            };
+            let heard = heard_as(to, t);
+            let Some(due) = t.due.as_mut().filter(|d| d.at <= at) else {
+                continue;
+            };
+            let day = (at - due.at).num_days();
+            let rung = due.rung.get_or_insert_with(|| Rung {
+                day,
+                heard: BTreeSet::new(),
+                at: None,
+            });
+            if day > rung.day {
+                rung.day = day;
+                rung.heard.clear();
+            }
+            if day == rung.day {
+                rung.heard.insert(heard);
+            }
+            rung.at = unheld.then_some(at);
         }
     }
 
@@ -789,9 +1033,38 @@ impl State {
         })
     }
 
+    /// The open tasks `id` gave back that nobody holds now: a lead that ends it is told them.
+    pub(crate) fn nobodys<'a>(&'a self, id: &str) -> Vec<&'a str> {
+        let back = self.given_back.get(id).into_iter().flat_map(|b| b.keys());
+        back.filter(|task| {
+            (self.tasks.get(*task))
+                .is_some_and(|t| t.owner_or_finisher().is_none() && !t.state().is_terminal())
+        })
+        .map(String::as_str)
+        .collect()
+    }
+
     /// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
     /// failed.
+    ///
+    /// For a page only: it has the title, and the count of reads of a title sees no call of this.
+    /// A message of the fleet asks `why_blocked_said`.
     pub(crate) fn why_blocked(&self, id: &str, task: &Task) -> Option<String> {
+        self.blocked_on(id, task, |_, t| crate::event::clean_title(&t.title))
+    }
+
+    /// `why_blocked` for a message of the fleet, not a page: a task before it is named as such a
+    /// message names one.
+    pub(crate) fn why_blocked_said(&self, id: &str, task: &Task) -> Option<String> {
+        self.blocked_on(id, task, |on, t| t.said(on).to_string())
+    }
+
+    fn blocked_on(
+        &self,
+        id: &str,
+        task: &Task,
+        name: impl Fn(&str, &Task) -> String,
+    ) -> Option<String> {
         if task.state() == TaskState::Failed {
             return Some("failed".into());
         }
@@ -800,8 +1073,100 @@ impl State {
         }
         task.blocked_by.iter().find_map(|on| {
             let t = self.tasks.get(on)?;
-            (!t.state().is_terminal()).then(|| format!("waits for: {}", t.title))
+            (!t.state().is_terminal()).then(|| format!("waits for: {}", name(on, t)))
         })
+    }
+
+    /// Whom the open task `id` waits for (#3241): its open questions, its holding blockers and
+    /// the tasks before it, the one of the first `TaskWaitKind`, the oldest of that kind. Words
+    /// only: no rule of a ring reads it.
+    pub(crate) fn task_wait(&self, id: &str, task: &Task) -> Option<TaskWait> {
+        if task.state().is_terminal() {
+            return None;
+        }
+        let idle = task.owner().is_none_or(|o| match self.agents.get(o) {
+            Some(a) => a.state != AgentState::Working && !a.bg_job,
+            None => true,
+        });
+        let wait = |kind, who: Option<String>, what: &str, since| TaskWait {
+            kind,
+            who,
+            what: what.to_string(),
+            since,
+            timed: false,
+            again: None,
+            idle,
+            holds: idle,
+        };
+        let mut all = Vec::new();
+        for x in self.asks.values() {
+            let Some(a) = x.open().filter(|a| a.task.as_deref() == Some(id)) else {
+                continue;
+            };
+            let asked = match x {
+                AskState::Passed(_) => None,
+                _ => self.answerer(a),
+            };
+            let (kind, who) = match asked {
+                Some(l) => (TaskWaitKind::Inside, Some(agent_name(&l))),
+                None => (TaskWaitKind::Operator, None),
+            };
+            all.push(wait(kind, who, &a.question, Some(a.since)));
+        }
+        for (_, b) in self.holding(id) {
+            let (kind, who) = self.party(b);
+            all.push(TaskWait {
+                timed: true,
+                again: b.wake_at,
+                ..wait(kind, who, &b.what, Some(b.since))
+            });
+        }
+        let before = task
+            .blocked_by
+            .iter()
+            .find(|on| (self.tasks.get(*on)).is_some_and(|t| !t.state().is_terminal()));
+        if let Some(on) = before {
+            let on = on.strip_prefix("task:").unwrap_or(on);
+            all.push(wait(TaskWaitKind::Inside, Some(on.to_string()), "", None));
+        }
+        let stopped = self.holding(id).next().is_some() || before.is_some();
+        let named = all.into_iter().min_by_key(|w| (w.kind, w.since))?;
+        Some(TaskWait {
+            holds: idle || stopped,
+            ..named
+        })
+    }
+
+    /// Who has to act on a blocker, from its `pid` and `owner` as typed.
+    fn party(&self, b: &Blocker) -> (TaskWaitKind, Option<String>) {
+        let owner = b.owner.as_deref().map(str::trim).filter(|o| !o.is_empty());
+        if let Some(o) = owner
+            && (o.starts_with("human:")
+                || o.eq_ignore_ascii_case("operator")
+                || o.eq_ignore_ascii_case("the operator"))
+        {
+            return (TaskWaitKind::Operator, None);
+        }
+        if let Some(pid) = b.pid {
+            return (TaskWaitKind::Inside, Some(format!("process {pid}")));
+        }
+        let Some(o) = owner else {
+            return (TaskWaitKind::NotSaid, None);
+        };
+        let mut known = self.agents.keys().chain(self.roles.keys());
+        let inside = crate::event::is_agent_id(o)
+            || o.starts_with("task:")
+            || o == crate::event::COORDINATOR
+            || self.tasks.contains_key(o)
+            || known.any(|a| a == o || agent_name(a) == o);
+        match inside {
+            true => {
+                let name = agent_name(o);
+                let name = name.strip_prefix("task:").unwrap_or(&name);
+                (TaskWaitKind::Inside, Some(name.to_string()))
+            }
+            false => (TaskWaitKind::Outside, Some(o.to_string())),
+        }
     }
 
     /// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the
@@ -810,9 +1175,52 @@ impl State {
         let worked = self.agents.get(id).and_then(|a| a.worked);
         self.blockers
             .values()
-            .filter(|b| b.task.is_none() && b.owner.is_none() && b.by == id)
+            .filter(|b| b.task.is_none() && b.owner.is_none() && b.agent.is_none() && b.by == id)
             .filter(|b| worked.is_none_or(|w| w <= b.since + WAIT_GRACE))
             .max_by_key(|b| b.since)
+    }
+
+    /// The word of a lead above `id`, or of a person, that it rests on purpose (#2576), with the
+    /// blocker's id. Unlike the agent's own wait it outlasts a turn: it ends when it is resolved,
+    /// at its time, when the agent is given a task after it, or with the agent. The latest word
+    /// decides, then its time: an older one that names a later time does not come back.
+    pub(crate) fn kept(&self, id: &str, now: DateTime<Utc>) -> Option<(&str, &Blocker)> {
+        self.agents.get(id)?;
+        let given = self.last_given(id);
+        self.blockers
+            .iter()
+            .filter(|(_, b)| b.agent.as_deref() == Some(id))
+            .filter(|(_, b)| given.is_none_or(|g| g <= b.since))
+            .max_by_key(|(_, b)| b.since)
+            .filter(|(_, b)| now < b.quiet_until())
+            .map(|(k, b)| (k.as_str(), b))
+    }
+
+    /// When `id` was last given an open task it holds.
+    fn last_given(&self, id: &str) -> Option<DateTime<Utc>> {
+        (self.tasks.values())
+            .filter(|t| t.owner() == Some(id) && !t.state().is_terminal())
+            .filter_map(|t| t.assigned_at())
+            .max()
+    }
+
+    /// Whether a word of `ts` that `agent` rests is news: none newer stands, and no task was
+    /// given to it since. An agent has one word, so the older ones go: whatever ends the new one
+    /// brings none of them back.
+    fn takes_rest(&mut self, agent: &str, ts: DateTime<Utc>) -> bool {
+        let of = |b: &Blocker| b.agent.as_deref() == Some(agent);
+        let newer = self.blockers.values().any(|b| of(b) && b.since > ts);
+        if newer || self.last_given(agent).is_some_and(|given| given > ts) {
+            return false;
+        }
+        self.blockers.retain(|_, b| !of(b));
+        true
+    }
+
+    /// Whether `actor` may keep `agent` at rest: a person, or somebody above it.
+    fn may_rest(&self, actor: &crate::event::Actor, agent: &str) -> bool {
+        actor.kind == ActorKind::Human
+            || (actor.id != agent && self.may_write_task(&actor.id, agent))
     }
 
     /// The open tasks the coordinator can act on now (#1779), oldest first: what its `WAKE`
@@ -861,7 +1269,8 @@ impl State {
                     .blocked_by
                     .iter()
                     .any(|d| self.tasks.get(d).is_none_or(|d| !d.state().is_terminal()));
-                let waits = owner.is_some_and(|o| self.wait_of(o).is_some());
+                let waits =
+                    owner.is_some_and(|o| self.wait_of(o).is_some() || self.kept(o, now).is_some());
                 !(asked || led || blocked || dep || waits)
             })
             .collect();
@@ -1048,6 +1457,34 @@ impl State {
         // is either such history or a write the sequencer already checked. Actor and one-PR
         // checks still apply to every modern attempt-carrying event.
         let legacy = !strict_attempts && e.re.is_none();
+        // #3172: said of an end afterwards. It moves nothing; only the kept reason changes.
+        if let Known::TaskState(d) = body
+            && d.said_later().is_some()
+        {
+            let TaskPhase::Finished {
+                outcome,
+                last_owner,
+                terminal,
+                ..
+            } = current
+            else {
+                return Err("the task has not ended: end it with those words".into());
+            };
+            let same = matches!(
+                (outcome, d.state),
+                (TaskOutcome::Completed, TaskState::Completed)
+                    | (TaskOutcome::Failed, TaskState::Failed)
+                    | (TaskOutcome::Canceled, TaskState::Canceled)
+            );
+            if !same || e.re != *terminal {
+                return Err("the words are of another end than the task's last".into());
+            }
+            let may = last_owner.as_deref();
+            if may.is_some_and(|owner| !self.may_write_task(actor, owner)) {
+                return Err(format!("{actor} did not own the task and is not its lead"));
+            }
+            return Ok(current.clone());
+        }
         if matches!(body, Known::TaskUnassigned(_) | Known::TaskState(_)) {
             let release = matches!(body, Known::TaskUnassigned(_));
             let attempt = match current {
@@ -1343,7 +1780,7 @@ impl State {
     }
 
     /// The repositories every host reports, keyed for `record_of`.
-    fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
+    pub(crate) fn connected_repos(&self) -> BTreeMap<String, std::path::PathBuf> {
         self.hosts
             .values()
             .flat_map(|h| {
@@ -1375,20 +1812,43 @@ impl State {
         if rec.kind != RecordKind::Issue {
             return None;
         }
-        self.tasks.iter().find_map(|(other_id, t)| {
-            if other_id == id || t.state().is_terminal() {
-                return None;
-            }
-            let other = record_of(other_id, t.url.as_deref(), &connected)?;
-            (other.kind == RecordKind::Issue && other.repo == rec.repo && other.n == rec.n).then(
-                || {
-                    format!(
-                        "{other_id} already tracks {}#{}: one issue is one task — use {other_id}, or `task rm` it first",
-                        rec.repo, rec.n
-                    )
-                },
-            )
-        })
+        let other_id = self.open_task_of(&rec, id)?;
+        Some(format!(
+            "{other_id} already tracks {}#{}: one issue is one task — use {other_id}, or `task rm` it first",
+            rec.repo, rec.n
+        ))
+    }
+
+    /// The open task, other than `but`, that tracks the issue `rec`.
+    pub(crate) fn open_task_of(&self, rec: &Record, but: &str) -> Option<&str> {
+        let connected = self.connected_repos();
+        let tracks = |id: &str, t: &Task| {
+            let other = record_of(id, t.url.as_deref(), &connected);
+            other.is_some_and(|o| o.kind == RecordKind::Issue && o.repo == rec.repo && o.n == rec.n)
+        };
+        (self.tasks.iter())
+            .find(|(id, t)| *id != but && !t.state().is_terminal() && tracks(id, t))
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// The issue `task` tracks.
+    pub(crate) fn issue_tracked(&self, task: &str) -> Option<Record> {
+        let t = self.tasks.get(task)?;
+        record_of(task, t.url.as_deref(), &self.connected_repos())
+            .filter(|r| r.kind == RecordKind::Issue)
+    }
+
+    /// Whether `id` leads the work on `t` or coordinates the fleet: not who only holds it. Of
+    /// work nobody holds, or ever held, a lead that planned it is one too.
+    pub(crate) fn leads_task(&self, id: &str, t: &Task) -> bool {
+        let id = self.current(id);
+        let by = t.last_held().or(t.created_by.as_deref());
+        self.coordinator() == Some(id)
+            || by.is_some_and(|by| self.above(id, by))
+            || t.lead.as_deref() == Some(id) && by != Some(id)
+            || (t.phase == TaskPhase::Queued || t.last_held().is_none())
+                && t.created_by.as_deref() == Some(id)
+                && self.lead_or_root(id)
     }
 
     /// Open tasks with no live owner, leaving out a `submitted` task that has no owner: that
@@ -1456,6 +1916,10 @@ impl State {
                 }
             }
         }
+        if gone {
+            self.blockers
+                .retain(|_, b| b.agent.as_deref() != Some(agent));
+        }
         if !released.is_empty() {
             self.blockers.retain(|_, b| {
                 b.task
@@ -1485,6 +1949,8 @@ impl State {
             record: None,
             due: None,
             let_go: None,
+            reason: None,
+            freed: None,
         })
     }
 }
@@ -1570,12 +2036,19 @@ impl State {
                             if t.state() != before_state {
                                 t.since = ts;
                             }
+                            t.reason = None;
                         }
                         if d.expect.is_some() {
                             t.expect = d.expect;
                         }
                         if d.lead.is_some() {
                             t.lead = d.lead.clone();
+                        }
+                        // A task ends the word that its new owner rests, also once it is done.
+                        if t.owner() == Some(&d.agent) && t.assigned_at() == Some(ts) {
+                            self.blockers.retain(|_, b| {
+                                b.agent.as_deref() != Some(&d.agent) || b.since >= ts
+                            });
                         }
                     }
                 }
@@ -1621,6 +2094,12 @@ impl State {
                                 t.since = ts;
                             }
                         }
+                        if let Known::TaskState(d) = k
+                            && t.state().is_terminal()
+                        {
+                            let said = d.said_later().or(d.reason.as_deref());
+                            t.reason = said.map(str::to_string);
+                        }
                         // #1222: a task that has ended waits on nothing.
                         if t.state().is_terminal() {
                             self.blockers.retain(|_, b| b.task.as_deref() != Some(id));
@@ -1660,10 +2139,20 @@ impl State {
                     t.blocked_by.remove(&d.on);
                 }
             }
+            // A word on another agent counts only from above it, and on no task.
+            Known::BlockerRaised(d)
+                if (d.agent.as_deref())
+                    .is_some_and(|a| e.task.is_some() || !self.may_rest(&e.actor, a)) => {}
             Known::BlockerRaised(d) => {
+                if let Some(agent) = &d.agent
+                    && !self.takes_rest(agent, ts)
+                {
+                    return;
+                }
                 self.blockers.insert(
                     e.id.clone(),
                     Blocker {
+                        agent: d.agent.clone(),
                         task: e.task.clone(),
                         what: d.what.clone(),
                         owner: d.owner.clone(),
@@ -1677,8 +2166,14 @@ impl State {
                 );
             }
             Known::BlockerResolved(_) => {
-                if let Some(re) = &e.re {
-                    self.blockers.remove(re);
+                if let Some(b) = e.re.as_ref().and_then(|re| self.blockers.remove(re))
+                    && let Some(t) = b.task.as_ref().and_then(|id| self.tasks.get_mut(id))
+                {
+                    t.freed = Some(Freed {
+                        event: e.id.clone(),
+                        at: ts,
+                        what: b.what,
+                    });
                 }
             }
             Known::Handoff(_) => {
@@ -1733,6 +2228,15 @@ pub(crate) fn record_of(
     }
 }
 
+/// The issue the task `id` is of.
+pub(crate) fn issue_record(
+    id: &str,
+    t: &Task,
+    connected: &BTreeMap<String, PathBuf>,
+) -> Option<Record> {
+    record_of(id, t.url.as_deref(), connected).filter(|r| r.kind == RecordKind::Issue)
+}
+
 /// Whether a task names a GitHub record at all — by its `task:<project>/<n>` id or by its
 /// url. The rule the owner's end and `repo rm` share: a record's task outlives its owner, a
 /// bare one does not (#785).
@@ -1765,6 +2269,20 @@ pub fn task_project(repo: &str) -> &str {
 /// runs `AGENT_FLEET_PROJECT=<repo name> agent-fleet task add <issue>`.
 pub fn task_id(repo: &str, issue: u64) -> String {
     format!("task:{}/{issue}", task_project(repo))
+}
+
+impl Task {
+    /// The title a message of the fleet may quote. None for a task of an issue or with a link:
+    /// its title may be a forge's words (#2573). Any link counts: `record_of` knows those of
+    /// GitHub alone, and none with a word behind the number.
+    pub(crate) fn own_title(&self, id: &str) -> Option<&str> {
+        (self.url.is_none() && issue_of(id).is_none()).then_some(self.title.as_str())
+    }
+
+    /// How such a message names the task: by that title, else by its id.
+    pub(crate) fn said<'a>(&'a self, id: &'a str) -> &'a str {
+        self.own_title(id).unwrap_or(id)
+    }
 }
 
 /// `task:<project>/<n>` with `n` all digits is the task of issue `n` of the repository the
@@ -3165,6 +3683,7 @@ mod tests {
         let owner = "agent:h/s/a";
         let blocker = |task: &str| {
             agent_ev(Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
@@ -3203,11 +3722,494 @@ mod tests {
         }
     }
 
+    /// #3241: one task of each kind of wait, and one that has none.
+    #[test]
+    fn a_waiting_task_says_for_whom_and_never_guesses_that_it_is_outside() {
+        let now = Utc::now();
+        let ago = |m: i64| now - chrono::Duration::minutes(m);
+        let agent = |n: &str| format!("agent:studio/acme/{n}");
+        let mut s = State::default();
+        let mut n = 0;
+        let mut put = |s: &mut State,
+                       by: &str,
+                       kind: &str,
+                       task: Option<&str>,
+                       m: i64,
+                       data: serde_json::Value| {
+            n += 1;
+            let who = by.split(':').next().unwrap();
+            let mut e = serde_json::json!({"id": format!("e{n:03}"), "v": 1, "ts": ago(m),
+                "actor": {"kind": who, "id": by}, "project": "acme/shop", "type": kind,
+                "data": data});
+            if let Some(task) = task {
+                e["task"] = serde_json::json!(task);
+            }
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        let tasks = [
+            (
+                "task:acme/shop#41",
+                "payments-implementer",
+                "Card payments: a sandbox key",
+            ),
+            (
+                "task:acme/shop#44",
+                "search-implementer",
+                "Search: rebuild the index",
+            ),
+            (
+                "task:acme/shop#47",
+                "checkout-implementer",
+                "Checkout: choose the shipping price",
+            ),
+            (
+                "task:acme/shop#52",
+                "notes-writer",
+                "Release notes for June",
+            ),
+            (
+                "task:acme/shop#55",
+                "reviews-implementer",
+                "Search: rank by reviews",
+            ),
+            (
+                "task:acme/shop#58",
+                "theme-implementer",
+                "Dark theme: contrast of prices",
+            ),
+        ];
+        for (task, name, title) in tasks {
+            let a = agent(name);
+            let up = serde_json::json!({"agent": a, "host": "studio", "state": "idle"});
+            put(&mut s, "host:studio", "agent.up", None, 300, up);
+            let made = serde_json::json!({"title": title});
+            put(&mut s, "human:p", "task.created", Some(task), 290, made);
+            let given = serde_json::json!({"agent": a});
+            put(&mut s, "human:p", "task.assigned", Some(task), 280, given);
+        }
+        let working = serde_json::json!({"agent": agent("theme-implementer"), "state": "working"});
+        put(&mut s, "host:studio", "agent.state", None, 5, working);
+        let held = [
+            (
+                "task:acme/shop#41",
+                "payments-implementer",
+                190,
+                serde_json::json!({
+                "what": "a sandbox key for the test payments", "owner": "Acme Pay support",
+                "unblocks_when": "they send the key", "wake_at": now + chrono::Duration::minutes(95)}),
+            ),
+            (
+                "task:acme/shop#44",
+                "search-implementer",
+                40,
+                serde_json::json!({
+                "what": "the new index fields", "owner": agent("catalogue-lead")}),
+            ),
+            (
+                "task:acme/shop#47",
+                "checkout-implementer",
+                65,
+                serde_json::json!({
+                "what": "free shipping from which price", "owner": "human:owner"}),
+            ),
+            (
+                "task:acme/shop#52",
+                "notes-writer",
+                25,
+                serde_json::json!({
+                "what": "the list of what changed"}),
+            ),
+        ];
+        for (task, name, m, data) in held {
+            put(&mut s, &agent(name), "blocker.raised", Some(task), m, data);
+        }
+        let after = serde_json::json!({"on": "task:acme/shop#44"});
+        put(
+            &mut s,
+            "human:p",
+            "task.dep.added",
+            Some("task:acme/shop#55"),
+            30,
+            after,
+        );
+
+        let of = |s: &State, n: u32| {
+            let id = format!("task:acme/shop#{n}");
+            s.task_wait(&id, &s.tasks[&id])
+        };
+        let said = |s: &State, n: u32| {
+            let w = of(s, n)
+                .unwrap_or_else(|| panic!("no wait on {n}: {:?} {:?}", s.blockers, s.tasks.keys()));
+            (w.kind, w.who.clone())
+        };
+        use TaskWaitKind::*;
+        let who = |w: &str| Some(w.to_string());
+        assert_eq!(said(&s, 41), (Outside, who("Acme Pay support")));
+        assert_eq!(said(&s, 44), (Inside, who("catalogue-lead")));
+        assert_eq!(said(&s, 47), (Operator, None));
+        assert_eq!(said(&s, 52), (NotSaid, None));
+        assert_eq!(said(&s, 55), (Inside, who("acme/shop#44")));
+        assert_eq!(of(&s, 58), None);
+        let outside = of(&s, 41).unwrap();
+        assert!(outside.idle && outside.again.is_some());
+        let text = outside.to_string();
+        assert!(
+            text.starts_with("waits for Acme Pay support, outside the fleet, since "),
+            "{text}"
+        );
+        assert!(text.contains(", looked at again "), "{text}");
+        assert!(text.ends_with("; no agent works on it"), "{text}");
+        let at = |t: DateTime<Utc>| t.format("%H:%MZ").to_string();
+        let w = of(&s, 44).unwrap();
+        let since = w.since.unwrap();
+        assert_eq!(
+            w.short(since),
+            format!("Waits for catalogue-lead · since {}", at(since))
+        );
+        let tomorrow = w.short(since + chrono::Duration::days(1));
+        assert!(
+            tomorrow.contains(&since.format("%-d %b").to_string()),
+            "{tomorrow}"
+        );
+        let listed = of(&s, 41).unwrap().short(now);
+        assert!(
+            listed.starts_with("Waits for Acme Pay support, outside the fleet · since "),
+            "{listed}"
+        );
+        assert!(listed.contains(" · next look "), "{listed}");
+        assert!(listed.ends_with(" · no agent works on it"), "{listed}");
+        let listed = of(&s, 47).unwrap().short(now);
+        assert!(
+            listed.starts_with("Waits for the operator · since "),
+            "{listed}"
+        );
+        assert!(
+            !listed.contains("look") && !listed.contains("agent"),
+            "{listed}"
+        );
+        assert_eq!(of(&s, 55).unwrap().short(now), "Waits for acme/shop#44");
+        let listed = of(&s, 52).unwrap().short(now);
+        assert!(
+            listed.starts_with("Waits, for whom is not said · since "),
+            "{listed}"
+        );
+        let text = of(&s, 52).unwrap().to_string();
+        assert!(text.contains("no time is set to look again"), "{text}");
+        assert!(!text.contains("outside"), "{text}");
+
+        // An open question alone, with its owner at work and at rest.
+        let mut asking = s.clone();
+        let q = serde_json::json!({"question": "which price?", "options": ["One", "Two"]});
+        put(
+            &mut asking,
+            &agent("theme-implementer"),
+            "ask.raised",
+            Some("task:acme/shop#58"),
+            1,
+            q,
+        );
+        let w = of(&asking, 58).unwrap();
+        assert!(w.kind == Operator && !w.holds, "{w:?}");
+        let listed = crate::ui::tasks(&asking, false, now);
+        let row = listed
+            .lines()
+            .find(|l| l.starts_with("task:acme/shop#58"))
+            .unwrap();
+        assert!(
+            row.contains("working") && listed.contains("Waits for the operator"),
+            "{listed}"
+        );
+        let shown = crate::ui::task(&asking, "task:acme/shop#58", now).unwrap();
+        assert!(shown.contains("state     working"), "{shown}");
+        let idle = serde_json::json!({"agent": agent("theme-implementer"), "state": "idle"});
+        put(&mut asking, "host:studio", "agent.state", None, 1, idle);
+        assert!(of(&asking, 58).unwrap().holds);
+        assert!(of(&s, 41).unwrap().holds);
+
+        // What the command line says, and that the stored state stays.
+        let listed = crate::ui::tasks(&s, false, now);
+        assert!(
+            listed.contains("waits") && listed.contains("Waits for catalogue-lead · since "),
+            "{listed}"
+        );
+        let shown = crate::ui::task(&s, "task:acme/shop#41", now).unwrap();
+        assert!(
+            shown.contains("state     waiting") && shown.contains("owner=Acme Pay support"),
+            "{shown}"
+        );
+        let under = crate::ui::waiting_tasks(&s, now);
+        assert!(under.starts_with("\nTASKS THAT WAIT\n"));
+        let mut queued = s.clone();
+        let made = serde_json::json!({"title": "later"});
+        put(
+            &mut queued,
+            "human:p",
+            "task.created",
+            Some("task:acme/shop#60"),
+            9,
+            made,
+        );
+        let after = serde_json::json!({"on": "task:acme/shop#44"});
+        put(
+            &mut queued,
+            "human:p",
+            "task.dep.added",
+            Some("task:acme/shop#60"),
+            8,
+            after,
+        );
+        assert!(of(&queued, 60).is_some());
+        assert_eq!(crate::ui::waiting_tasks(&queued, now), under);
+        assert_eq!(
+            s.tasks["task:acme/shop#41"].state(),
+            crate::event::TaskState::Working
+        );
+
+        // Of several blockers: the operator, else outside, else not said, else inside.
+        let mut more = s.clone();
+        let notes = agent("notes-writer");
+        let on = |owner: Option<&str>| serde_json::json!({"what": "more", "owner": owner});
+        put(
+            &mut more,
+            &notes,
+            "blocker.raised",
+            Some("task:acme/shop#52"),
+            3,
+            on(Some("search-implementer")),
+        );
+        assert_eq!(said(&more, 52), (NotSaid, None));
+        put(
+            &mut more,
+            &notes,
+            "blocker.raised",
+            Some("task:acme/shop#52"),
+            2,
+            on(Some("the printer")),
+        );
+        assert_eq!(said(&more, 52), (Outside, who("the printer")));
+        put(
+            &mut more,
+            &notes,
+            "blocker.raised",
+            Some("task:acme/shop#52"),
+            1,
+            on(Some("operator")),
+        );
+        assert_eq!(said(&more, 52), (Operator, None));
+
+        // An owner agent that is gone works on nothing; one named as the party stays inside.
+        let mut gone = s.clone();
+        gone.agents.remove(&agent("payments-implementer"));
+        gone.agents.remove(&agent("search-implementer"));
+        assert!(of(&gone, 41).unwrap().idle);
+        let on = serde_json::json!({"what": "its index", "owner": agent("search-implementer")});
+        put(
+            &mut gone,
+            &agent("notes-writer"),
+            "blocker.raised",
+            Some("task:acme/shop#58"),
+            1,
+            on,
+        );
+        assert_eq!(said(&gone, 58), (Inside, who("search-implementer")));
+
+        // A task whose owner agent works is not said to have none.
+        let working =
+            serde_json::json!({"agent": agent("payments-implementer"), "state": "working"});
+        put(&mut s, "host:studio", "agent.state", None, 1, working);
+        let text = of(&s, 41).unwrap().to_string();
+        assert!(!text.contains("no agent works"), "{text}");
+
+        // An open card to the operator comes before an outside party on the same task.
+        let asked = serde_json::json!({"question": "pay for the key?", "options": ["Yes", "No"]});
+        put(
+            &mut s,
+            &agent("payments-implementer"),
+            "ask.raised",
+            Some("task:acme/shop#41"),
+            1,
+            asked,
+        );
+        assert_eq!(said(&s, 41), (Operator, None));
+
+        // A task that ended waits for nobody.
+        let done = serde_json::json!({"state": "completed"});
+        put(
+            &mut s,
+            &agent("checkout-implementer"),
+            "task.state",
+            Some("task:acme/shop#47"),
+            1,
+            done,
+        );
+        assert_eq!(of(&s, 47), None);
+    }
+
+    /// #2576: a lead keeps an agent of its own at rest on purpose.
+    #[test]
+    fn a_word_that_an_agent_rests_on_purpose_counts_from_above_it_and_ends() {
+        let (lead, worker, other) = ("agent:h/s/lead", "agent:h/s/w", "agent:h/s/x");
+        let at = |m: i64| DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::minutes(m);
+        let event = |m: i64, by: &str, kind: &str, data: serde_json::Value| -> Event {
+            let who = by.split(':').next().unwrap();
+            serde_json::from_value(serde_json::json!({"id": format!("e{m:03}"), "v": 1,
+                "ts": at(m), "actor": {"kind": who, "id": by}, "project": "p", "type": kind,
+                "data": data}))
+            .unwrap()
+        };
+        let mut log = Vec::new();
+        for (m, a) in [(1, lead), (2, worker), (3, other)] {
+            let up = serde_json::json!({"agent": a, "host": "h", "state": "idle"});
+            log.push(event(m, "host:h", "agent.up", up));
+        }
+        for (m, a, level) in [(4, lead, "domain-lead"), (5, other, "domain-lead")] {
+            let role = serde_json::json!({"agent": a, "level": level});
+            log.push(event(m, "human:p", "agent.role", role));
+        }
+        let role = serde_json::json!({"agent": worker, "level": "implementer", "lead": lead});
+        log.push(event(6, "human:p", "agent.role", role));
+        let keep = |m: i64, by: &str| {
+            let data = serde_json::json!({"agent": worker, "what": "kept for a trial"});
+            event(m, by, "blocker.raised", data)
+        };
+        let with = |more: Vec<Event>| State::fold(&[log.clone(), more].concat());
+        let kept = |s: &State| s.kept(worker, at(60)).map(|(id, _)| id.to_string());
+
+        assert_eq!(kept(&with(vec![keep(10, lead)])).as_deref(), Some("e010"));
+        assert_eq!(
+            kept(&with(vec![keep(10, "human:p")])).as_deref(),
+            Some("e010")
+        );
+        for by in [other, worker] {
+            let s = with(vec![keep(10, by)]);
+            assert!(s.blockers.is_empty(), "{by} is not above it");
+        }
+        let s = with(vec![keep(10, lead)]);
+        assert!(s.wait_of(lead).is_none(), "it is no wait of the lead's own");
+        assert!(s.wait_of(worker).is_none());
+        let text = crate::doctor::held(&s, worker, at(60)).unwrap();
+        assert_eq!(text, "held: kept for a trial · until 1970-01-08T00:10Z");
+
+        // It outlasts a turn, and ends with a task given after it, an unblock or a retire.
+        let state = |m: i64, to: &str| {
+            let data = serde_json::json!({"agent": worker, "state": to});
+            event(m, "host:h", "agent.state", data)
+        };
+        let s = with(vec![
+            keep(10, lead),
+            state(20, "working"),
+            state(30, "idle"),
+        ]);
+        assert!(kept(&s).is_some());
+        let mut given = event(
+            20,
+            lead,
+            "task.assigned",
+            serde_json::json!({"agent": worker}),
+        );
+        given.task = Some("task:p/1".into());
+        assert_eq!(kept(&with(vec![keep(10, lead), given.clone()])), None);
+        let mut done = event(
+            30,
+            worker,
+            "task.state",
+            serde_json::json!({"state": "completed"}),
+        );
+        done.task = Some("task:p/1".into());
+        let s = with(vec![keep(10, lead), given.clone(), done]);
+        assert!(s.tasks["task:p/1"].state().is_terminal());
+        assert_eq!(kept(&s), None, "it does not come back with the task's end");
+        let s = with(vec![given, keep(10, lead)]);
+        assert!(s.blockers.is_empty(), "a word that came late is no news");
+        let mut ended = event(20, lead, "blocker.resolved", serde_json::json!({}));
+        ended.re = Some("e010".into());
+        assert_eq!(kept(&with(vec![keep(10, lead), ended])), None);
+        let down = event(
+            20,
+            "host:h",
+            "agent.down",
+            serde_json::json!({"agent": worker}),
+        );
+        let s = with(vec![keep(10, lead), down]);
+        assert!(
+            crate::doctor::held(&s, worker, at(60)).is_none(),
+            "it keeps no tree of an agent that is gone"
+        );
+
+        // An agent has one word: nothing that ends the later one brings the earlier back.
+        let until = |m: i64, wake: i64| {
+            let data = serde_json::json!({"agent": worker, "what": "w", "wake_at": at(wake)});
+            event(m, lead, "blocker.raised", data)
+        };
+        let s = with(vec![until(10, 500), until(20, 100)]);
+        let word = |s: &State, m: i64| s.kept(worker, at(m)).map(|(id, _)| id.to_string());
+        assert_eq!(word(&s, 99).as_deref(), Some("e020"));
+        assert_eq!(word(&s, 100), None, "its time is over");
+        let mut ended = event(30, lead, "blocker.resolved", serde_json::json!({}));
+        ended.re = Some("e020".into());
+        let s = with(vec![until(10, 500), until(20, 100), ended]);
+        assert_eq!(word(&s, 40), None);
+        let s = with(vec![until(20, 100), until(10, 500)]);
+        assert_eq!(word(&s, 99).as_deref(), Some("e020"), "the older came late");
+        assert_eq!(word(&s, 100), None);
+        // A state that holds both, of a binary from before that rule: the latest decides alone.
+        let mut both = with(vec![until(10, 500)]);
+        let old = both.blockers.clone();
+        both = with(vec![until(20, 100)]);
+        both.blockers.extend(old);
+        assert_eq!(word(&both, 99).as_deref(), Some("e020"));
+        assert_eq!(word(&both, 100), None);
+        // One that names no time ends after 7 days, for every reader.
+        let s = with(vec![keep(10, lead)]);
+        let week = 7 * 24 * 60 + 10;
+        assert!(word(&s, week - 1).is_some() && word(&s, week).is_none());
+        assert!(crate::doctor::held(&s, worker, at(week)).is_none());
+
+        // A task the root may act on waits while its owner is kept, and is news after it.
+        let root = "agent:h/s/root";
+        let root_role = serde_json::json!({"agent": root, "level": "root-coordinator"});
+        let up = serde_json::json!({"agent": root, "host": "h", "state": "idle"});
+        let lone = serde_json::json!({"agent": worker, "level": "implementer", "lead": root});
+        let mut mine = event(
+            9,
+            root,
+            "task.assigned",
+            serde_json::json!({"agent": worker}),
+        );
+        mine.task = Some("task:p/2".into());
+        let mut kept = until(20, 100);
+        (kept.actor.id, kept.id) = (root.into(), "e020".into());
+        let s = with(vec![
+            event(7, "host:h", "agent.up", up),
+            event(7, "human:p", "agent.role", root_role),
+            event(8, "human:p", "agent.role", lone),
+            mine,
+            kept,
+        ]);
+        let work = |m: i64| s.coordinator_work_ids(at(m)).len();
+        assert_eq!((work(99), work(100)), (0, 1));
+    }
+
+    #[test]
+    fn a_blocker_of_the_old_shape_reads_and_is_what_is_written() {
+        let old = serde_json::json!({"what": "w"});
+        let d: BlockerRaised = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(d.agent, None);
+        assert_eq!(serde_json::to_value(&d).unwrap(), old);
+        let kept: Blocker = serde_json::from_value(serde_json::json!({"task": null, "what": "w",
+            "owner": null, "unblocks_when": null, "by": "agent:h/s/a",
+            "since": "2026-12-31T00:00:00Z"}))
+        .unwrap();
+        assert_eq!(kept.agent, None);
+        assert!(serde_json::to_value(&kept).unwrap().get("agent").is_none());
+    }
+
     #[test]
     fn a_gone_owner_releases_open_tasks_and_resolves_their_blockers() {
         let owner = "agent:h/s/a";
         let blocker = |task: &str| {
             agent_ev(Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
@@ -3371,6 +4373,7 @@ mod tests {
             }))
             .into_event();
             let blocker = agent_ev(Known::BlockerRaised(BlockerRaised {
+                agent: None,
                 what: "wait".into(),
                 owner: None,
                 unblocks_when: None,
@@ -4658,7 +5661,11 @@ mod tests {
             assigned_at: Utc::now(),
             sub: OpenTaskState::Working,
         };
-        assert_eq!(heard(&s, Utc::now()), [LEAD]);
+        let rings = s.due_rings(Utc::now());
+        assert_eq!((rings.len(), rings[0].to.as_str()), (1, LEAD));
+        let text = &rings[0].text;
+        assert!(text.contains("human:op holds it and is not rung"), "{text}");
+        assert!(!text.contains("nobody has"), "{text}");
     }
 
     #[test]
@@ -4666,6 +5673,7 @@ mod tests {
         let mut s = fleet();
         due_since(&mut s, chrono::Duration::days(3));
         let blocker = BlockerRaised {
+            agent: None,
             what: "the key".into(),
             owner: None,
             unblocks_when: None,
@@ -4690,5 +5698,151 @@ mod tests {
         s.apply(&e.into_event());
         assert!(heard(&s, Utc::now()).is_empty());
         assert_eq!(s.tasks["task:p/1"].due, due, "it outlives the end");
+    }
+
+    fn planned(s: &mut State, id: &str, title: &str, by: &str, due: &str) {
+        let created = TaskCreated {
+            title: title.into(),
+            url: None,
+        };
+        s.apply(&from(by, Known::TaskCreated(created)).task(id).into_event());
+        let due = TaskDue {
+            due: Some(when(due)),
+        };
+        s.apply(&from(by, Known::TaskDue(due)).task(id).into_event());
+    }
+
+    /// The hub's write of a ring, as the log has it.
+    fn ring(s: &mut State, now: DateTime<Utc>) -> Vec<DueRing> {
+        let rings = s.due_rings(now);
+        for r in &rings {
+            s.note_due_ring(&r.task, &r.to, now);
+        }
+        rings
+    }
+
+    /// #3172: what nobody has begun goes to the lead of who planned it, all of it in one message,
+    /// and once a day.
+    #[test]
+    fn due_pieces_nobody_holds_are_one_message_a_day_to_the_lead() {
+        let mut s = fleet();
+        planned(
+            &mut s,
+            "task:p/a",
+            "the page",
+            OWNER,
+            "2026-03-02T21:00:00Z",
+        );
+        planned(
+            &mut s,
+            "task:p/b",
+            "the sound",
+            OWNER,
+            "2026-03-02T22:00:00Z",
+        );
+        assert!(ring(&mut s, when("2026-03-02T20:59:00Z")).is_empty());
+        let first = ring(&mut s, when("2026-03-02T21:00:00Z"));
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            (first[0].to.as_str(), first[0].task.as_str()),
+            (LEAD, "task:p/a")
+        );
+        let text = &first[0].text;
+        assert!(text.contains("the page: nobody has begun"), "{text}");
+        assert!(!text.contains("the sound"), "{text}");
+        assert!(ring(&mut s, when("2026-03-02T21:01:00Z")).is_empty());
+        // The second one joins at its own time, named first, and the day begins again for both.
+        let joined = ring(&mut s, when("2026-03-02T22:00:00Z"));
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].task, "task:p/b");
+        assert!(joined[0].text.contains("the page"), "{}", joined[0].text);
+        assert!(ring(&mut s, when("2026-03-03T21:59:00Z")).is_empty());
+        assert_eq!(ring(&mut s, when("2026-03-03T22:00:00Z")).len(), 1);
+        // A state on disk keeps it.
+        let kept = serde_json::to_value(&s.tasks["task:p/a"]).unwrap();
+        s.tasks
+            .insert("task:p/a".into(), serde_json::from_value(kept).unwrap());
+        assert!(ring(&mut s, when("2026-03-03T22:01:00Z")).is_empty());
+        // Somebody takes one: it is that agent's again, in the words of before.
+        let to = TaskAssigned {
+            agent: OWNER.into(),
+            lead: None,
+            expect: None,
+        };
+        s.apply(
+            &from(OWNER, Known::TaskAssigned(to))
+                .task("task:p/a")
+                .into_event(),
+        );
+        let taken = ring(&mut s, when("2026-03-04T22:00:00Z"));
+        let to: Vec<_> = taken
+            .iter()
+            .map(|r| (r.to.as_str(), r.task.as_str()))
+            .collect();
+        assert_eq!(to, [(OWNER, "task:p/a"), (LEAD, "task:p/b")]);
+        assert!(taken[0].text.starts_with("due since"), "{}", taken[0].text);
+    }
+
+    /// #3172: a task that ended takes words about that end, from who may end it, and nothing
+    /// else moves; a new claim forgets them.
+    #[test]
+    fn words_after_the_end_change_the_kept_reason_only() {
+        let mut s = fleet();
+        let state = |state, reason: Option<&str>| TaskStateChanged {
+            state,
+            reason: reason.map(str::to_string),
+        };
+        let write = |by: &str, d: TaskStateChanged, re: Option<&str>| {
+            let mut e = from(by, Known::TaskState(d)).task("task:p/1");
+            e.re = re.map(str::to_string);
+            e.into_event()
+        };
+        let words = TaskStateChanged::later(TaskState::Completed, "all");
+        let attempt = s.tasks["task:p/1"].attempt().unwrap().to_string();
+        let early = write(OWNER, words.clone(), Some(&attempt));
+        assert!(s.refuses_task_event(&early).unwrap().contains("not ended"));
+        s.apply(&write(
+            OWNER,
+            state(TaskState::Completed, Some("rest: the page")),
+            Some(&attempt),
+        ));
+        let ended = s.tasks["task:p/1"].clone();
+        assert_eq!(ended.reason.as_deref(), Some("rest: the page"));
+        let back: Task = serde_json::from_value(serde_json::to_value(&ended).unwrap()).unwrap();
+        assert_eq!(back, ended);
+        let end = ended.terminal().unwrap().to_string();
+        let refused = [
+            write(OWNER, words.clone(), Some(&attempt)),
+            write(OWNER, words.clone(), None),
+            write("agent:h/s/other", words.clone(), Some(&end)),
+            write(
+                OWNER,
+                TaskStateChanged::later(TaskState::Failed, "all"),
+                Some(&end),
+            ),
+            write(OWNER, state(TaskState::Completed, Some("all")), Some(&end)),
+        ];
+        for e in refused {
+            assert!(s.refuses_task_event(&e).is_some(), "{e:?}");
+            s.apply(&e);
+            assert_eq!(s.tasks["task:p/1"], ended);
+        }
+        for by in [OWNER, LEAD, ROOT] {
+            let e = write(by, words.clone(), Some(&end));
+            assert_eq!(s.refuses_task_event(&e), None, "{by}");
+        }
+        s.apply(&write(OWNER, words, Some(&end)));
+        let after = s.tasks["task:p/1"].clone();
+        assert_eq!(after.reason.as_deref(), Some("all"));
+        assert_eq!((&after.phase, after.since), (&ended.phase, ended.since));
+        let claim = TaskAssigned {
+            agent: OWNER.into(),
+            lead: None,
+            expect: None,
+        };
+        let mut claim = from(OWNER, Known::TaskAssigned(claim)).task("task:p/1");
+        claim.re = Some(end);
+        s.apply(&claim.into_event());
+        assert_eq!(s.tasks["task:p/1"].reason, None);
     }
 }
