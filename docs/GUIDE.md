@@ -1802,9 +1802,10 @@ Know before the first spawn:
 - The guard is asked before Grok's web search and before its page tool, and refuses both today.
   What x.ai itself opens for a search the guard would not see. Whether x.ai searches inside an
   answer without asking, for a signed-in account, is not known.
-- For no search at all, set `GROK_BACKEND_SEARCH = "0"` in the profile's `env` in `fleet.toml`:
-  Grok's own models are then not offered the search tool. Where Grok's settings name a search
-  model with an endpoint of its own, the tool stays, and the guard is asked there.
+- To take the search tool away, set `GROK_BACKEND_SEARCH = "0"` in the profile's `env` in
+  `fleet.toml`: Grok's own models are then not offered it. Whether that also stops a search inside
+  an answer is not known. Where Grok's settings name a search model with an endpoint of its own,
+  the tool stays, and the guard is asked there.
 - The guard was proven on Grok Build 2.0.25, on Linux, in both modes with a stand-in model
   (`scripts/grok-live-proof.sh`), not yet with a real account's model. On another major version
   `doctor` says so.
