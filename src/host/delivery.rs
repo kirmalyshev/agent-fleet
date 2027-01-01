@@ -1265,6 +1265,7 @@ impl Host {
     /// doorbell's proof (`prompt_seen`) takes the named program only.
     pub(crate) fn reported_prompt(&self, agent: &str, kind: &str, since: DateTime<Utc>) -> bool {
         self.view().is_ok_and(|v| {
+            // The whole log: a signal is spooled first, so a newer one can stand before an older.
             v.events.iter().rev().any(|e| {
                 matches!(&e.body, Body::Known(Known::AgentSignal(d))
                     if d.agent == agent && d.signal == "prompt"

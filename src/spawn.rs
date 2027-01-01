@@ -7915,6 +7915,34 @@ profile = "devin"
         }
     }
 
+    /// A hand-off's successor runs as `<name>-next` until its ok: the replaced agent's own
+    /// prompt meanwhile proves nothing for it, and its brief is not written over.
+    #[tokio::test]
+    async fn the_replaced_agents_prompt_and_brief_are_not_its_successors() {
+        let (old, next) = ("agent:h/s/cx-7", "agent:h/s/cx-7-next");
+        let had = super::brief_file(old, "old").unwrap();
+        let new = super::brief_file(next, "new").unwrap();
+        assert_ne!(had, new);
+        assert_eq!(std::fs::read_to_string(had).unwrap(), "old");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run(dir.path(), &[("agent.wait", vec![err("timeout")])]).await;
+        let since = Utc::now();
+        for program in ["claude", "?"] {
+            reported(
+                &host,
+                old,
+                program,
+                since + chrono::Duration::milliseconds(1),
+            );
+        }
+        let mut r = req(None);
+        r.agent = next.into();
+        let got = super::pane::first_message_taken(&host, &r, "claude", "w:1", since, None)
+            .await
+            .unwrap();
+        assert!(matches!(got, super::Brief::NeverTook));
+    }
+
     /// #3290: the first start carried the brief, so a program gone at the first look is not
     /// started again once it reported a prompt.
     #[tokio::test]
