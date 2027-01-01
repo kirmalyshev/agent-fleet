@@ -184,13 +184,13 @@ impl Hub {
             )));
         }
         // Written since the goal was made and last reopened, and not long ago.
-        let since = (Some(g.made).max(g.reopened))
-            .max(Some(chrono::Utc::now() - chrono::Duration::days(DAYS)));
+        let reopened = g.reopened.map_or(g.made, |at| at.max(g.made));
+        let since = reopened.max(chrono::Utc::now() - chrono::Duration::days(DAYS));
         let records = self
             .store
-            .persons_records(by, LOOKED)
+            .persons_records(by, since, LOOKED)
             .map_err(|err| Reject::Internal(format!("{err:#}")))?;
-        let mut records = records.iter().filter(|(r, _)| Some(r.ts) > since);
+        let mut records = records.iter().filter(|(r, _)| r.ts > since);
         if count < FEW {
             let all = records.any(|(r, text)| {
                 persons_words(r, text.as_deref(), by).is_some_and(|said| is_all_of(&said, words))
