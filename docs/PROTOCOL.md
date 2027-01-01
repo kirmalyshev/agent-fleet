@@ -4405,8 +4405,10 @@ a folder of the agent's own, so it fetches its own crates. The
 guard is `.grok/hooks/agent-fleet.json` in the agent's tree (`failClosed`, kept out of git by
 `info/exclude`), so a person's own Grok never runs it. It runs `<agent-fleet's full path> hook bash --grok`:
 Grok names its fields `toolName` and `toolInput`, so the plain hook would pass every call. The
-hook is listed twice, for `Bash` (proven live to reach the shell tool) and for `.*` (not yet),
-since Grok's file tools do not fire a `Bash` hook. With `--grok`:
+hook is listed twice, for `Bash` and for `.*`, since Grok's file tools do not fire a `Bash` hook.
+Both are proven on Grok Build 2.0.25 with a stand-in model: `Bash` reaches the shell tool, `.*`
+the file tools (`scripts/grok-live-proof.sh`), the web search, the page tool and the tool that
+starts a subagent. With `--grok`:
 
 - a shell call passes to the guards every agent has;
 - `write`, `search_replace` and `Delete` are refused for anything under a `.grok` folder (the
