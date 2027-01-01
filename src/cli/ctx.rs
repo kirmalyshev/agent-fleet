@@ -146,7 +146,7 @@ impl tui::Fleet for Ctx {
         own: &State,
         others: &worktree::Others,
     ) -> Result<std::collections::BTreeSet<String>> {
-        crate::leftovers::kept(&self.paths.dir, own, others, &self.host_name())
+        crate::ownerless::kept(&self.paths.dir, own, others, &self.host_name())
     }
 
     fn never_had_fleet(&self) -> bool {

@@ -1732,7 +1732,7 @@ impl Host {
             all
         });
         let cfg = &self.cfg;
-        let kept = crate::leftovers::kept(&cfg.data_dir, &state, &others, &cfg.host);
+        let kept = crate::ownerless::kept(&cfg.data_dir, &state, &others, &cfg.host);
         Some(crate::worktree::Ownership::new(
             state,
             others,
@@ -3890,7 +3890,14 @@ mod tests {
             };
             let probe: crate::sweep::Prober = |_| Box::pin(async { Ok(Default::default()) });
             let pr_head: crate::sweep::PrHead = |_, _| Box::pin(async { Ok(false) });
-            crate::sweep::sweep_tmp(&[root.clone()], &around, probe, pr_head, &mut rep).await;
+            crate::sweep::sweep_tmp(
+                std::slice::from_ref(&root),
+                &around,
+                probe,
+                pr_head,
+                &mut rep,
+            )
+            .await;
             rep
         };
         let rep = sweep("{".into()).await;
