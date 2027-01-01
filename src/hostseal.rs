@@ -38,6 +38,12 @@ pub fn adopt() {
     }
 }
 
+/// Stops others of this user reading this process or taking a descriptor of it (Linux). A program
+/// it starts can be read again: that undoes it.
+pub fn hide() {
+    imp::undumpable();
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::ffi::CString;

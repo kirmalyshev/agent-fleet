@@ -1470,7 +1470,8 @@ hub address in the unit (the host never reads it from a data directory its agent
 writes `/etc/systemd/system/agent-fleet-host.service`. At each start the launcher puts the token in a new session
 keyring as a possessor-only key, drops to your user and starts your `agent-fleet host`; the host takes
 the key once, revokes it and turns non-dumpable, so a same-uid process can neither read the key nor the
-host's memory. Then stop and disable the host's user unit, delete the host token file you passed (only
+host's memory. The `coordinator tick` the host starts gets no token either: it hands what it writes
+to the host, which posts only what a tick writes. Then stop and disable the host's user unit, delete the host token file you passed (only
 that one), and `systemctl daemon-reload && systemctl enable --now agent-fleet-host`. To pick up a new
 launcher, run `host-install` again. Install it only after every host runs a binary that has
 `host-install`. Limit: the host binary the launcher starts is the user's, which self-update
@@ -2133,7 +2134,9 @@ A named instance adds `--instance <name>` after `tick` (in the plist, one more `
 
 `agent-fleet doctor`, run on the host where the root coordinator is up, shows a `tick` finding
 when no tick ever completed there, or the last one did more than 30 minutes ago: the host is not
-running, or the command fails. A `--dry-run` or a failed tick does not count.
+running, or the command fails. A `--dry-run` or a failed tick does not count, and neither does one
+whose tell or `pr.state` was refused or could not be kept (a 409 is no such refusal: the fleet moved on
+meanwhile). The host's log has the reason.
 Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
