@@ -71,6 +71,11 @@ decision from them.
   human:board DONE <press: ref> "<what was done, the links, what was not checked>"`, at most
   2000 characters. It stands on the task's line on the board. A task done already or needless gets
   the same at once, with why. Never in place of doing it or of a card that asks something.
+- A report that speaks of a card names the card's id: by it the board puts the card and its answer
+  under the report.
+- A `TASK` from the board whose last line starts with `[about <id>]` goes on with work the fleet
+  has: a task, or an earlier text you reported on (`<id>` is its `TASK`'s event id). Do what it
+  says there, start no new goal from it, and report on it as on any board task.
 
 ## Goals
 
