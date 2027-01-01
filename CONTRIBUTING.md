@@ -186,6 +186,7 @@ installers goes there.
 | `src/host_start.rs` | How long a host's last start took and in which part, for `doctor` (#3019). |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/service_unit.rs` | The systemd user units of `setup --service`: their names and folder, and whether tmux's unit is on its way or down while its server does not answer. |
+| `src/scratch_files.rs` | What keeps an agent's scratch folder (#3235): the one rule for a `keep`. Reads only; std only, below its callers. |
 | `src/seat.rs` | The coordinator's seat (#2227): the data-dir file that says it sits in a T3 Code chat, the states of the move and their one table, and whether the fleet may start a coordinator itself. |
 | `src/ended/unproved.rs` | The data-dir list of earlier coordinators whose end is not proved (#2409): no second one is started while one may still run; `coordinator forget` is a person's way out. |
 | `src/seat_move.rs` | What the host does next with a coordinator's move, a pure function of the facts; the move's notes and its log. |
@@ -301,6 +302,7 @@ installers goes there.
 | `src/work_ended.rs` | What ends the work of an agent for the cleanup and its lead's `retire`: a task, its own merged PR, or a task that is another's now |
 | `src/release_wait.rs` | #3185: whether an agent may go while its own pull request stays open, as far as the state shows it, and which open tasks link a pull request. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
+| `src/ci_mark.rs` | #1563: fixed marks beside the moving one of `ci_time`, from a repository's `.agent-fleet/ci.toml` (a file of its own: an older binary would refuse a new key of `fleet.toml`). The coordinator tick times a PR's checks and jobs of the default branch against them and reads the Rust cache's warning; each is told once to who is up (lead of CI, the named one, the repository's lead, the last named), again only after it was back under. What was told is kept in `ci-mark.json` of that host. |
 | `src/ci_time.rs` | #2012: the coordinator tick reads how long each all-green head's checks took into its `pr.state`, with the required names kept a day in `ci-required.json`, and owes the CI lead the tell when they got slower. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
 | `src/stuck.rs` | Why a stuck agent is stuck, read off its screen (and, for agy and devin, off the program's own log: `agy_logs`, `devin_logs`), and the once-per-episode actions. The host's `stuck` pass (stall pushes and escalations, worn-out and lead handoffs) and its never-started pass `handoffs`. |

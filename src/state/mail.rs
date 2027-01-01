@@ -3628,6 +3628,7 @@ mod tests {
                     answer: None,
                     reason: "x".into(),
                     standing: None,
+                    quoted: None,
                 }),
             )
             .re(&by_tell)

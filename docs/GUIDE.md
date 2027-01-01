@@ -906,7 +906,10 @@ SwiftPM, pip, pnpm, pre-commit, npm, the Simulator's caches and Xcode's ModuleCa
 at its default place, and only while nothing has a file in it open. It leaves the Simulator's
 caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode runs, and both
 when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
-kept goes to the coordinator, unique work first.
+kept goes to the coordinator, unique work first. A retired agent's scratch folder with a file named
+`keep` at its top, in a `scratchpad` in it or in a folder above one stays, and so does one the host
+cannot look all through. With such a `keep` seen in it, the floor also takes no cargo target from
+the folder of an agent that is not retired.
 
 With `[sweep] docker_untagged = true` in the machine's `fleet.toml` (off unless set), every due
 sweep on a host with a local Docker daemon also removes untagged images that

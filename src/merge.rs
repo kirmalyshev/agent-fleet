@@ -3527,6 +3527,7 @@ esac
                     pane: None,
                     worktree: Some("/w/dv-7".into()),
                     error: None,
+                    model: None,
                 }),
                 Some(chrono::Utc::now()),
             ),
@@ -4479,6 +4480,7 @@ esac
             pane: Some("w:rv".into()),
             worktree: None,
             error: None,
+            model: None,
         }));
         sp
     }
@@ -5030,6 +5032,7 @@ esac
                 pane: Some("w:1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         );
         let task = crate::state::task_of(&sp);
@@ -5111,6 +5114,7 @@ esac
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn_id)
@@ -5147,6 +5151,7 @@ esac
             pane: None,
             worktree: None,
             error: Some("no pane".into()),
+            model: None,
         }));
         let state = with_spawn(sp);
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
@@ -5852,6 +5857,7 @@ review = \"sonnet\"
                 pane: Some("w:1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         );
         let mut state = with_spawn(sp);
@@ -5881,6 +5887,7 @@ review = \"sonnet\"
                 pane: Some("w:1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         );
         let mut state = with_spawn(sp);

@@ -105,6 +105,7 @@ impl Host {
                 answer: None,
                 reason: "the fleet's guard is found again, or its agent is gone".into(),
                 standing: None,
+                quoted: None,
             });
             self.publish(self.presence(body).re(card)).await;
         }

@@ -1608,6 +1608,7 @@ async fn withdraw_refusal_cards(host: &Host, s: &State, events: &[Event], now: D
             answer: None,
             reason: reason.into(),
             standing: None,
+            quoted: None,
         });
         host.publish(host.presence(body).re(card)).await;
     }
@@ -3793,6 +3794,7 @@ profile = "work"
                 pane: None,
                 worktree: None,
                 error: Some("x".into()),
+                model: None,
             }),
         );
         res.re = Some(failed.last().unwrap().id.clone());
@@ -5173,6 +5175,7 @@ profile = "work"
                     pane: Some("w:1".into()),
                     worktree: Some("/w".into()),
                     error: None,
+                    model: None,
                 }),
                 Some(Utc::now() - chrono::Duration::minutes(30)),
             )
@@ -5548,6 +5551,7 @@ profile = "work"
                 worktree: Some("/tree".into()),
                 branch: None,
                 error: None,
+                model: None,
             }));
         }
         let role = crate::state::Role {
@@ -6799,6 +6803,7 @@ profile = "work"
             answer: None,
             reason: "closed by the person".into(),
             standing: None,
+            quoted: None,
         });
         happens(&host, &mut s, closed, Some(&cards(&host)[0].0)).await;
         for _ in 0..2 {
@@ -7202,6 +7207,7 @@ profile = "work"
                     pane: Some("w:1".into()),
                     worktree: Some(tree.to_string_lossy().into_owned()),
                     error: None,
+                    model: None,
                 }),
             )
             .re(&req_ev.id)
@@ -7400,6 +7406,7 @@ profile = "work"
                 pane: Some("w:1".into()),
                 worktree: Some("/w/a".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -7484,6 +7491,7 @@ profile = "work"
                 pane: Some("w:1".into()),
                 worktree: Some("/w/a".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -7527,6 +7535,7 @@ profile = "work"
                 pane: Some("w:1".into()),
                 worktree: Some("/w/a".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -7624,6 +7633,7 @@ profile = "work"
                 pane: Some("w:1".into()),
                 worktree: Some("/w/a".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -7883,6 +7893,7 @@ profile = "work"
                 pane: Some("w:1".into()),
                 worktree: Some("/w/a".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -7959,6 +7970,7 @@ profile = "work"
                 pane: Some("w:1".into()),
                 worktree: Some("/w/a".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
