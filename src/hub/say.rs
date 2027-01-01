@@ -120,13 +120,14 @@ pub(super) fn words_of(text: &str) -> &str {
     let is_title = |t: &str| t.is_empty() || (t.starts_with(" \"") && t.ends_with('"'));
     match line.split_once(']') {
         Some((id, rest)) if is_id(id) => {
+            // A goal's tell to a lead has the hint under the line, one to the coordinator none.
             let title = match id.starts_with("goal:") {
-                true => rest.strip_suffix(&goal_hint(id)),
-                false => Some(rest),
+                true => rest.strip_suffix(&goal_hint(id)).unwrap_or(rest),
+                false => rest,
             };
-            match title {
-                Some(t) if is_title(t) && !t.contains('\n') => words,
-                _ => text,
+            match is_title(title) && !title.contains('\n') {
+                true => words,
+                false => text,
             }
         }
         _ => text,
@@ -157,7 +158,7 @@ pub(super) async fn get_say(
     // A goal's talk is read from the log: off the lock, as a search for a press is.
     let logged = match &about {
         Ok(About::Goal(id)) => talk_outside(&hub, id.clone()).await,
-        _ => None,
+        _ => Logged::InStore,
     };
     let hub = hub.lock().unwrap();
     let said = about.and_then(|about| hub.talk(&about, Utc::now(), logged));
@@ -167,23 +168,42 @@ pub(super) async fn get_say(
     }
 }
 
-/// The newest of a goal's talk in the log, one past what the page gets, to say that older exist.
-fn talk_in(store: &Store, goal: &str) -> anyhow::Result<Vec<event::Event>> {
-    let line = format!("[about {goal}]");
-    store.talk(goal, event::BOARD_ACTOR, &line, TALK + 1)
+/// What of a goal's talk was read from the log before the lock was taken.
+enum Logged {
+    /// There is no file to open beside the store (tests): it is read from the store.
+    InStore,
+    Read(Vec<event::Event>),
+    /// The read failed: the talk says so. It is never made up for by a read under the lock,
+    /// which would hold the whole hub for that time.
+    Failed(String),
 }
 
-/// `talk_in` off the runtime and the lock; `None` with no file to open, or a read that failed:
-/// it is then read under the lock.
-async fn talk_outside(hub: &Shared, goal: String) -> Option<Vec<event::Event>> {
-    let db = hub.lock().unwrap().db.clone()?;
-    tokio::task::spawn_blocking(move || {
-        Store::open_readonly(&db)
-            .and_then(|store| talk_in(&store, &goal))
-            .ok()
-    })
-    .await
-    .ok()?
+/// The newest of a goal's talk in the log since the goal was made, one past what the page gets,
+/// to say that older exist.
+fn talk_in(store: &Store, goal: &str, made: DateTime<Utc>) -> anyhow::Result<Vec<event::Event>> {
+    let line = format!("[about {goal}]");
+    store.talk(goal, event::BOARD_ACTOR, &line, made, TALK + 1)
+}
+
+/// `talk_in` off the runtime and the lock.
+async fn talk_outside(hub: &Shared, goal: String) -> Logged {
+    let (db, made) = {
+        let hub = hub.lock().unwrap();
+        // A goal that is not there is refused by `talk`.
+        let made = hub.state.goals.get(&goal).map(|g| g.made);
+        (hub.db.clone(), made)
+    };
+    let (Some(db), Some(made)) = (db, made) else {
+        return Logged::InStore;
+    };
+    let read = tokio::task::spawn_blocking(move || {
+        Store::open_readonly(&db).and_then(|store| talk_in(&store, &goal, made))
+    });
+    match read.await {
+        Ok(Ok(events)) => Logged::Read(events),
+        Ok(Err(e)) => Logged::Failed(format!("{e:#}")),
+        Err(e) => Logged::Failed(e.to_string()),
+    }
 }
 
 pub(super) async fn post_say(
@@ -352,7 +372,11 @@ impl Hub {
             kind: if is_root { BOARD_TASK } else { TO_AGENT }.into(),
             reference,
             text: match about {
-                About::Goal(id) => format!("{text}{ABOUT}{id}]{named}{}", goal_hint(id)),
+                // The coordinator answers by a report: its `goal said` would stand on the goal's
+                // card in the lead's place.
+                About::Goal(id) if !is_root => {
+                    format!("{text}{ABOUT}{id}]{named}{}", goal_hint(id))
+                }
                 _ => format!("{text}{ABOUT}{}]{named}", about.id()),
             },
             closes: Vec::new(),
@@ -375,12 +399,7 @@ impl Hub {
         text.map(words_of)
     }
 
-    fn talk(
-        &self,
-        about: &About,
-        now: DateTime<Utc>,
-        logged: Option<Vec<event::Event>>,
-    ) -> Result<Value, Reject> {
+    fn talk(&self, about: &About, now: DateTime<Utc>, logged: Logged) -> Result<Value, Reject> {
         self.known(about)?;
         let line = format!("{ABOUT}{}]", about.id());
         let mut said: Vec<(&String, &Mail)> = (self.state.mail.iter())
@@ -424,8 +443,16 @@ impl Hub {
         }
         if let About::Goal(id) = about {
             let logged = match logged {
-                Some(events) => events,
-                None => talk_in(&self.store, id).map_err(|e| Reject::Internal(format!("{e:#}")))?,
+                Logged::Read(events) => events,
+                Logged::InStore => {
+                    let made = self.state.goals.get(id).map(|g| g.made).unwrap_or_default();
+                    talk_in(&self.store, id, made)
+                        .map_err(|e| Reject::Internal(format!("{e:#}")))?
+                }
+                Logged::Failed(why) => {
+                    talk["missing"] = json!(format!("the log could not be read: {why}"));
+                    Vec::new()
+                }
             };
             self.goal_talk(&mut talk, logged);
         }

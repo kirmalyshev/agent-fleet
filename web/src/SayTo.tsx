@@ -43,6 +43,7 @@ function Thread({of, now}: {of: Talk; now: number}) {
   return (
     <VStack gap={3}>
       {of.older && <Small>Older words are not shown here.</Small>}
+      {of.missing && <Small>{`The lead’s answers may be missing here: ${of.missing}.`}</Small>}
       {thread(of).map(m =>
         'lead' in m ? (
           <VStack key={m.lead.id} gap={0.5} data-lead-said="" style={{maxWidth: '75ch'}}>

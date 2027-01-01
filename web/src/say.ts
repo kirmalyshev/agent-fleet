@@ -20,7 +20,7 @@ export type SaidBefore = {id: string; text: string; to: string; since: string; s
 export type Answer = {id: string; by: string; text: string; at: string};
 
 /** `GET /board/say`. `to`: nobody is up where it is null. `answers` and `older` come for a goal. */
-export type Talk = {to: To | null; questions: Asked[]; said: SaidBefore[]; /** Why older questions are missing: the hub still reads its log, or cannot. */ missing?: string; answers?: Answer[]; /** More was said than is here. */ older?: boolean};
+export type Talk = {to: To | null; questions: Asked[]; said: SaidBefore[]; /** Why older questions, or a goal's answers, are missing: the hub still reads its log, or cannot. */ missing?: string; answers?: Answer[]; /** More was said than is here. */ older?: boolean};
 
 export const talkPath = (about: About) => `/board/say?${new URLSearchParams(about as Record<string, string>)}`;
 
