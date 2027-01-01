@@ -1838,6 +1838,19 @@ If you wire the hooks in both files, keep each command byte-identical: Claude Co
 identical command once, but a differently spelled one (a full path) twice, and two `hook unread`s
 show each tell twice.
 
+These lines are for a claude that you start. One that the fleet starts has its hooks from the fleet,
+a worker, a lead and the coordinator, also in its T3 Code chat, but no other agent in T3 Code. Its `hook bash`
+names agent-fleet by its full path and, where that is gone, takes the one on the PATH. With neither
+there, or when the guard ends badly or takes over 20 seconds, the command is refused with words that
+say why. So:
+
+- Such a claude is not started, restarted or handed a task while agent-fleet is at neither place.
+- While you update agent-fleet, a command waits up to 5 seconds for it. `self-update` does not take
+  a build whose guard fails on a harmless command.
+- When it stays away, the host tells the agent's lead once, or you by a card, and `doctor` says it as
+  `guard`. Install agent-fleet again. An agent whose path changed gets the new one with
+  `agent-fleet restart <agent>`.
+
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
   kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`), a
   `herdr pane send-text|send-keys|run` or `herdr agent prompt|send-keys` into another agent's
@@ -3263,7 +3276,12 @@ any profile, and then needs `--reason` too.
 
 1. **Issue.** One issue, one branch, one pull request.
 2. **Spawn.** The host makes a worktree and a branch for the agent, runs the `ready` hook,
-   starts the program in a herdr pane and types the brief into it.
+   starts the program in a herdr pane with its brief: claude and codex get it in a file that
+   their first message names; every other program (and T3 Code) has it typed or sent to it once
+   it waits at its prompt. Where no turn of that first message is seen within 150 s the spawn
+   fails and its pane closes, also when the program was only slow to start one or wrote its
+   session file elsewhere: look at the worktree before you give the task out again. After a
+   compaction the agent has only its program's own summary of the brief; the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
 4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead
