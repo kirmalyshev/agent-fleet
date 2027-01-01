@@ -4,6 +4,7 @@
 //! its last line says it, and by that line the page finds what was written before.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use axum::extract::{Extension, Json, Query, State as AxState};
 use axum::response::{IntoResponse, Response};
@@ -89,9 +90,21 @@ struct Question {
     open: bool,
 }
 
-/// A text without the line that says what it is about.
+/// A text without the line that says what it is about: the person's words alone. Only the hub's
+/// own line goes, an id and a title in quotes: words that merely begin like it stay.
 pub(super) fn words_of(text: &str) -> &str {
-    text.rsplit_once(ABOUT).map_or(text, |(words, _)| words)
+    let Some((words, line)) = text.rsplit_once(ABOUT) else {
+        return text;
+    };
+    let is_id = |id: &str| {
+        let is_event = id.len() == 26 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+        is_event || (id.starts_with("task:") && !id.contains(char::is_whitespace))
+    };
+    let is_title = |t: &str| t.is_empty() || (t.starts_with(" \"") && t.ends_with('"'));
+    match line.split_once(']') {
+        Some((id, title)) if is_id(id) && is_title(title) && !title.contains('\n') => words,
+        _ => text,
+    }
 }
 
 /// How far a tell of the board got, as the page names it.
@@ -246,10 +259,17 @@ impl Hub {
             About::Given(_) => None,
         };
         let named = match about {
-            About::Task(_) => task.map(|t| t.title.clone()),
+            // A forge's words stay out of a message of the fleet.
+            About::Task(id) => task.and_then(|t| t.own_title(id)).map(str::to_string),
             About::Given(id) => self.given_text(id).map(|t| t.chars().take(200).collect()),
         };
-        let named = named.map_or(String::new(), |n| format!(" \"{n}\""));
+        // On one line: by that the line is known again.
+        let named = named.map_or(String::new(), |n| {
+            format!(
+                " \"{}\"",
+                n.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        });
         // As `give_after`: what goes to the coordinator is of its session.
         let session = || to.agent.split('/').nth(1).map(str::to_string);
         let project = task
@@ -303,12 +323,7 @@ impl Hub {
             .collect();
         let questions = match about {
             About::Given(_) => Vec::new(),
-            About::Task(id) => self.questions(|_, task| task == Some(id)),
-        };
-        // Who waits for the person is the Inbox's to say.
-        let inbox: BTreeSet<String> = match questions.iter().any(|q| q.open) {
-            true => self.state.inbox().into_iter().map(|i| i.id).collect(),
-            false => BTreeSet::new(),
+            About::Task(id) => self.questions("", |_, task| task == Some(id)),
         };
         let questions: Vec<Value> = questions
             .iter()
@@ -322,7 +337,7 @@ impl Hub {
                     if let Some(by) = by {
                         out["answeredBy"] = json!(by);
                     }
-                } else if inbox.contains(&q.ask) {
+                } else if self.waits_for_person(&q.ask) {
                     out["you"] = json!(true);
                 }
                 out
@@ -337,12 +352,27 @@ impl Hub {
         Ok(talk)
     }
 
-    /// The questions `wanted` picks by id and task, the newest first: those the state keeps, and
+    /// Whether the open question `ask` is the person's to answer, as the Inbox has it.
+    fn waits_for_person(&self, ask: &str) -> bool {
+        let ask = self.state.asks.get(ask);
+        ask.is_some_and(|a| self.state.operators_open(a).is_some())
+    }
+
+    /// The questions `wanted` picks by id and task, none raised before `from` (an id, or "" for
+    /// all), the newest first: those the state keeps, and
     /// from the decision book the answered ones it has let go. One taken back unanswered is left
     /// out.
-    fn questions(&self, wanted: impl Fn(&str, Option<&String>) -> bool) -> Vec<Question> {
+    fn questions(
+        &self,
+        from: &str,
+        wanted: impl Fn(&str, Option<&String>) -> bool,
+    ) -> Vec<Question> {
         let mut found: BTreeMap<&String, Question> = BTreeMap::new();
-        let entries = self.book.get().into_iter().flat_map(|b| b.entries.values());
+        // An answer is written after its question, so its id is the later one: a report looks at
+        // the days since, not at the whole book, whenever the board is built.
+        let from = (Bound::Included(from), Bound::Unbounded);
+        let book = self.book.get().into_iter();
+        let entries = book.flat_map(|b| b.entries.range::<str, _>(from).map(|(_, e)| e));
         let mut orders: BTreeMap<&String, usize> = BTreeMap::new();
         for e in entries.filter(|e| e.kind != Kind::Note) {
             let Some(ask) = e.ask.as_ref().filter(|a| wanted(a, e.task.as_ref())) else {
@@ -367,7 +397,7 @@ impl Hub {
                 },
             );
         }
-        for (id, a) in &self.state.asks {
+        for (id, a) in self.state.asks.range::<str, _>(from) {
             let ask = a.ask();
             if !wanted(id, ask.task.as_ref()) {
                 continue;
@@ -395,10 +425,10 @@ impl Hub {
     }
 
     /// The card the report of `work` speaks of. Two ties and no others: the report names the
-    /// card's id, or else the card is of a task linked to this work and was raised after it, the
-    /// newest of them to the person.
+    /// card's id, or else the card is of a task linked to this work and was raised after it and no
+    /// later than the report, the newest of them to the person.
     pub(super) fn report_card(&self, id: &str, work: &GivenWork) -> Option<Value> {
-        let GivenPhase::Answered { words, .. } = &work.phase else {
+        let GivenPhase::Answered { words, at, .. } = &work.phase else {
             return None;
         };
         let named: BTreeSet<&str> = words
@@ -409,17 +439,23 @@ impl Hub {
         if named.is_empty() && tasks.is_empty() {
             return None;
         }
-        let found = self.questions(|ask, task| {
-            named.contains(ask) || (ask > id && task.is_some_and(|t| tasks.contains(t)))
+        let from = named.iter().copied().fold(id, Ord::min);
+        let is_between = |ask: &str| ask > id && State::ulid_ts(ask) <= *at;
+        let found = self.questions(from, |ask, task| {
+            named.contains(ask) || (task.is_some_and(|t| tasks.contains(t)) && is_between(ask))
         });
         let for_person = |q: &&Question| match &q.answer {
             Some((_, _, by)) => by.is_none(),
-            None => self.state.inbox().iter().any(|i| i.id == q.ask),
+            None => self.waits_for_person(&q.ask),
         };
         let is_named = |q: &&Question| named.contains(q.ask.as_str());
         let q = (found.iter().filter(is_named).find(for_person)).or_else(|| {
             let of_task = |q: &&Question| q.task.as_ref().is_some_and(|t| tasks.contains(t));
-            found.iter().filter(of_task).find(for_person)
+            found
+                .iter()
+                .filter(of_task)
+                .filter(|q| is_between(&q.ask))
+                .find(for_person)
         })?;
         let mut card = json!({ "id": q.ask, "question": q.question });
         match &q.answer {

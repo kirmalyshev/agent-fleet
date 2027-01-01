@@ -2540,13 +2540,14 @@ names one and else the asker's. A Kanban card has **Open pane** for its agent.
 On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
 with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
 not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
-number of a task's blockers opens their words. A task's name on either opens the task's own page (`#tasks/task=<id>`), also for one with
-no web address; an issue's or a PR's address is the link under the title there. The page shows the
-task's state, owner and lead, what was asked about it with the answers, and a field to write about
-it. What you write goes to the owner while it is up and the task has not ended, else to the lead,
+number of a task's blockers opens their words. A task's name on either opens the task's own page
+(`#tasks/task=<id>`), also for one with no web address; an issue's or a PR's address is the link
+under the title there. The page shows the task's state, owner and lead, what was asked about it with
+the answers, and a field to write about it. What you write goes to the owner while it is up and the task has not ended, else to the lead,
 else to the coordinator: the line beside **Send** says to whom and where an answer comes, and above
 the field stands how far your words got, for about a day after they were read. An owner or a lead
-answers with a card or in its pane, the coordinator with a report in the Inbox. On Findings a finding's subject opens that agent,
+answers with a card or in its pane, the coordinator with a report in the Inbox.
+On Findings a finding's subject opens that agent,
 task (`#tasks/task=<id>`), worktree (`#worktrees/<key>`) or resource (`#resources/<key>`). An
 address that names something no longer there says so.
 Tasks calls a task nobody started "Not started" and shows the open ones and the last week's failures;
@@ -2650,9 +2651,10 @@ asks "What should the fleet do?": what you send reaches the root coordinator as 
 A press on one of the three examples puts its text in the field and sends nothing. The window closes
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
-and read. Under a report stands the card it speaks of, a link while it waits and with your answer after, where
-the report names the card's id or the card is of a task of that work; **Reply** opens a field that
-sends your words on it to the coordinator. Under a line stand the agents started for it, each with its machine and state, linked to the
+and read. Under a report stands the card it speaks of, a link while it waits and with your answer
+after, where the report names the card's id, or the card is of a task of that work and was raised
+before the report; **Reply** opens a field that sends your words on it to the coordinator.
+Under a line stand the agents started for it, each with its machine and state, linked to the
 Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. When the work has ended the coordinator reports once (`agent-fleet tell human:board DONE press:<press> "…"`), also for a task it found done already or needless: the words stand under the line, two lines of them until **Whole report**, and the line reads `Done` or `Failed` as the tasks ended, `Answered` where no task was made or one is still open. It then stays a day unless cleared, also if it had left the list; a report is taken for up to 7 days after that. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the

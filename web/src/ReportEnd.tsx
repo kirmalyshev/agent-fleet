@@ -24,9 +24,9 @@ function CardOf({card, now}: {card: ReportCard; now: number}) {
           `Its card: ${question}`
         )}
       </Text>
-      {!card.open && (
+      {!card.open && card.answer !== undefined && (
         <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
-          {card.answer === undefined ? 'It was taken back without an answer.' : `You answered${card.at ? ` ${ago(card.at, now)}` : ''}: “${plain(card.answer)}”`}
+          {`You answered${card.at ? ` ${ago(card.at, now)}` : ''}: “${plain(card.answer)}”`}
         </Text>
       )}
     </VStack>

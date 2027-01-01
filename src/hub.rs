@@ -1140,7 +1140,8 @@ impl Hub {
         let spaced = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match went_to {
             Some((to, said)) if coordinator || self.state.recipient(&to) == Some(writer) => {
-                let said = spaced(&said);
+                // Not the line under them: a title is not what the person wrote there.
+                let said = spaced(say::words_of(&said));
                 if words.all(|w| said.contains(&spaced(w))) {
                     return Ok(());
                 }
