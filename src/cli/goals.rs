@@ -67,6 +67,7 @@ async fn decide(
         corrects,
         changes,
         standing: Some(from_now_on),
+        quoted: None,
     };
     let e = Envelope::new(me, &project, Known::DecisionNoted(body));
     let written = client.write_exclusive_id(&e).await;

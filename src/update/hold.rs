@@ -19,9 +19,9 @@ const SHORT_START: f64 = 5.0;
 /// How long merges hold an update that could else go. After it the order of #1468 applies: new
 /// gates wait for the update, the running one ends first.
 pub(super) const MERGES_MAX: Duration = Duration::hours(3);
-/// How long tells not rung yet do. The longest a tell waits on purpose (`state::QUIET_WAIT`): what
-/// is left then waits for a busy agent or one out of reach, and a later restart helps neither.
-pub(super) const TELLS_MAX: Duration = crate::state::QUIET_WAIT;
+/// How long tells due to ring do. An idle agent in reach is rung within seconds: what is left
+/// after this waits for a busy agent or one out of reach, and a later restart helps neither.
+pub(super) const TELLS_MAX: Duration = Duration::minutes(3);
 /// A time further ahead than this is wrong. Less is a clock that was put back a little.
 const AHEAD: Duration = Duration::minutes(5);
 
@@ -75,7 +75,7 @@ impl Hold {
             ),
             Self::Merge(why) => format!("{why}; at most until {}", at(due + MERGES_MAX)),
             Self::Tells(n) => format!(
-                "{n} tell(s) to agents here are not rung yet; at most until {}",
+                "{n} tell(s) due to agents here are not rung yet; at most until {}",
                 at(due + TELLS_MAX)
             ),
         }
@@ -165,14 +165,14 @@ mod tests {
     }
 
     #[test]
-    fn merges_hold_for_three_hours_and_tells_for_fifteen_minutes() {
+    fn merges_hold_for_three_hours_and_tells_for_three_minutes() {
         let merge = || Some("m".to_string());
         let held =
             |ago, merge, tells| Hold::work(now() - Duration::minutes(ago), now(), merge, tells);
         assert_eq!(held(179, merge(), 0), Some(Hold::Merge("m".into())));
         assert_eq!(held(180, merge(), 0), None);
-        assert_eq!(held(14, None, 2), Some(Hold::Tells(2)));
-        assert_eq!(held(15, None, 2), None);
+        assert_eq!(held(2, None, 2), Some(Hold::Tells(2)));
+        assert_eq!(held(3, None, 2), None);
         assert_eq!(held(0, None, 0), None);
     }
 

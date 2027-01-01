@@ -1982,6 +1982,7 @@ mod tests {
                 pane: Some("w:dv-7-2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn_id)
@@ -2064,6 +2065,7 @@ mod tests {
                 pane: Some("w:dv-7-2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn_id)
@@ -2132,6 +2134,7 @@ mod tests {
                     pane: ok.then(|| "w:dv-7-2".into()),
                     worktree: None,
                     error: (!ok).then(|| "brief did not start".into()),
+                    model: None,
                 }),
             )
             .re(&spawn.id)
@@ -2188,6 +2191,7 @@ mod tests {
                 pane: Some("w:dv-7-2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2245,6 +2249,7 @@ mod tests {
                 pane: Some("w:dv-7-2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2299,6 +2304,7 @@ mod tests {
                 pane: Some("w:dv-7-2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2376,6 +2382,7 @@ mod tests {
                 pane: Some("w:dv-7-2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2448,6 +2455,7 @@ mod tests {
                 pane: Some("w:s-rv7".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2503,6 +2511,7 @@ mod tests {
                 pane: Some("w:dv-7-2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2581,6 +2590,7 @@ mod tests {
                 pane: Some("w:dv-7-2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&handoff.id)
@@ -2636,6 +2646,7 @@ mod tests {
                 pane: Some("w:s-rv7".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2692,6 +2703,7 @@ mod tests {
                 pane: Some("w:s-rv7".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2763,6 +2775,7 @@ mod tests {
                     pane: Some("w:s-rv7".into()),
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&spawn.id)
@@ -2866,6 +2879,7 @@ mod tests {
                 pane: Some("w:s-rv7".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -2921,6 +2935,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: Some("brief did not start".into()),
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -3109,6 +3124,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&req.id)
@@ -3936,6 +3952,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn.id)
@@ -4301,6 +4318,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&id)
@@ -4605,6 +4623,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&spawn_id)
@@ -4674,6 +4693,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn_id)
@@ -4707,6 +4727,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: (!ok).then(|| "no pane".into()),
+                    model: None,
                 }),
             )
             .re(&spawn_id)
@@ -4770,6 +4791,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: (!ok).then(|| "no pane".into()),
+                    model: None,
                 }),
             )
             .re(&spawn_id)
@@ -4798,6 +4820,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: Some("no pane".into()),
+                    model: None,
                 }),
             )
             .re(&spawn_id)
@@ -5018,6 +5041,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&spawn_id)
@@ -5045,6 +5069,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&replacement_id)
@@ -5126,6 +5151,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&spawn_id)
@@ -5208,6 +5234,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: error.map(str::to_string),
+                    model: None,
                 }),
             )
             .re(&spawn_id)
@@ -5678,6 +5705,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             },
         ));
         s.apply(
@@ -5916,6 +5944,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&spawn_id)
@@ -6079,6 +6108,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&request_id)

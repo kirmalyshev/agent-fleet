@@ -1144,6 +1144,7 @@ where
                     answer,
                     reason: reason.clone(),
                     standing,
+                    quoted: None,
                 }),
             );
             if let Err(err) = ctx.write(e.re(&id)).await {
@@ -2195,6 +2196,7 @@ mod tests {
             started: None,
             by: "agent:h/s/a".into(),
             since: at,
+            woken: None,
         };
         let say = |h| super::still_held(&h);
         assert_eq!(

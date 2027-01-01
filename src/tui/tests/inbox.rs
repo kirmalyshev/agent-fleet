@@ -1864,13 +1864,7 @@ async fn an_undo_that_came_too_late_says_what_went() {
     *hub[0].holds.lock().unwrap() = Some(Duration::from_secs(60));
     keys(&mut app, &hub, "⏎1y").await;
     send(&mut app, &hub).await;
-    *hub[0].refuses.lock().unwrap() = Some(
-        crate::client::Refused {
-            status: reqwest::StatusCode::CONFLICT,
-            message: "too late to undo".into(),
-        }
-        .into(),
-    );
+    *hub[0].refuses.lock().unwrap() = Some(crate::client::Late("Yearly first".into()).into());
     keys(&mut app, &hub, "u").await;
     send(&mut app, &hub).await;
     let shown = drawn(&app, &hub, 120, 40);

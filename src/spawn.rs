@@ -80,12 +80,15 @@ pub(crate) use crate::pane_setup::cargo_debuginfo_line;
 
 /// Follows the hub until the request's `spawn.result` arrives (10 min); fails on !ok.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()> {
-    let result = |s: State| s.spawns.get(id).and_then(|s| s.result().cloned());
+    let mut seen = None;
+    let result = |s: State| {
+        let answer = s.spawns.get(id).and_then(|s| s.result().cloned());
+        seen = Some(s);
+        answer
+    };
     let poll = Duration::from_secs(2);
     let done = crate::client::follow(|| client.state(), "spawn result", poll, WAIT, result).await?;
-    let r = done.map_err(|last| {
-        anyhow!("no spawn.result for {id} within 10 min — the host may be down{last}")
-    })?;
+    let r = done.map_err(|last| anyhow!("{}{last}", no_answer(seen.as_ref(), id, Utc::now())))?;
     if !r.ok {
         bail!("spawn failed: {}", r.error.unwrap_or_default());
     }
@@ -96,6 +99,51 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
         r.worktree.as_deref().unwrap_or("-")
     );
     Ok(())
+}
+
+/// What the asker is told when `spawn` stops waiting for the answer to `id`: only what the
+/// state it last saw shows. An older program skips a request it cannot read and says nothing
+/// (#2902), so that is named as possible, never as the cause.
+fn no_answer(state: Option<&State>, id: &str, now: DateTime<Utc>) -> String {
+    let head = format!("no spawn.result for {id} within 10 min");
+    let Some((s, sp)) = state.and_then(|s| Some((s, s.spawns.get(id)?))) else {
+        return format!("{head} — the host may be down");
+    };
+    let host = &sp.request.host;
+    let at = |t| crate::ui::at(now, t);
+    if let Some(start) = sp.start() {
+        // `select` answers a start of an earlier host run once it is this old (#729, #2487).
+        return format!(
+            "{head}: {host} began it at {} and has not answered: it may still be at work. If the \
+             host restarted meanwhile, it answers \"host restarted\" from {}. Spawning it again \
+             before an answer can start two agents.",
+            at(start.at),
+            at(start.at + CUTOFF_MIN_AGE)
+        );
+    }
+    let report = s.hosts.get(host);
+    let why = match report.filter(|h| now - h.ts <= crate::state::HOST_DOWN_AFTER) {
+        None => format!("The hub has no recent report from {host}: it may be down."),
+        Some(h) => {
+            let update = match h.homebrew {
+                true => "brew upgrade agent-fleet".to_string(),
+                false => format!("agent-fleet self-update --host {host}"),
+            };
+            let runs = match h.commit.as_deref() {
+                Some(c) => format!("The host runs {}, which", c.get(..12).unwrap_or(c)),
+                None => "The host names no commit, and its program".into(),
+            };
+            format!(
+                "{runs} may be older than this request: `{update}` updates it. It may also be \
+                 busy with another start."
+            )
+        }
+    };
+    format!(
+        "{head}: {host} has not taken the request. {why} It can still start until {}: a second \
+         spawn before then can start two agents.",
+        at(sp.since + REQUEST_MAX_AGE)
+    )
 }
 
 // ---------- the host executes ----------
@@ -213,6 +261,7 @@ fn tree_kept(host: &Host, path: &str, own: &str) -> Option<String> {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }));
             s.apply(&failed.re(own).into_event());
         }
@@ -2097,6 +2146,7 @@ async fn write_reject(
             pane: None,
             worktree: left,
             error: Some(error.to_string()),
+            model: None,
         }))
         .re(id);
     answer.id = event.to_string();
@@ -2324,6 +2374,7 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
             pane: Some(pane),
             worktree: Some(worktree),
             error: None,
+            model: None,
         }))
         .re(id);
     // Never spooled: a success the hub has not taken must not move tasks or close an agent.
@@ -2515,6 +2566,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                     pane: Some(done.pane.clone()),
                     worktree: Some(done.worktree.clone()),
                     error: None,
+                    model: None,
                 }))
                 .re(id)
             };
@@ -3607,6 +3659,83 @@ pub(crate) mod tests {
         assert_eq!(super::shellless_brief("do it", &[]), "do it");
     }
 
+    /// A request of host `h` asked ten minutes ago, and the state a waiting `spawn` last saw:
+    /// `heard` is how long ago `h` reported.
+    fn unanswered(now: DateTime<Utc>, heard: i64) -> (State, String) {
+        let mut e =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        e.ts = now - chrono::Duration::minutes(10);
+        let id = e.id.clone();
+        let mut s = State::fold(std::slice::from_ref(&e));
+        let mut h = machine_host(0.0);
+        h.ts = now - chrono::Duration::minutes(heard);
+        h.commit = Some("0123456789abcdef0123456789abcdef01234567".into());
+        s.hosts.insert(req(None).host, h);
+        (s, id)
+    }
+
+    /// #2902: a live host that never took the request is named, with what it runs, how to
+    /// update it and until when the request can still start.
+    #[test]
+    fn a_spawn_nobody_took_names_the_host_and_until_when_it_can_start() {
+        let now = Utc::now();
+        let (mut s, id) = unanswered(now, 1);
+        let host = req(None).host;
+        let said = no_answer(Some(&s), &id, now);
+        let until = crate::ui::at(now, now + chrono::Duration::minutes(5));
+        for part in [
+            format!("{host} has not taken the request"),
+            "runs 0123456789ab, which may be older than this request".into(),
+            format!("`agent-fleet self-update --host {host}`"),
+            format!("can still start until {until}"),
+            "two agents".into(),
+        ] {
+            assert!(said.contains(&part), "{part}: {said}");
+        }
+        assert!(!said.contains("may be down"), "{said}");
+
+        s.hosts.get_mut(&host).unwrap().homebrew = true;
+        let said = no_answer(Some(&s), &id, now);
+        assert!(said.contains("brew upgrade agent-fleet"), "{said}");
+
+        let (s, id) = unanswered(now, 30);
+        let said = no_answer(Some(&s), &id, now);
+        assert!(said.contains("may be down"), "{said}");
+        assert!(said.contains("two agents"), "{said}");
+        assert!(!said.contains("older"), "{said}");
+    }
+
+    /// #2487: a start the host began is no old program's, and one a restart cut off is answered
+    /// once it is old enough.
+    #[test]
+    fn a_spawn_begun_and_not_answered_says_when_a_restarted_host_answers() {
+        let now = Utc::now();
+        let (mut s, id) = unanswered(now, 1);
+        let host = req(None).host;
+        let begun = Known::SpawnStarted(SpawnStarted {
+            agent: req(None).agent,
+            run: "r".into(),
+        });
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{host}"),
+        };
+        let mut e = Envelope::new(by, "p", begun).into_event();
+        e.ts = now - chrono::Duration::minutes(9);
+        e.re = Some(id.clone());
+        s.apply(&e);
+        let said = no_answer(Some(&s), &id, now);
+        let at = |m| crate::ui::at(now, now + chrono::Duration::minutes(m));
+        for part in [
+            format!("{host} began it at {}", at(-9)),
+            format!("\"host restarted\" from {}", at(11)),
+            "two agents".into(),
+        ] {
+            assert!(said.contains(&part), "{part}: {said}");
+        }
+        assert!(!said.contains("older"), "{said}");
+    }
+
     #[test]
     fn another_hosts_unstarted_request_is_answered_only_once_its_host_is_long_silent() {
         let request: SpawnRequested = serde_json::from_value(serde_json::json!({
@@ -3997,6 +4126,7 @@ pub(crate) mod tests {
                 pane: Some("w:1".into()),
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -4621,6 +4751,7 @@ profile = "devin"
             pane: None,
             worktree: Some(wt.into()),
             error: None,
+            model: None,
         }));
         s
     }
@@ -4680,6 +4811,7 @@ profile = "devin"
             pane: None,
             worktree: Some("/w/a".into()),
             error: Some("agent.wait: agent_not_running".into()),
+            model: None,
         }));
         let s = state_with(vec![left]);
         assert_eq!(
@@ -4694,6 +4826,7 @@ profile = "devin"
             pane: None,
             worktree: None,
             error: Some("x".into()),
+            model: None,
         }));
         assert_eq!(
             state_with(vec![bare]).retire_target("agent:h/s/b", "h"),
@@ -5059,6 +5192,7 @@ profile = "devin"
                 pane: Some("w:7".into()),
                 worktree: Some(wt.to_string_lossy().into_owned()),
                 error: None,
+                model: None,
             }));
             sp.set_answered_for_test(Some(sp.since));
             sp
@@ -5803,6 +5937,7 @@ profile = "devin"
                 pane: Some("w9:p2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&asked.id)
@@ -5880,6 +6015,7 @@ profile = "devin"
                     pane: Some("w9:p2".into()),
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&asked.id)
@@ -5904,6 +6040,7 @@ profile = "devin"
                 pane: Some("w9:p1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&asked.id)
@@ -6136,6 +6273,7 @@ profile = "devin"
             pane: Some("w:1".into()),
             worktree: r.worktree.as_deref().map(crate::scan::real),
             error: None,
+            model: None,
         }));
         host.replica
             .lock()
@@ -7580,6 +7718,7 @@ profile = "devin"
                 started: None,
                 by: "agent:h/s/x".into(),
                 since: Utc::now(),
+                woken: None,
             },
         );
         assert_eq!(check_twice(&host, &s).await.kind, StuckCause::Held);
@@ -10431,6 +10570,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&asked.id)
@@ -10536,6 +10676,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&requested.id);
@@ -11278,6 +11419,7 @@ profile = "devin"
                     pane: None,
                     worktree: None,
                     error: Some(SPAWN_EXPIRED.into()),
+                    model: None,
                 }),
             )
             .re(&oe.id)
@@ -12703,6 +12845,7 @@ profile = "devin"
             pane: None,
             worktree: None,
             error: Some("the agent is gone; its stale claim is resolved".into()),
+            model: None,
         }));
         host.replica
             .lock()
@@ -12845,6 +12988,7 @@ profile = "devin"
                 pane: Some("w:1".into()),
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -12925,6 +13069,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: Some("x".into()),
+                model: None,
             }),
         )
         .re(&ev.id)
@@ -12941,6 +13086,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&ev.id)
@@ -13005,6 +13151,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&ev.id)
@@ -13080,6 +13227,7 @@ profile = "devin"
                     pane: None,
                     worktree: None,
                     error: error.map(str::to_string),
+                    model: None,
                 }),
             )
             .re(&ev.id)
@@ -13474,6 +13622,9 @@ env = { API_KEY = "sk-made-up-env" }"#,
         )
         .await;
         assert!(result(&host).unwrap().ok);
+        // Read by the hub, not written yet (#3258), also where the start named a model.
+        let sent = serde_json::to_value(result(&host).unwrap()).unwrap();
+        assert!(sent.get("model").is_none(), "{sent}");
 
         let crate::starts::Read::Found(got) = crate::starts::read(dir.path(), &r.agent) else {
             panic!("no record");
@@ -14683,6 +14834,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }));
                 let e = answer.re(&id).into_event();
                 host.replica.lock().unwrap().append(&e).unwrap();

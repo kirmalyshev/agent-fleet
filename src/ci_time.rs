@@ -126,9 +126,8 @@ pub async fn attach(
     }
 }
 
-/// Who hears of slow checks: an up domain lead of the repository whose domain is CI, else the
-/// repository's lead. Nobody else: then it is a `doctor` finding only.
-pub(crate) fn lead(s: &State, repo: &str, now: DateTime<Utc>) -> Option<String> {
+/// An up domain lead of the repository whose domain is CI.
+pub(crate) fn lead_of_ci(s: &State, repo: &str) -> Option<String> {
     let of_ci = s.roles.iter().find(|(id, r)| {
         r.level == Level::DomainLead
             && r.domain
@@ -137,9 +136,13 @@ pub(crate) fn lead(s: &State, repo: &str, now: DateTime<Utc>) -> Option<String> 
             && s.agents.contains_key(id.as_str())
             && s.leads_repo(id, repo) != Some(false)
     });
-    of_ci
-        .map(|(id, _)| id.clone())
-        .or_else(|| s.repo_lead(crate::state::task_project(repo), now))
+    of_ci.map(|(id, _)| id.clone())
+}
+
+/// Who hears of slow checks: the lead of CI, else the repository's lead. Nobody else: then it is a
+/// `doctor` finding only.
+pub(crate) fn lead(s: &State, repo: &str, now: DateTime<Utc>) -> Option<String> {
+    lead_of_ci(s, repo).or_else(|| s.repo_lead(crate::state::task_project(repo), now))
 }
 
 /// The tells one tick owes: one per slow repository, again only when it got a quarter worse.

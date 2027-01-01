@@ -17,7 +17,7 @@ use serde::Deserialize;
 pub mod connect;
 pub mod github;
 #[cfg(test)]
-pub(crate) use github::NO_GH;
+pub(crate) use github::{GH_HERE, NO_GH};
 pub mod gitlab;
 pub mod onedev;
 mod open;

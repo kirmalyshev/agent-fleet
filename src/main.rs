@@ -23,6 +23,7 @@ mod cache;
 mod chat_folder;
 mod checkpoint;
 mod chores;
+mod ci_mark;
 mod ci_time;
 mod cleanup_watch;
 mod cleared;
@@ -84,6 +85,7 @@ mod merge;
 mod mux;
 mod old_trees;
 mod orphanpr;
+mod ownerless;
 #[cfg(test)]
 mod page_source;
 mod pane;
@@ -130,6 +132,7 @@ mod saved;
 mod scan;
 mod scan_held;
 mod scorecard;
+mod scratch_files;
 mod scratch_host;
 mod seat;
 mod seat_move;
@@ -306,7 +309,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     if matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
         && let Some(session) = agent_id::session_here(|k| std::env::var(k).ok())
         && let Ok(base) = Paths::base()
-        && let Some(name) = client::session_instance(&base, &session)
+        && let config = tmpdir::config_base()
+        && let Some(name) = client::session_instance(&base, config.as_deref(), &session, || {
+            setup::named_session(config.as_deref()?)
+        })
     {
         cli.instance = name;
     }
@@ -344,7 +350,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     } = &cli.cmd
     {
         let paths = Paths::from_env(&cli.instance)?;
-        let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+        let hub = cli.hub.clone().or_else(|| paths.hub_url(&cli.instance));
+        let (hub, token) = (hub.as_deref(), cli.token_file.as_deref());
         let path = path.to_string_lossy();
         let said = born::claim(&paths, hub, token, &host_name(&cli), &path).await?;
         println!("{said}");
@@ -358,6 +365,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         if let Some(paths) = &paths {
             seat::hooked(&paths.dir, seat::var);
         }
+        // `None` in a fleet with no hub yet: the hooks then send and spool nothing, and what
+        // judges a command goes on.
+        let hub = (cli.hub.clone()).or_else(|| paths.as_ref()?.hub_url(&cli.instance));
+        let hub = hub.as_deref();
         match cmd {
             HookCmd::Bash { grok, agy } => {
                 // How this program reads a refusal.
@@ -427,7 +438,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         let body = Known::PaneRefused(record);
                         signal::log(
                             paths,
-                            cli.hub.as_deref(),
+                            hub,
                             cli.token_file.as_deref(),
                             &cli.project,
                             &host_name(&cli),
@@ -443,7 +454,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     cmd,
                     *line,
                     paths.as_ref(),
-                    cli.hub.as_deref(),
+                    hub,
                     cli.token_file.as_deref(),
                     &cli.project,
                     &host_name(&cli),
@@ -457,11 +468,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
                 if let Some(paths) = &paths {
-                    let (hub, token, host) = (
-                        cli.hub.as_deref(),
-                        cli.token_file.as_deref(),
-                        host_name(&cli),
-                    );
+                    let (token, host) = (cli.token_file.as_deref(), host_name(&cli));
                     let var = |k: &str| std::env::var(k).ok();
                     // A `Stop` with a question and no card is refused: the turn goes on, so no
                     // `turn_end` is written for it.
@@ -498,13 +505,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
                 if let Some(paths) = &paths {
-                    let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+                    let token = cli.token_file.as_deref();
                     born::hook(paths, hub, token, &host_name(&cli), &input).await;
                 }
                 if let Some(paths) = &paths
                     && let Some(out) = signal::unread_hook(
                         paths,
-                        cli.hub.as_deref(),
+                        hub,
                         cli.token_file.as_deref(),
                         &cli.project,
                         &host_name(&cli),
@@ -552,7 +559,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
                 if let Some(paths) = &paths {
-                    let (hub, token) = (cli.hub.as_deref(), cli.token_file.as_deref());
+                    let token = cli.token_file.as_deref();
                     born::hook(paths, hub, token, &host_name(&cli), &input).await;
                 }
                 if let Some(paths) = &paths
@@ -895,6 +902,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             hostseal::adopt();
             pane_keeper::end_with_a_last_word();
             log_to_file("host", &ctx);
+            // Before it writes anything: a fleet with no hub's address has none to serve (#3016).
+            let hub = ctx.hubs()?;
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
                 Some(d) => crate::fleet_config::mux_kind(d)?,
@@ -1000,7 +1009,6 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let settled = since::host_starts(&cfg.data_dir)?;
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
             let every = std::time::Duration::from_secs(5);
-            let hub = ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url());
             let (dir, flags) = (&cfg.data_dir, &cfg.checkouts);
             crate::fleet_config::hold_flags(dir, flags, &cfg.host, &hub, every).await;
             // The chat's folder, for a seated coordinator (#2227). Written again at each
@@ -1030,7 +1038,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             });
             host_loops::run(cfg, settled, client, hub_db, tick, instance).await?;
         }
-        Cmd::Tui { all: false } => cli::ctx::screen(std::slice::from_ref(&ctx), 0).await?,
+        Cmd::Tui { all: false } => {
+            // The screen would hide the line that says why.
+            ctx.hubs()?;
+            cli::ctx::screen(std::slice::from_ref(&ctx), 0).await?
+        }
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
         Cmd::Dev { cmd } => {
             let read = match worktree::ownership(&ctx).await {
@@ -1918,6 +1930,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
             f.extend(doctor::ownerless_findings(&state, &host, &others));
             f.extend(connected::findings(&ctx.cli.instance, &ctx.paths.dir));
+            f.extend(leftovers::findings(&state, &host, &ctx.paths.dir));
             f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
@@ -2179,6 +2192,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let e = c.args(args).exec();
                 return Err(anyhow::Error::from(e).context(format!("run {prog}")));
             }
+            // The job is started before it is recorded.
+            ctx.hubs()?;
             let actor = ctx.me().await?;
             if actor.kind != ActorKind::Agent {
                 bail!("agent-fleet run --detach: only an agent may record a detached job");

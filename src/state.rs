@@ -1813,6 +1813,10 @@ impl State {
     /// A host's `IDLE`/`HELD`/`UNMANAGED`. Refused for an agent that is not up, and an idle
     /// ring also for one that works or has worked since the host decided (`re`: the stretch).
     fn host_ring(&mut self, d: &MsgSent, id: &str, re: Option<&str>, ts: DateTime<Utc>) {
+        // Before the guards below: the `WAKE` was sent, whatever the agent does by now.
+        if d.kind == "WAKE" && !d.text.starts_with(IDLE_WITH) {
+            self.woke(&d.reference, ts);
+        }
         let Some(a) = self.agents.get(&d.reference) else {
             return;
         };
@@ -4248,6 +4252,7 @@ mod tests {
                 pane: None,
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             })
         };
         s.apply(
@@ -4615,6 +4620,7 @@ mod tests {
                         pane: None,
                         worktree: Some("/w".into()),
                         error: None,
+                        model: None,
                     },
                 ),
             ),
@@ -4675,6 +4681,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: (!ok).then(|| "no seat".into()),
+                model: None,
             };
             fold(&[again.clone(), at(31, spawn_answer("h", &again.id, result))])
         };
@@ -5192,6 +5199,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&replacement_req.id)
@@ -6818,6 +6826,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: error.map(str::to_string),
+                model: None,
             }),
         )
         .re(&re.id)
@@ -8340,6 +8349,7 @@ mod tests {
                     pane: Some("p".into()),
                     worktree: Some("/w/a".into()),
                     error: None,
+                    model: None,
                 }),
             )
             .re(&id)
@@ -8354,6 +8364,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: Some("stale".into()),
+                    model: None,
                 }),
             )
             .re(&id)
@@ -8478,6 +8489,7 @@ mod tests {
                 pane: Some("p".into()),
                 worktree: Some("/real/wt".into()),
                 error: None,
+                model: None,
             },
         );
         let folded = State::fold(&[request, retiring, result]);
@@ -8560,6 +8572,7 @@ mod tests {
                 pane: Some("p".into()),
                 worktree: Some("/w/new".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(id)

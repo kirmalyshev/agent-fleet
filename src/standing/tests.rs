@@ -134,6 +134,7 @@ fn answer(s: &mut State, ok: bool, error: Option<&str>, at: DateTime<Utc>) {
             worktree: None,
             error: error.map(str::to_string),
             branch: None,
+            model: None,
         }),
     );
     e.re = Some(request);
@@ -236,6 +237,7 @@ fn after_a_handoff_the_replacement_holds_the_lead_and_no_second_one_starts_a_day
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         }),
     );
     e.re = Some(id);
@@ -513,6 +515,7 @@ fn hand_over_answered(s: &mut State, ok: bool, at: DateTime<Utc>) {
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         }),
     );
     e.re = Some(id);
@@ -877,6 +880,7 @@ fn a_replacement_that_comes_up_and_then_fails_its_spawn_leaves_the_lead_with_the
             worktree: None,
             error: Some("the brief was not taken".into()),
             branch: None,
+            model: None,
         }),
     );
     e.re = Some(id);
@@ -1033,6 +1037,7 @@ fn spawn_answer(s: &mut State, re: &str, agent: &str, at: DateTime<Utc>) {
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         }),
     );
     e.re = Some(re.into());
