@@ -380,7 +380,7 @@ impl Host {
             return Outcome::NotTyped(format!("{e:#}"));
         }
         if let Err(e) = crate::lean::refresh_settings(&start.settings) {
-            eprintln!("agent-fleet host: start of {agent}: settings: {e:#}");
+            return Outcome::NotTyped(format!("the guard's entry: {e:#}"));
         }
         if let Err(Stop::Fail(why) | Stop::Refuse(why)) = self.right_shell(agent, pane, start).await
         {
@@ -634,9 +634,7 @@ impl Host {
                     let Some(shell) = self.shell_pid(pane).await else {
                         return refuse("herdr does not say which shell its pane has");
                     };
-                    if let Err(e) = crate::lean::refresh_settings(&start.settings) {
-                        eprintln!("agent-fleet host: restart of {agent}: settings: {e:#}");
-                    }
+                    settings_afresh(&start.settings)?;
                     let mut plan = start.plan();
                     plan.args.extend(more);
                     self.restart_exit(id, agent, pane, &plan).await?;

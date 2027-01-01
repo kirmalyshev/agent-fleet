@@ -4324,7 +4324,7 @@ hook does not see runs unqueued, unless the script queues it itself.
     "command": "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash" } ] } ] } }
 ```
 
-This line, for a claude a person starts, passes everything when the binary is absent, and an exit 2
+This line, for a claude a person starts, does nothing where agent-fleet is not installed, and an exit 2
 refusal still blocks the tool call when it is there.
 
 The settings the fleet gives its own claude (`src/lean/guard.rs`) name the program by its full path,
