@@ -337,11 +337,11 @@ pub fn ps(s: &State, now: DateTime<Utc>, checkouts: &crate::broadcast::Checkouts
 
 /// Under the agents of `ps`: the open tasks that wait, and for whom. `ui --text` leaves it out,
 /// as its tasks say it.
-pub fn waiting_tasks(s: &State) -> String {
+pub fn waiting_tasks(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
     for (id, t) in &s.tasks {
         if let Some(w) = s.task_wait(id, t) {
-            let _ = writeln!(out, "{id:<28} {}", visible(&w.to_string()));
+            let _ = writeln!(out, "{id:<28} {}", visible(&w.short(now)));
         }
     }
     if out.is_empty() {
@@ -781,7 +781,7 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
             crate::event::clean_title(&t.title)
         );
         if let Some(w) = waits {
-            let _ = writeln!(out, "    {}", visible(&w.to_string()));
+            let _ = writeln!(out, "    {}", visible(&w.short(now)));
         }
     }
     out

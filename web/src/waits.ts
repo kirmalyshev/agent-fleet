@@ -19,15 +19,19 @@ const at = (iso: string, now: number) => {
   return time.toDateString() === new Date(now).toDateString() ? clock : `${time.toLocaleDateString('en-GB', {day: 'numeric', month: 'short'})} ${clock}`;
 };
 
-/** The same words as `agent-fleet task ls`, without what it waits with: that is the blocker's, shown beside it. */
+/** As `task ls` says it, but the operator reads the board, so a wait for them is a wait for "you". */
 export function waitWords(w: TaskWait, now = Date.now()): string {
   const first = {
-    operator: 'waits for the operator',
-    outside: `waits for ${w.who}, outside the fleet`,
-    inside: `waits for ${w.who}, inside the fleet`,
-    'not-said': 'waits (for whom is not said)',
+    operator: 'Waits for you',
+    outside: `Waits for ${w.who}, outside the fleet`,
+    inside: `Waits for ${w.who}`,
+    'not-said': 'Waits, for whom is not said',
   }[w.kind];
-  const since = w.since ? `, since ${at(w.since, now)}` : '';
-  const again = w.again ? `, looked at again ${at(w.again, now)}` : w.timed ? ', no time is set to look again' : '';
-  return `${first}${since}${again}${w.idle && w.kind !== 'inside' ? '; no agent works on it' : ''}`;
+  const isOutside = w.kind === 'outside';
+  return [
+    first,
+    w.since && `since ${at(w.since, now)}`,
+    w.again ? `next look ${at(w.again, now)}` : isOutside && w.timed && 'no next look set',
+    isOutside && w.idle && 'no agent works on it',
+  ].filter(Boolean).join(' · ');
 }

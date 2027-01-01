@@ -254,7 +254,7 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             let (word, style) = match stands(s, id, t) {
                 Some(Stands::Blocked | Stands::InWork) if wait.is_some() => {
                     let word = match wait {
-                        Some(TaskWaitKind::Operator) => "For you",
+                        Some(TaskWaitKind::Operator) => "Operator",
                         Some(TaskWaitKind::Outside) => "Outside",
                         Some(TaskWaitKind::Inside) => "On fleet",
                         _ => "Waits",
@@ -282,7 +282,7 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             Span::raw(format!("  {}", t.title)),
         ])];
         l.extend(t.url.clone().map(Line::raw));
-        l.extend((s.task_wait(id, t)).map(|w| Line::styled(flat(&w.to_string()), waits())));
+        l.extend((s.task_wait(id, t)).map(|w| Line::styled(flat(&w.short(now)), waits())));
         for b in s
             .blockers
             .values()

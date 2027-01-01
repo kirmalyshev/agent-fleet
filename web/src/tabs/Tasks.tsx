@@ -116,7 +116,7 @@ const owner = (t: Row, more?: string) => (
 const COLUMNS: TableColumn<Row>[] = [
   {key: 'id', header: 'Task', sortable: true, width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},
   {key: 'title', header: 'Title', sortable: true, width: proportional(2.5, {minWidth: 300}), renderCell: titleOf},
-  {key: 'state', header: 'State', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.wait && t.state === 'working' ? 'waits' : t.state} />},
+  {key: 'state', header: 'State', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.state} />},
   {key: 'owner', header: 'Owner', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => owner(t)},
   {
     key: 'blockers',

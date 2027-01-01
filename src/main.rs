@@ -1174,7 +1174,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 }
             }
             print!("{}", ui::ps_in(&s, now, &checkouts, &roots));
-            print!("{}", ui::waiting_tasks(&s))
+            print!("{}", ui::waiting_tasks(&s, now))
         }
         Cmd::Room => {
             let client = ctx.client()?;

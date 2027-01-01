@@ -173,6 +173,37 @@ pub struct TaskWait {
     pub idle: bool,
 }
 
+impl TaskWait {
+    /// For a list: for whom, and per kind only what helps. `task show` has the whole sentence,
+    /// the `Display`.
+    pub(crate) fn short(&self, now: DateTime<Utc>) -> String {
+        let time = |t: DateTime<Utc>| match t.date_naive() == now.date_naive() {
+            true => t.format("%H:%MZ").to_string(),
+            false => t.format("%-d %b %H:%MZ").to_string(),
+        };
+        let who = self.who.as_deref().unwrap_or_default();
+        let mut out = match self.kind {
+            TaskWaitKind::Operator => "Waits for the operator".to_string(),
+            TaskWaitKind::Outside => format!("Waits for {who}, outside the fleet"),
+            TaskWaitKind::Inside => format!("Waits for {who}"),
+            TaskWaitKind::NotSaid => "Waits, for whom is not said".to_string(),
+        };
+        if let Some(since) = self.since {
+            out += &format!(" · since {}", time(since));
+        }
+        let outside = self.kind == TaskWaitKind::Outside;
+        match self.again {
+            Some(again) => out += &format!(" · next look {}", time(again)),
+            None if outside && self.timed => out += " · no next look set",
+            None => {}
+        }
+        if outside && self.idle {
+            out += " · no agent works on it";
+        }
+        out
+    }
+}
+
 impl std::fmt::Display for TaskWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let time = |t: DateTime<Utc>| t.format("%-d %b %H:%MZ");
@@ -3819,6 +3850,40 @@ mod tests {
         );
         assert!(text.contains(", looked at again "), "{text}");
         assert!(text.ends_with("; no agent works on it"), "{text}");
+        let at = |t: DateTime<Utc>| t.format("%H:%MZ").to_string();
+        let w = of(&s, 44).unwrap();
+        let since = w.since.unwrap();
+        assert_eq!(
+            w.short(since),
+            format!("Waits for catalogue-lead · since {}", at(since))
+        );
+        let tomorrow = w.short(since + chrono::Duration::days(1));
+        assert!(
+            tomorrow.contains(&since.format("%-d %b").to_string()),
+            "{tomorrow}"
+        );
+        let listed = of(&s, 41).unwrap().short(now);
+        assert!(
+            listed.starts_with("Waits for Acme Pay support, outside the fleet · since "),
+            "{listed}"
+        );
+        assert!(listed.contains(" · next look "), "{listed}");
+        assert!(listed.ends_with(" · no agent works on it"), "{listed}");
+        let listed = of(&s, 47).unwrap().short(now);
+        assert!(
+            listed.starts_with("Waits for the operator · since "),
+            "{listed}"
+        );
+        assert!(
+            !listed.contains("look") && !listed.contains("agent"),
+            "{listed}"
+        );
+        assert_eq!(of(&s, 55).unwrap().short(now), "Waits for acme/shop#44");
+        let listed = of(&s, 52).unwrap().short(now);
+        assert!(
+            listed.starts_with("Waits, for whom is not said · since "),
+            "{listed}"
+        );
         let text = of(&s, 52).unwrap().to_string();
         assert!(text.contains("no time is set to look again"), "{text}");
         assert!(!text.contains("outside"), "{text}");

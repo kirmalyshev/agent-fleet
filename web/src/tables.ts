@@ -96,7 +96,7 @@ export function outsideRows({state: s}: Board, filter: string): OutsideRow[] {
 export type TaskRow = {id: string; state: string; owner: string; head: string; blockers: string[]; since: string; title: string; url?: string | null; wait?: TaskWait};
 
 /** A task's states in the order the work goes through them, not by letter. */
-const TASK_ORDER = ['submitted', 'working', 'input-required', ...TERMINAL];
+const TASK_ORDER = ['submitted', 'working', 'waits', 'input-required', ...TERMINAL];
 const workRank = (state: string) => (TASK_ORDER.indexOf(state) + 1 || TASK_ORDER.length + 1) - 1;
 
 /** `task:<project>/<name>`; a task named without a project has none. */
@@ -123,7 +123,10 @@ function everyTask(board: Board): TaskRow[] {
   for (const b of Object.values(s.blockers ?? {})) if (b.task) (blockers[b.task] ??= []).push(b.what);
   return Object.entries(s.tasks as Record<string, KTask>).map(([id, t]) => {
     const owner = ownerOrFinisher(t) ?? '';
-    return {id, state: taskState(t) ?? '', owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url, wait: board.waits?.[id]};
+    // A task in work that waits is shown, filtered and sorted as `waits`; what is stored stays `working`.
+    const wait = board.waits?.[id];
+    const stored = taskState(t) ?? '';
+    return {id, state: wait && stored === 'working' ? 'waits' : stored, owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url, wait};
   });
 }
 
