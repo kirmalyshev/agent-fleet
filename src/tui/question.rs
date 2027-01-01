@@ -161,13 +161,15 @@ pub(super) struct Open {
     asked_back: Option<String>,
     /// The hub did not say: it is asked again from then on.
     pub(super) ask_again: Option<Instant>,
-    /// An Undo pressed on an answer held from before this screen, and what became of one.
+    /// An Undo pressed on an answer held from before this screen, and what became of one: said
+    /// until the next press, also over the field its words went back to.
     undo: Option<Taking>,
 }
 
 /// An Undo of an answer that this screen did not send, and the word on any Undo that failed.
 enum Taking {
     Held(String),
+    Done,
     Failed(String),
 }
 
@@ -257,9 +259,20 @@ pub(super) fn again(app: &mut App, left: Left) {
     refreshed(app);
 }
 
+/// While its answer can be taken back the question stays on the screen as it was answered.
+fn is_kept(o: &Open) -> bool {
+    match &o.step {
+        Step::Sent(_, Some(u)) => Instant::now() < u.until,
+        Step::Undoing(..) => true,
+        _ => false,
+    }
+}
+
 /// Takes in what the hub says of the open question now.
 pub(super) fn refreshed(app: &mut App) {
-    let Some(o) = &mut app.open else { return };
+    let Some(o) = app.open.as_mut().filter(|o| !is_kept(o)) else {
+        return;
+    };
     let now = app.state.inbox().into_iter().find(|i| i.id == o.item.id);
     if let Some(now) = now {
         o.item = now;
@@ -312,16 +325,16 @@ fn settled(app: &App, o: &Open, again: Option<&Press>) -> Option<String> {
 }
 
 /// The open questions in order, and where `id` stands among them.
-fn place(s: &State, id: &str) -> (Vec<InboxItem>, Option<usize>) {
+fn place(s: &State, id: &str, kept: bool) -> (Vec<InboxItem>, Option<usize>) {
     let mut all = s.inbox_ordered();
-    all.retain(is_open);
+    all.retain(|i| is_open(i) || (kept && i.id == id));
     let at = all.iter().position(|i| i.id == id);
     (all, at)
 }
 
 /// The other open questions, from the one after `id` on; after the last one, the first.
 fn after(s: &State, id: &str) -> Vec<InboxItem> {
-    let (mut all, at) = place(s, id);
+    let (mut all, at) = place(s, id, false);
     all.rotate_left(at.map_or(0, |at| at + 1));
     all.retain(|i| i.id != id);
     all
@@ -360,6 +373,7 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
                 }
             } else {
                 o.press = Some(press);
+                o.undo = None;
                 o.go(Move::Yes);
             }
         }
@@ -586,27 +600,42 @@ pub(super) fn done(app: &mut App, got: Got) {
         Got::Undone(ask, got) if ask == o.item.id => {
             let given = match &o.step {
                 Step::Undoing(a, _) => Some(a.text.clone()),
-                _ => o.item.pending.as_ref().map(|p| p.answer.clone()),
+                // A refresh may have read it as sent before this reply came.
+                _ => (o.item.pending.as_ref().map(|p| p.answer.clone()))
+                    .or_else(|| o.item.answer.as_ref().map(|a| a.answer.clone())),
             };
             let given = given.map(|g| named(&o.item.ask, &g).to_string());
+            // The Undo of an answer held from before moves no step: by now another answer may
+            // be on its way, and this reply is not about it.
+            let mine = matches!(o.step, Step::Undoing(..));
             o.undo = None;
             match got {
                 Ok(()) => {
-                    o.go(Move::Undone);
-                    // The next press of the same words is a new one.
-                    o.press = None;
+                    if mine {
+                        o.go(Move::Undone);
+                    }
+                    // The next press of the same words is a new one; one on its way keeps its id.
+                    if !matches!(o.step, Step::Sending(_)) {
+                        o.press = None;
+                    }
                     o.item.pending = None;
-                    app.say("Taken back: nothing was sent.");
+                    o.undo = Some(Taking::Done);
                 }
                 Err(e) => {
                     let late = (e.downcast_ref::<crate::client::Refused>())
                         .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT);
-                    o.go(if late { Move::Late } else { Move::Failed });
+                    if mine {
+                        o.go(if late { Move::Late } else { Move::Failed });
+                    }
+                    let again = match undoable(o) {
+                        Some(_) => " Press u again.",
+                        None => "",
+                    };
                     o.undo = Some(Taking::Failed(match (late, given) {
                         (true, Some(given)) => {
                             format!("Undo came too late: “{given}” was already sent.")
                         }
-                        _ => format!("Undo did not reach the hub: {e:#}"),
+                        _ => format!("Undo not confirmed: {e:#}.{again}"),
                     }));
                 }
             }
@@ -677,8 +706,12 @@ fn said(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
 fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
     let on = app.label_at(app.on);
     let mut out: Vec<Line> = Vec::new();
-    if let Some(Taking::Failed(why)) = &o.undo {
-        out.push(Line::styled(flat(&format!("{on}{why}")), waits()));
+    match &o.undo {
+        Some(Taking::Done) => out.push(Line::raw(format!("{on}Taken back: nothing was sent."))),
+        Some(Taking::Failed(why)) => {
+            out.push(Line::styled(flat(&format!("{on}{why}")), waits()));
+        }
+        Some(Taking::Held(_)) | None => {}
     }
     if let Some(why) = &o.refused {
         out.push(Line::styled(
@@ -817,7 +850,7 @@ pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateT
         Constraint::Length(low as u16),
     ])
     .areas(area);
-    let (all, at) = place(&app.state, &o.item.id);
+    let (all, at) = place(&app.state, &o.item.id, is_kept(o));
     let of = at.map_or(String::new(), |at| format!(" {} of {}", at + 1, all.len()));
     let lines = reading(
         &app.state,

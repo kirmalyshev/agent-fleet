@@ -204,6 +204,8 @@ async fn on_a_marked_card_the_marked_option_alone_approves() {
             sent(&mut app, &hub).await;
             let has = hub[0].record(&ask).await.unwrap();
             assert_eq!(has, (answer.to_string(), approves), "{keys}");
+            // Once the question is read again, its Undo time over.
+            time_over(&mut app, &hub).await;
             // On the question and on the list: the word is the record's.
             for back in ["", "⎋"] {
                 typed(&mut app, &hub, back).await;
@@ -511,4 +513,78 @@ async fn an_undo_of_what_was_taken_back_elsewhere_does_not_say_it_was_sent() {
     let shown = screen(&app, &hub, SIZES[0]);
     assert!(shown.contains("Taken back: nothing was sent."), "{shown}");
     assert!(!shown.contains("already sent"), "{shown}");
+}
+
+/// On a real hub the held answer shows at once in the fleet: the screen stays as it was answered,
+/// with its number and its lines, until the Undo time is over.
+#[tokio::test]
+async fn the_question_stays_as_it_was_answered_while_it_can_be_taken_back() {
+    let hub = Real::new().await;
+    let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎1y").await;
+    sent(&mut app, &hub).await;
+    let held = screen(&app, &hub, SIZES[0]);
+    for want in [
+        "question 1 of 1",
+        "w Answer in your own words",
+        "Sent. u undo",
+    ] {
+        assert!(held.contains(want), "{want}\n{held}");
+    }
+    assert!(!held.contains("answered"), "{held}");
+    // Its time is over: the screen takes in what the hub has.
+    time_over(&mut app, &hub).await;
+    let over = screen(&app, &hub, SIZES[0]);
+    assert!(over.contains("Sent to prices-lead."), "{over}");
+    assert!(!over.contains("Answer in your own words"), "{over}");
+}
+
+/// A 409 that does not say which answer stands, as a proxy sends, is no word that none does.
+#[tokio::test]
+async fn an_empty_conflict_is_not_an_undo() {
+    for body in ["", "{}", "<html>conflict</html>"] {
+        let app = axum::Router::new().route(
+            "/board/undo",
+            axum::routing::post(move || async move { (axum::http::StatusCode::CONFLICT, body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let spool = tempfile::tempdir().unwrap();
+        let client = crate::client::Client::new(&base, "tok".into(), spool.path().into());
+        assert!(client.undo("a", "h").await.is_err(), "{body:?}");
+    }
+}
+
+/// Ends the Undo time of the answer just sent, as the screen counts it, and reads the fleet.
+async fn time_over(app: &mut App, hub: &[Real; 1]) {
+    let o = app.open.as_mut().expect("open");
+    let question::Step::Sent(_, Some(undo)) = &mut o.step else {
+        panic!("{:?}", o.step)
+    };
+    undo.until = Instant::now();
+    refresh(app, hub).await;
+}
+
+/// `u` on a held answer the hub has sent by now: the screen had read that already, and still
+/// says what went.
+#[tokio::test]
+async fn a_late_undo_of_an_answer_already_read_as_sent_says_what_went() {
+    let hub = Real::new().await;
+    let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎3y").await;
+    sent(&mut app, &hub).await;
+    typed(&mut app, &hub, "⎋").await;
+    assert!(app.choose(Tab::Inbox, &ask));
+    typed(&mut app, &hub, "⏎u").await;
+    let job = question::job(&app).expect("an Undo under way");
+    tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+    let got = question::run(&hub[0], job).await;
+    refresh(&mut app, &hub).await;
+    question::done(&mut app, got);
+    let shown = screen(&app, &hub, SIZES[1]);
+    let late = "Undo came too late: “No, wait” was already sent.";
+    assert!(shown.contains(late), "{shown}");
 }

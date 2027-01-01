@@ -1843,7 +1843,7 @@ async fn u_takes_back_an_answer_the_hub_holds() {
     keys(&mut app, &hub, "u").await;
     send(&mut app, &hub).await;
     let shown = drawn(&app, &hub, 120, 40);
-    assert!(shown.contains("Undo did not reach the hub"), "{shown}");
+    assert!(shown.contains("Undo not confirmed"), "{shown}");
     assert!(shown.contains("u undo"), "{shown}");
 
     keys(&mut app, &hub, "u").await;
@@ -2005,4 +2005,70 @@ async fn a_board_that_fails_is_asked_again_only_at_the_next_refresh() {
     }
     assert_eq!(*hub[0].asked.lock().unwrap(), 2);
     assert!(drawn(&app, &hub, 80, 24).contains("Send it back"));
+}
+
+/// A typed answer taken back is in its field again, and it says that nothing was sent; the next
+/// press says nothing of it.
+#[tokio::test]
+async fn a_typed_answer_taken_back_says_so_over_its_field() {
+    let (mut app, hub) = started().await;
+    *hub[0].holds.lock().unwrap() = Some(Duration::from_secs(60));
+    keys(&mut app, &hub, "⏎wlater⏎y").await;
+    send(&mut app, &hub).await;
+    keys(&mut app, &hub, "u").await;
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Taken back: nothing was sent."), "{shown}");
+    assert!(shown.contains("Your words: later█"), "{shown}");
+    keys(&mut app, &hub, "⏎y").await;
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Sent.   u undo"), "{shown}");
+    assert!(!shown.contains("Taken back"), "{shown}");
+}
+
+/// An answer held from before is taken back while a new one goes out: the late reply moves
+/// nothing of the new one, whatever it says.
+#[tokio::test]
+async fn the_reply_of_an_older_undo_leaves_the_answer_on_its_way_alone() {
+    for fails in [false, true] {
+        let mut log = events();
+        let ask = id_of(&State::fold(&log), PLAN);
+        let until = Utc::now() + chrono::Duration::seconds(60);
+        let held = serde_json::json!({"answer": "Yearly first", "approve": false,
+            "press": "p1", "until": until});
+        let held = Known::AnswerHeld(serde_json::from_value::<AnswerHeld>(held).unwrap());
+        let mut held = event("prices-lead", 0, held, None);
+        held.re = Some(ask.clone());
+        held.actor = Actor {
+            kind: ActorKind::Human,
+            id: crate::event::BOARD_ACTOR.into(),
+        };
+        log.push(held);
+        let hub = Hub::new(with_agents(State::fold(&log)));
+        let mut app = App::new();
+        refresh(&mut app, &hub).await;
+        assert!(app.choose(Tab::Inbox, &ask));
+        keys(&mut app, &hub, "⏎u").await;
+        let undo = question::job(&app).expect("an Undo under way");
+        // The fleet reads as open before the reply is back, and the next answer is pressed.
+        *hub[0].state.lock().unwrap() = with_agents(State::fold(&events_of(&log, &ask)));
+        refresh(&mut app, &hub).await;
+        keys(&mut app, &hub, "1y").await;
+        assert!(matches!(step(&app), At::Sending(_)), "{:?}", step(&app));
+        if fails {
+            *hub[0].refuses.lock().unwrap() = Some(away().await);
+        }
+        let got = question::run(&hub[0], undo).await;
+        question::done(&mut app, got);
+        assert!(matches!(step(&app), At::Sending(_)), "{:?}", step(&app));
+        send(&mut app, &hub).await;
+        assert!(matches!(step(&app), At::Sent(..)), "{:?}", step(&app));
+    }
+}
+
+/// The log as it was before the held answer on `ask`.
+fn events_of(log: &[Event], ask: &str) -> Vec<Event> {
+    let before = log.iter().filter(|e| e.re.as_deref() != Some(ask));
+    before.cloned().collect()
 }

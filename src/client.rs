@@ -1692,7 +1692,9 @@ impl Client {
     pub async fn undo(&self, ask: &str, held: &str) -> Result<()> {
         let body = serde_json::json!({ "ask": ask, "held": held });
         let (status, body) = self.board_reply("/board/undo", &body).await?;
-        let none_stands = status == reqwest::StatusCode::CONFLICT && body["answer"].is_null();
+        // A proxy's 409 says nothing of the answer: only the hub's own null does.
+        let none_stands = status == reqwest::StatusCode::CONFLICT
+            && body.get("answer").is_some_and(Value::is_null);
         match status.is_success() || none_stands {
             true => Ok(()),
             false => Err(refused(status, &body)),
