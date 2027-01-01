@@ -162,13 +162,13 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
                 (done, _) => format!("{done} finished since yesterday"),
             }
         }
-        // Never that it works: nobody does, for less than an hour.
-        // Whoever holds a task and leads anything: "its lead" only where it leads this goal.
-        Why::Between { lead, .. } => {
+        // Never that it works: nobody does. "Its lead" only where it leads this goal.
+        Why::Between { agent, told, .. } => {
             let ago = since.take().map_or(0, |at| (now - at).num_minutes());
-            let own = super::lead_of(state, g, now).is_some_and(|l| l.agent == *lead);
-            let who = if own { "Its lead" } else { short(lead) };
-            format!("{who} was at work {} min ago", ago.max(1))
+            let own = super::lead_of(state, g, now).is_some_and(|l| l.agent == *agent);
+            let who = if own { "Its lead" } else { short(agent) };
+            let what = if *told { "told something" } else { "at work" };
+            format!("{who} was {what} {} min ago", ago.max(1))
         }
         Why::Outside { wait, .. } => format!("Held: {wait}"),
         Why::Agent {
@@ -306,8 +306,10 @@ mod tests {
         assert_eq!(mark(&Why::Operator { what, id, n: 1 }), "asking");
         assert_eq!(mark(&Why::Moves { agents: 1 }), "working");
         for (moves, says) in [(true, "working"), (false, "idle")] {
-            let lead = "a".into();
-            assert_eq!(mark(&Why::Between { lead, moves }), says);
+            for told in [true, false] {
+                let agent = "a".into();
+                assert_eq!(mark(&Why::Between { agent, told, moves }), says);
+            }
         }
         assert_eq!(mark(&shared(true)), "working");
         assert_eq!(mark(&shared(false)), "idle");

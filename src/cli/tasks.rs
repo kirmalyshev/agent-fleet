@@ -4494,7 +4494,9 @@ mod tests {
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = hub::router(hub::Hub::new(store).unwrap(), "tok".into());
+        let mut hub = hub::Hub::new(store).unwrap();
+        hub.switch_stages_on();
+        let app = hub::router(hub, "tok".into());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let token = dir.path().join("token");
         std::fs::write(&token, "tok").unwrap();

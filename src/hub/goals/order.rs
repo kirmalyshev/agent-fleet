@@ -91,7 +91,7 @@ pub(super) fn in_order(state: &State, now: DateTime<Utc>) -> InOrder {
         let lead = lead_of(state, g, now);
         let next = (lead.as_ref())
             // Nothing new starts at a goal that is paused, or before the person's yes (#3035).
-            .filter(|l| !l.gone && !free.is_empty() && !g.course().locks())
+            .filter(|l| !l.gone && !free.is_empty() && !state.course_of(g).locks())
             .map(|l| l.agent.clone())
             .filter(|agent| named.insert(agent.clone()));
         let beside = |other: Option<&(&str, Vec<&str>)>| {

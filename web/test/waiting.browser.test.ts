@@ -172,6 +172,8 @@ for (const options of [PHONE, DESK]) {
   test(`at ${options.viewport.width} px a list opens at the very top of the page`, () => {
     flow[SHOP].waiting = Array.from({length: 30}, (_, i) => ({pr: 100 + i, state: 'Ready', age_s: 300}));
     return open('#tab=flow&token=good', options, async tab => {
+      // The table above the link draws in steps: all its rows first.
+      await tab.locator('tbody tr').nth(29).waitFor();
       const link = number(tab, 'review', 'acme/docs');
       await link.scrollIntoViewIfNeeded();
       const scrolled = () => tab.evaluate(() => [document.scrollingElement!, ...document.querySelectorAll('*')].reduce((sum, el) => sum + el.scrollTop, 0));

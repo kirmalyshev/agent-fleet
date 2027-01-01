@@ -84,8 +84,6 @@ pub struct Hub {
     db: Option<PathBuf>,
     /// The presses of the goals page the hub remembers (#2191).
     goal_presses: goals::press::Presses,
-    /// `writers::STAGES_ON`; a test turns it on.
-    stages_on: bool,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
     /// The events in the log: counted when it opened and at each append, so that no request
@@ -405,6 +403,12 @@ pub fn check(db: &Path, tokens: &Path) -> Result<u64> {
 }
 
 impl Hub {
+    /// As a release with the stages' switch on: what was folded without them is not put back.
+    #[cfg(test)]
+    pub(crate) fn switch_stages_on(&mut self) {
+        self.state.stages_off = false;
+    }
+
     pub fn new(store: Store) -> Result<Self> {
         let state = crate::checkpoint::state_of(&store)?;
         let events = store.len()?;
@@ -422,7 +426,6 @@ impl Hub {
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
-            stages_on: crate::writers::STAGES_ON,
             peers: Default::default(),
             book: Default::default(),
             images_version: 0,
@@ -718,10 +721,7 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
-        if let Some(why) = self
-            .state
-            .refuses_stages(self.stages_on, &e.clone().into_event())
-        {
+        if let Some(why) = self.state.refuses_stages(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
         if let Some(why) = self.refuses_order(crate::writers::WRITERS_ON, &e.clone().into_event()) {
@@ -1055,7 +1055,7 @@ impl Hub {
     }
 
     fn append(&mut self, e: event::Event) -> Result<Accepted, Reject> {
-        if self.stages_on && crate::state::stage_followed(&e) {
+        if !self.state.stages_off && crate::state::stage_followed(&e) {
             return self.append_all(vec![e]);
         }
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
@@ -1448,7 +1448,7 @@ impl Hub {
         let mut given =
             json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos });
         // Start new offers "Start without questions" only where goals are asked about at all.
-        if self.stages_on {
+        if !self.state.stages_off {
             given["stages"] = json!(true);
         }
         // Absent when there is nothing of a chat, so an older page sees what it saw.
@@ -2069,7 +2069,7 @@ impl Hub {
     /// `events` with what the hub writes of its own for a goal's stages (#3035), each after the
     /// one that causes it and in the same commit: every path that appends comes through here.
     fn with_stage_follows(&self, events: Vec<event::Event>) -> Vec<event::Event> {
-        if !self.stages_on || !events.iter().any(crate::state::stage_followed) {
+        if self.state.stages_off || !events.iter().any(crate::state::stage_followed) {
             return events;
         }
         let mut after = self.state.clone();
@@ -4088,7 +4088,7 @@ async fn post_task(
     let mut hub = hub.lock().unwrap();
     let now = chrono::Utc::now();
     let given = operator_only(&scope).and_then(|()| {
-        if b.without_questions && !hub.stages_on {
+        if b.without_questions && hub.state.stages_off {
             return Err(Reject::Conflict("goals have no questions here yet".into()));
         }
         let a = hub.give_after(&b.text, &b.press, now, seen.as_ref())?;
@@ -9568,8 +9568,10 @@ console.log("ok");
                 serde_json::from_value(serde_json::json!({"type": name, "data": data})).unwrap();
             let e = Envelope::new(agent("agent:h/s/x"), "p", k).re("y");
             let raw = serde_json::to_value(&e).unwrap();
-            let why = h.state.refuses_stages(false, &e.into_event());
-            assert!(why.is_some_and(|w| w.contains("does not write")), "{name}");
+            let why = h.state.refuses_stages(&e.into_event()).unwrap_or_default();
+            // A resume and the yes only end a hold: the table judges them, not the switch.
+            let by_table = matches!(name, "goal.resumed" | "goal.understood");
+            assert_eq!(!why.contains("does not write"), by_table, "{name}: {why}");
             // And through the door every writer comes by, unless the writer's kind stops it
             // first.
             let got = h.submit_as(&raw, &Scope::Shared(Arc::default()));
@@ -10803,7 +10805,7 @@ console.log("ok");
         };
         assert_eq!(post("p1").await.status(), StatusCode::CONFLICT);
         assert!(shared.lock().unwrap().state.no_questions.is_empty());
-        shared.lock().unwrap().stages_on = true;
+        shared.lock().unwrap().state.stages_off = false;
         let said: Value = post("p1").await.json().await.unwrap();
         let id = said["id"].as_str().unwrap().to_string();
         assert!(

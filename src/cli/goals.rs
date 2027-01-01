@@ -4,6 +4,8 @@
 //! The fold drops a goal event its writer may not write, in silence. So each is folded on the
 //! hub's state first, and written only if it changes what it is about.
 
+mod interview;
+
 use std::collections::BTreeSet;
 
 use crate::cli::writes;
@@ -638,13 +640,21 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         let e = Envelope::new(ctx.me().await?, &ctx.cli.project, body);
         return order(ctx, e).await;
     }
+    if let GoalCmd::Interview { goal } = cmd {
+        let events = ctx.client()?.events_of(&interview::TYPES, None).await?;
+        println!("{}", interview::read(&goal_id(goal), &events));
+        return Ok(());
+    }
     let me = ctx.me().await?;
     let client = ctx.client()?;
     let state = client.state().await.map_err(|err| {
         anyhow::anyhow!("hub unreachable ({err}); a goal is refused, not spooled")
     })?;
     if let Some(body) = stage_command(&state, cmd)? {
-        crate::writers::require_if(crate::writers::STAGES_ON, "a goal's stages")?;
+        // A resume only ends a hold: a release with the stages off takes it too, for a goal that
+        // was paused before one went back to it.
+        let resume = matches!(cmd, GoalCmd::Resume { .. });
+        crate::writers::require_if(crate::writers::STAGES_ON || resume, "a goal's stages")?;
         let (goal, body, re) = body;
         let project = open_goal(&state, &goal)?.project.clone();
         let mut e = Envelope::new(me, project, body);
@@ -658,6 +668,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let mut added = None;
     let (goal, body) = match cmd {
         GoalCmd::Decide { .. } => unreachable!("answered above"),
+        GoalCmd::Interview { .. } => unreachable!("answered above"),
         GoalCmd::Ask { .. }
         | GoalCmd::Answered { .. }
         | GoalCmd::Summary { .. }

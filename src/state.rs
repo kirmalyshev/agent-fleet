@@ -135,6 +135,12 @@ pub struct State {
     /// Put beside the state by the hub that answers it; no event carries it, no fold reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub: Option<HubRuns>,
+    /// The switch over a goal's stages ([`crate::writers::STAGES_ON`]) is off in the build that
+    /// folded this state, the hub's where the hub answers it: a goal's stages hold nobody and are
+    /// read as none ([`State::course_of`]). The fold reads it too: with it on, a stage's
+    /// `goal.wait_added` opens no wait. No event carries it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stages_off: bool,
     pub hosts: BTreeMap<String, Host>,
     /// The repositories, in lower case, whose issues and pull requests are numbered apart
     /// ([`State::numbers_apart`]).

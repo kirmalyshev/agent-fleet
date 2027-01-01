@@ -1061,9 +1061,13 @@ impl State {
                 }
             }
             Known::GoalWaitAdded(d) => {
+                let off = self.stages_off;
                 if let Some((g, by)) = self.goal_for(&d.goal, e)
                     && (by.person || by.root || by.lead)
                     && !g.phase.ended()
+                    // A stage's wait would call the person to what a hub with the switch off
+                    // refuses.
+                    && !(off && course::is_stage_wait(&d.what))
                 {
                     g.waits.insert(
                         e.id.clone(),
