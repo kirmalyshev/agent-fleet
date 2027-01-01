@@ -1773,6 +1773,7 @@ mod tests {
                 started: None,
                 by: id.into(),
                 since: now,
+                woken: None,
             },
         );
         assert!(waiting(&s));

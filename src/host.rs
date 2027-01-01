@@ -7401,6 +7401,7 @@ pub(crate) mod tests {
                     started: pid.map(|_| t0),
                     by: by.into(),
                     since: t0,
+                    woken: None,
                 },
             );
         }

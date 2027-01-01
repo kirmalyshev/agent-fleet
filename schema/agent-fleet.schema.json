@@ -9484,6 +9484,17 @@
             },
             "what": {
               "type": "string"
+            },
+            "woken": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Woken"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The `WAKE` this hold has been given (`State::due_wake`)."
             }
           },
           "required": [
@@ -18637,6 +18648,23 @@
             "reason",
             "by",
             "at"
+          ],
+          "type": "object"
+        },
+        "Woken": {
+          "description": "Who was told that a hold ended, and for which wake time: a new time, or a successor that took\nthe task over, is told again.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "wake_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "wake_at"
           ],
           "type": "object"
         },

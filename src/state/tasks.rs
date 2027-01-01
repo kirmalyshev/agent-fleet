@@ -728,6 +728,17 @@ pub struct Blocker {
     pub started: Option<DateTime<Utc>>,
     pub by: String,
     pub since: DateTime<Utc>,
+    /// The `WAKE` this hold has been given (`State::due_wake`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub woken: Option<Woken>,
+}
+
+/// Who was told that a hold ended, and for which wake time: a new time, or a successor that took
+/// the task over, is told again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Woken {
+    pub agent: String,
+    pub wake_at: DateTime<Utc>,
 }
 
 /// How long the word that an agent rests on purpose keeps its lead's rings away when it names no
@@ -1031,6 +1042,40 @@ impl State {
         (self.blockers.iter()).filter(move |(_, b)| {
             b.task.as_deref() == Some(task) && !self.blocker_answered(&b.by, b)
         })
+    }
+
+    /// The hold of an open task of `id` whose end it is to be told of at `now`: the earliest
+    /// wake time that has come and that it was not told of. The host rings the `WAKE` for this
+    /// one, and the fold marks this one when it sees that `WAKE`: one for each hold and time.
+    pub(crate) fn due_wake(&self, id: &str, now: DateTime<Utc>) -> Option<(&str, &Blocker)> {
+        let told = |b: &Blocker, at| {
+            b.woken
+                .as_ref()
+                .is_some_and(|w| w.agent == id && w.wake_at == at)
+        };
+        let its = |b: &Blocker| {
+            let task = b.task.as_ref().and_then(|t| self.tasks.get(t));
+            task.is_some_and(|t| t.owner() == Some(id) && !t.state().is_terminal())
+        };
+        self.blockers
+            .iter()
+            .filter(|(_, b)| b.wake_at.is_some_and(|at| at <= now && !told(b, at)))
+            .filter(|(_, b)| its(b) && !self.blocker_answered(&b.by, b))
+            .min_by_key(|(bid, b)| (b.wake_at, &b.what, *bid))
+            .map(|(bid, b)| (bid.as_str(), b))
+    }
+
+    /// The host's `WAKE` to `agent` for a hold stands in the log at `at`.
+    pub(crate) fn woke(&mut self, agent: &str, at: DateTime<Utc>) {
+        let Some(id) = self.due_wake(agent, at).map(|(id, _)| id.to_string()) else {
+            return;
+        };
+        if let Some(b) = self.blockers.get_mut(&id) {
+            b.woken = b.wake_at.map(|wake_at| Woken {
+                agent: agent.into(),
+                wake_at,
+            });
+        }
     }
 
     /// The open tasks `id` gave back that nobody holds now: a lead that ends it is told them.
@@ -2162,6 +2207,7 @@ impl State {
                         started: d.started,
                         by: e.actor.id.clone(),
                         since: ts,
+                        woken: None,
                     },
                 );
             }
