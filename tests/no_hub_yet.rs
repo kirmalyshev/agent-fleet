@@ -44,10 +44,8 @@ impl Machine {
 
     /// Nothing of the caller's reaches it.
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
-        c.env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin")
-            .env("HOME", self.dir.path())
+        let mut c = common::agent_fleet_clear();
+        c.env("HOME", self.dir.path())
             .env("AGENT_FLEET_AGENT", "agent:here/web/a")
             .env("AGENT_FLEET_HOST", "here")
             .stdin(Stdio::null())
