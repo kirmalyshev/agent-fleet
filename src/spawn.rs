@@ -84,7 +84,8 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
     let poll = Duration::from_secs(2);
     let done = crate::client::follow(|| client.state(), "spawn result", poll, WAIT, result).await?;
     let r = done.map_err(|last| {
-        anyhow!("no spawn.result for {id} within 10 min — the host may be down{last}")
+        anyhow!("no spawn.result for {id} within 10 min. The agent may still begin: look at its pane, and \
+             do not start its task again. Or the host may be down{last}")
     })?;
     if !r.ok {
         bail!("spawn failed: {}", r.error.unwrap_or_default());
@@ -1258,29 +1259,10 @@ async fn run_spawn(
         prof.args
             .extend(form.iter().map(|a| a.replace("{line}", line)));
     }
-    let session = named.as_ref().and_then(|(_, _, brief)| {
-        let files = Program::of(&prof.kind)?.start.session_file?;
+    let session = named.as_ref().and_then(|(_, _, file)| {
         // The folder the pane's shell names, else the profile's, else the usual one.
-        let shells = told.as_ref().and_then(|t| t.get(files.env)?.clone());
-        let shells = shells.map(std::ffi::OsString::from);
-        let home = home.as_deref()?;
-        let root = shells
-            .or_else(|| {
-                crate::fleet_config::profile_env_value(
-                    &prof.env,
-                    &prof.unset_env,
-                    home,
-                    files.env,
-                    |name| std::env::var_os(name),
-                )
-            })
-            .map_or_else(|| home.join(files.dot), PathBuf::from);
-        Some(crate::first_turn::Watch {
-            files,
-            root,
-            tree: wt.clone(),
-            brief: brief.to_string_lossy().into_owned(),
-        })
+        let shells = |name: &str| told.as_ref().and_then(|t| t.get(name)?.clone());
+        session_watch(&prof, shells, home.as_deref()?, &wt, file)
     });
     let mut open = None;
     // No doorbell lands in the brief, from before the agent can be rung (#2714).
@@ -1452,6 +1434,35 @@ const LOOK: &str = "Before you give the task out again, look at the lines below,
                     worktree if it is still there (one with changes is kept)";
 
 /// `brief` in a file of `agent`'s scratch that only this user reads, in a folder of its own.
+/// Where the session files of `prof`'s program say that the brief in `file` began a turn.
+fn session_watch(
+    prof: &Profile,
+    shells: impl Fn(&str) -> Option<String>,
+    home: &Path,
+    tree: &str,
+    file: &Path,
+) -> Option<crate::first_turn::Watch> {
+    let files = Program::of(&prof.kind)?.start.session_file?;
+    let root = shells(files.env)
+        .map(std::ffi::OsString::from)
+        .or_else(|| {
+            crate::fleet_config::profile_env_value(
+                &prof.env,
+                &prof.unset_env,
+                home,
+                files.env,
+                |name| std::env::var_os(name),
+            )
+        })
+        .map_or_else(|| home.join(files.dot), PathBuf::from);
+    Some(crate::first_turn::Watch {
+        files,
+        root,
+        tree: tree.to_string(),
+        brief: file.to_string_lossy().into_owned(),
+    })
+}
+
 fn brief_file(agent: &str, brief: &str) -> Result<PathBuf> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -2257,6 +2268,42 @@ async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
     agent["pane_id"].as_str().map(str::to_string)
 }
 
+/// What a host that was restarted can still ask of a first message: the program's report of a
+/// prompt, or the line in its session file. The folder is the profile's or the usual one, not what
+/// the pane's shell named, so no proof here says nothing: nothing is closed for it.
+async fn turn_left_proof(host: &Host, r: &SpawnRequested, since: DateTime<Utc>) -> bool {
+    let checkout = host
+        .cfg
+        .checkouts_now()
+        .ok()
+        .and_then(|mut c| c.remove(&r.repo));
+    let Some(Ok((_, prof))) = checkout.map(|c| host_profile(&c, host.cfg.config_dir.as_deref(), r))
+    else {
+        return false;
+    };
+    if crate::program::start::first_message(&prof.kind).is_none() {
+        return false;
+    }
+    if host.reported_prompt(&r.agent, &prof.kind, since) {
+        return true;
+    }
+    let (Some(tree), Some(scratch)) = (
+        adopted_worktree(host, r, since).await,
+        crate::tmpdir::dir(&r.agent),
+    ) else {
+        return false;
+    };
+    // A test reads nothing of the machine's home.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    };
+    let file = scratch.join(crate::lean::BRIEF_DIR).join("brief.md");
+    home.and_then(|home| session_watch(&prof, |_| None, &home, &tree, &file))
+        .is_some_and(|w| w.shows(since))
+}
+
 /// Answers a started spawn whose pane is already up. The pane alone proves nothing: a host that
 /// died between `agent.start` and the brief left an agent at an empty prompt, so adoption also
 /// needs the agent seen `working` since the start. What cannot be proved within
@@ -2286,7 +2333,7 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
             .any(|x| x.request.agent == r.agent && x.since > sp.since);
     let proof = if later {
         Err("a later request names this agent")
-    } else if !reached_working(events, &r.agent, since) {
+    } else if !reached_working(events, &r.agent, since) && !turn_left_proof(host, r, since).await {
         Err("the agent was not seen working since the request")
     } else {
         let pane = match start {
