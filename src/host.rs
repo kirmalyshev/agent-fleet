@@ -4531,7 +4531,12 @@ pub(crate) mod tests {
                     behind: None,
                 }),
             ] {
-                host.publish(Envelope::new(actor(), "p", body)).await;
+                // Only a host writes what is up on it, and how large it is.
+                let event = match body {
+                    Known::AgentUp(_) | Known::AgentUsage(_) => host.presence(body),
+                    _ => Envelope::new(actor(), "p", body),
+                };
+                assert!(host.publish(event).await, "written");
             }
         }
         let said = host.rotate_refused().await.expect("the files can be read");
