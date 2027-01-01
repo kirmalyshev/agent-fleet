@@ -184,6 +184,8 @@ impl Hub {
             words,
             reopened,
             &format!("{goal} was made or reopened"),
+            "its lead asks the person with a card (`agent-fleet goal close`), or quote the \
+             sentence they wrote",
         )
     }
 
@@ -240,6 +242,7 @@ impl Hub {
             words,
             proposed,
             &format!("the new words of {goal} were proposed"),
+            "quote the sentence they wrote, or ask with a card",
         )
     }
 
@@ -251,12 +254,12 @@ impl Hub {
         words: &str,
         from: chrono::DateTime<chrono::Utc>,
         after: &str,
+        instead: &str,
     ) -> Result<(), Reject> {
         let count = words.split_whitespace().count();
         if count < LEAST {
             return Err(Reject::Conflict(format!(
-                "one word is no order, so {goal} stays as it is: its lead asks the person with a \
-                 card (`agent-fleet goal close`), or quote the sentence they wrote"
+                "one word is no order, so {goal} stays as it is: {instead}"
             )));
         }
         let since = from.max(chrono::Utc::now() - chrono::Duration::days(DAYS));
