@@ -44,8 +44,7 @@ use crate::fleet_config::{self, MuxKind, host_lock_stays_free, host_runs};
 use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
-use crate::program::start::Coordinator;
-use crate::program::start::claude_setup;
+use crate::program::start::{Coordinator, Fit, claude_setup, coordinates};
 use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
 use crate::store::Store;
@@ -1497,13 +1496,17 @@ fn before_a_new_fleet(
 }
 
 fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Result<Choice> {
-    let usable: Vec<&'static str> = agents
+    let fits = |a: &&Found| !matches!(coordinates(a.kind, true), Fit::Refused(_));
+    // With none that may coordinate the start itself says so: one that runs already goes on.
+    let some = agents.iter().any(|a| fits(&a));
+    let offered: Vec<&Found> = agents.iter().filter(|a| !some || fits(a)).collect();
+    let usable: Vec<&'static str> = offered
         .iter()
         .filter(|a| a.signed_in != Some(false))
         .map(|a| a.kind)
         .collect();
-    let all: Vec<&'static str> = agents.iter().map(|a| a.kind).collect();
-    let named = |k: &str| all.iter().copied().find(|a| *a == k);
+    let all: Vec<&'static str> = offered.iter().map(|a| a.kind).collect();
+    let named = |k: &str| agents.iter().map(|a| a.kind).find(|a| *a == k);
     let first = usable.first().or(all.first()).copied();
     let first = first.context("no agent program is installed")?;
     let program = match &answers.program {
@@ -2265,6 +2268,16 @@ async fn coordinator(
     let mut failed = None;
     let (open, place) = to_open(&panes.mux, &session);
     if !panes.running(Role::Coordinator) {
+        match coordinates(program, true) {
+            Fit::Guarded => {}
+            Fit::Warned(why) => say(note(why)),
+            Fit::Refused(why) => {
+                return Err(Halt::person(
+                    why,
+                    "install one of these, sign in there and run `agent-fleet setup` again",
+                ));
+            }
+        }
         if matches!(how, Some(Coordinator::PromptFile)) && lean::root_would_ask_trust(&folder) {
             // With no herdr pane the host starts it, and it opens none that would ask.
             if socket.is_none() {

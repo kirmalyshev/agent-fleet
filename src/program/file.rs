@@ -16,7 +16,7 @@ use super::screen::{
     Blocking, BlockingLines, Phrases, ProgramScreen, StatePhrases, StateReader, USUAL,
     prompt_glyph_shows,
 };
-use super::start::{BeforeBrief, Coordinator, Setup, Start};
+use super::start::{BeforeBrief, Coordinator, Guard, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 /// The programs shipped as files: `(kind, text)`.
@@ -102,7 +102,8 @@ const CAREFUL: Program = Program {
         resume: None,
         resume_word: "--resume",
         command_env: None,
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::USUAL,
+        guard: Guard::No,
         strongest: &[],
         t3code: None,
     },
@@ -277,7 +278,7 @@ fn parse(kind: &str, text: &str, shipped: bool) -> Result<Program> {
         "`offered` is for a file shipped with agent-fleet"
     );
     let coordinator = match file.coordinator {
-        None => Coordinator::No,
+        None => Coordinator::USUAL,
         Some(c) => {
             for word in ["{prompt}", "{opening}"] {
                 ensure!(
@@ -515,10 +516,11 @@ mod tests {
             resume_word,
             command_env,
             coordinator,
+            guard,
             strongest,
             t3code,
         } = start;
-        assert!(strongest.is_empty());
+        assert!(strongest.is_empty() && matches!(guard, Guard::No));
         assert!(setup == Setup::Untouched && before_brief == BeforeBrief::Nothing);
         assert!(home.is_none() && args.is_none() && log_flag.is_none() && proof.is_none());
         assert!(resume.is_none() && t3code.is_none() && command_env.is_none());

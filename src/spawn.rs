@@ -43,7 +43,9 @@ use crate::git::text as git;
 use crate::lean::*;
 use crate::program::Program;
 use crate::program::screen::*;
-use crate::program::start::{At, Setup, claude_setup, setup_of};
+use crate::program::start::{
+    At, Fit, Setup, claude_setup, coordinates, setup_of, unguarded_in_place,
+};
 use crate::rejects::*;
 use crate::retire::retire_in;
 
@@ -537,6 +539,17 @@ async fn run_spawn(
     let (cfg, mut prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
     if let Some(why) = crate::program::unknown(&prof.kind) {
         bail!("profile {:?} on host {}: {why}", r.profile, host.cfg.host);
+    }
+    let given = host.cfg.mux.has_shell();
+    if r.level == Some(Level::RootCoordinator)
+        && let Fit::Refused(why) = coordinates(&prof.kind, given)
+    {
+        bail!("profile {:?}: {why}", r.profile);
+    }
+    if r.in_place
+        && let Some(why) = unguarded_in_place(&prof.kind, given)
+    {
+        eprintln!("agent-fleet host: spawn {}: {why}", r.name);
     }
     // What the profile gave: everything added to `args` after this is the fleet's.
     let profile_args = prof.args.len();
@@ -7643,6 +7656,39 @@ profile = "devin"
         let error = result(&host).unwrap().error;
         let calls = stub.calls.lock().unwrap();
         (error, calls.iter().any(|(m, _)| m == "agent.start"))
+    }
+
+    /// `spawn --level root-coordinator` takes what `coordinator <program>` takes.
+    #[tokio::test]
+    async fn a_spawn_of_the_coordinator_follows_the_same_rule() {
+        for (kind, started) in [("devin", false), ("opencode", false), ("omp", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml_path = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml_path).unwrap();
+            let profile = format!("[profiles.other]\nkind = \"{kind}\"\nprefix = \"o-\"\n");
+            std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
+            let (host, stub) = run(dir.path(), &[]).await;
+            let mut r = req(None);
+            r.profile = "other".into();
+            r.name = "coordinator".into();
+            r.agent = "agent:h/s/coordinator".into();
+            r.level = Some(Level::RootCoordinator);
+            r.in_place = true;
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            let refused = result(&host).unwrap().error.unwrap_or_default();
+            let calls = stub.calls.lock().unwrap();
+            assert_eq!(
+                calls.iter().any(|(m, _)| m == "agent.start"),
+                started,
+                "{kind}: {refused}"
+            );
+            assert_eq!(
+                refused.contains("cannot be it yet"),
+                !started,
+                "{kind}: {refused}"
+            );
+        }
     }
 
     /// It would skip the guard and run on: it is not started, and the spawn says why.

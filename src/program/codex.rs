@@ -12,7 +12,7 @@ use super::account::{Account, Endpoint, Gate, Quota, QuotaFile, Sessions, ts};
 use super::screen::{
     Blocking, Lines, ProgramScreen, Screen, StateReader, USUAL, bottom, draft, prompt_glyph_shows,
 };
-use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
+use super::start::{At, BeforeBrief, Coordinator, Guard, Old, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
@@ -53,7 +53,8 @@ pub(super) const CODEX: Program = Program {
         resume: Some(resume),
         resume_word: "resume",
         command_env: None,
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::USUAL,
+        guard: Guard::OnStart(Some(guard::start)),
         strongest: &[],
         t3code: Some("codex"),
     },

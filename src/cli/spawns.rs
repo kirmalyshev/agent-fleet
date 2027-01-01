@@ -1,6 +1,7 @@
 //! Starting agents: `spawn` (an agent on an issue or a titled task), `unqueue` (take a queued
 //! spawn out) and `handoff` (hand an agent's work to a new agent).
 
+use crate::program::start::{Fit, coordinates, unguarded_in_place};
 use crate::*;
 
 /// The shells `agent`'s pane runs besides the agent (#743): read from herdr and the process
@@ -673,6 +674,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Some(n) => crate::state::task_id(&repo, n),
         None => crate::brief::title_task_id(&repo, &name),
     };
+    // The host asks again, for the multiplexer it has.
+    if d.level == Level::RootCoordinator
+        && let Fit::Refused(why) = coordinates(&prof.kind, true)
+    {
+        bail!("profile {:?}: {why}", d.profile);
+    }
+    if in_place && let Some(why) = unguarded_in_place(&prof.kind, true) {
+        eprintln!("warning: {why}");
+    }
     let target_ref = match issue_n {
         Some(n) => format!("{repo}#{n}"),
         None => repo.clone(),

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::{Host, roots, silent};
 use crate::event::{AskRaised, AskWithdrawn, COORDINATOR, Known};
 use crate::mux::Mux;
-use crate::program::start::Coordinator;
+use crate::program::start::{Fit, coordinates};
 use crate::rotate::{self, Rotation, Vacancy};
 use crate::seat::{MayStart, may_start_coordinator};
 
@@ -243,10 +243,7 @@ impl Host {
             let last = ulid::Ulid::from_string(&seen.session).ok();
             let last = last.map(|id| DateTime::<Utc>::from(id.datetime()));
             let root = s.root_coordinator_holder();
-            let can = |kind: &str| {
-                let p = crate::program::Program::of(kind);
-                p.is_some_and(|p| !matches!(p.start.coordinator, Coordinator::No))
-            };
+            let can = |kind: &str| !matches!(coordinates(kind, true), Fit::Refused(_));
             let kind = match vacancy {
                 None if can(&seen.kind) => seen.kind.as_str(),
                 // The one a rotation starts.

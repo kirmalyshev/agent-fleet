@@ -44,6 +44,7 @@ pub(crate) struct Start {
     /// The word before a session's id that resumes it, in a command shown to a person.
     pub resume_word: &'static str,
     pub coordinator: Coordinator,
+    pub guard: Guard,
     /// The variable that names a file this program's shell runs before each command, so the
     /// fleet can act on the command alone, not the program (`spawn::pane::goes_first`).
     /// `None`: it has no such thing, and its commands rank as the program does.
@@ -145,17 +146,93 @@ pub(crate) enum BeforeBrief {
     InputBox,
 }
 
-/// How the program is started as the coordinator.
+/// How the program is started as the coordinator. Whether it may be is `coordinates`.
 #[derive(Clone, Copy)]
 pub(crate) enum Coordinator {
-    /// It is not.
-    No,
     /// By `setup::claude_argv`: the prompt from a file, in a pane or here. It can hand the role
     /// to a fresh session of itself.
     PromptFile,
     /// With these arguments, `{prompt}` and `{opening}` in them replaced by the prompt and the
-    /// first message, in the current terminal.
+    /// first message. In a pane `{prompt}` is as in `ByPath`: herdr types one line.
     Args(&'static [&'static str]),
+    /// The same, with `{prompt}` one line that names the prompt's file: any program that takes a
+    /// first message can read it.
+    ByPath(&'static [&'static str]),
+}
+
+impl Coordinator {
+    /// What a program needs no answer of its own for.
+    pub(crate) const USUAL: Coordinator = Coordinator::ByPath(&["--", "{prompt} {opening}"]);
+}
+
+/// Where the fleet's guard (`hook bash`) reaches the program.
+#[derive(Clone, Copy)]
+pub(crate) enum Guard {
+    /// Nowhere by the fleet's doing.
+    No,
+    /// In a worktree of the agent's own: it is a file there, and a person's checkout gets none.
+    InTree,
+    /// Wherever it works, since it goes with the start. What a start outside a spawn adds for
+    /// it; `None` where the program's own start has it (`setup::claude_argv`).
+    OnStart(Option<StartArgs>),
+}
+
+/// Whether the guard reaches `p` in a checkout that is not its own worktree. `given`: the program
+/// gets the fleet's arguments (`At::given`).
+fn reaches_in_place(p: &Program, given: bool) -> bool {
+    given && matches!(p.start.guard, Guard::OnStart(_))
+}
+
+/// Whether a program may be started as the coordinator.
+pub(crate) enum Fit {
+    Guarded,
+    /// It may, and this is said at each start.
+    Warned(String),
+    Refused(String),
+}
+
+/// The one rule for a coordinator, which works in place, by each door: a program coordinates when
+/// the guard reaches it there. One that coordinated before this rule goes on, with a warning.
+pub(crate) fn coordinates(kind: &str, given: bool) -> Fit {
+    let p = Program::of(kind);
+    match p {
+        Some(p) if reaches_in_place(p, given) => return Fit::Guarded,
+        Some(p) if !matches!(p.start.coordinator, Coordinator::ByPath(_)) => {
+            return Fit::Warned(unguarded(p));
+        }
+        _ => {}
+    }
+    let can = crate::program::all().iter().filter(|p| {
+        reaches_in_place(p, true) || !matches!(p.start.coordinator, Coordinator::ByPath(_))
+    });
+    let can: Vec<String> = can.map(|p| format!("`{}`", p.kind)).collect();
+    let (last, first) = can.split_last().expect("a program can coordinate");
+    let others = format!("use {} or {last}", first.join(", "));
+    Fit::Refused(match p {
+        None => format!("coordinator: `{kind}` is not supported; {others}"),
+        Some(_) if !given => format!(
+            "coordinator: `{kind}` cannot be it here yet: the fleet's guard does not reach a \
+             program that T3 Code starts"
+        ),
+        Some(_) => format!(
+            "coordinator: `{kind}` cannot be it yet: a coordinator works in place, and the \
+             fleet's guard does not reach `{kind}` there; {others}"
+        ),
+    })
+}
+
+/// What is said at a start of `kind` in place, a lead's say, where the guard does not reach it.
+pub(crate) fn unguarded_in_place(kind: &str, given: bool) -> Option<String> {
+    let p = Program::of(kind)?;
+    (!reaches_in_place(p, given)).then(|| unguarded(p))
+}
+
+fn unguarded(p: &Program) -> String {
+    format!(
+        "{} works here without the fleet's guard: only its instructions keep it from ending \
+         processes that are not its own or starting agents outside the fleet",
+        p.title
+    )
 }
 
 /// `Coordinator::Args` filled in. A `{opening}` inside the prompt stays as it is.
@@ -271,4 +348,52 @@ pub(crate) fn browser_arg_conflict<'a>(kind: &str, args: &'a [String]) -> Option
             Setup::Untouched => false,
         })
         .map(String::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one rule, program by program. A change here changes who may hold the role.
+    #[test]
+    fn who_may_coordinate() {
+        let fit = |kind: &str, given| match coordinates(kind, given) {
+            Fit::Guarded => "guarded",
+            Fit::Warned(why) => {
+                assert!(why.contains("without the fleet's guard"), "{why}");
+                "warned"
+            }
+            Fit::Refused(_) => "refused",
+        };
+        for (kind, here, on_t3code) in [
+            ("claude", "guarded", "warned"),
+            ("codex", "guarded", "refused"),
+            ("omp", "warned", "warned"),
+            ("cursor", "warned", "warned"),
+            ("grok", "refused", "refused"),
+            ("agy", "refused", "refused"),
+            ("devin", "refused", "refused"),
+            ("opencode", "refused", "refused"),
+            ("no-such-program", "refused", "refused"),
+        ] {
+            assert_eq!(
+                (fit(kind, true), fit(kind, false)),
+                (here, on_t3code),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_in_place_without_the_guard_is_said() {
+        for kind in ["claude", "codex"] {
+            assert_eq!(unguarded_in_place(kind, true), None);
+        }
+        for kind in ["omp", "cursor", "opencode", "agy", "devin"] {
+            let said = unguarded_in_place(kind, true).unwrap();
+            let title = Program::of(kind).unwrap().title;
+            assert!(said.starts_with(title) && said.contains("guard"), "{said}");
+        }
+        assert!(unguarded_in_place("codex", false).is_some());
+    }
 }

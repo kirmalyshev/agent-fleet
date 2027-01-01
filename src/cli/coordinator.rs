@@ -2,6 +2,7 @@
 //! config, before any context), `coordinator rotate` (hand the role to a fresh session) and
 //! `coordinator tick` (wake the coordinator only on change).
 
+use crate::program::start::{Coordinator, Fit, coordinates, proved};
 use crate::*;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -157,11 +158,21 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             // Resolved before the start, and absolute: the program starts in another folder.
             let folder = rotate::coordinator_folder(&dir)?;
             let dir = std::path::absolute(&dir)?;
+            // Where it will work: the folder of the machine's file, else where the shell stands.
+            let works_in = match (&folder, pane) {
+                (Some(folder), _) => folder.clone(),
+                (None, Some(pane)) => {
+                    let sock = mux::Mux::herdr(herdr_socket()?);
+                    rotate::pane_shell(&sock, pane).await?.0
+                }
+                (None, None) => std::env::current_dir()?,
+            };
             let argv = setup::coordinator_argv(
                 program,
                 &dir,
                 prompt,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
+                &works_in,
             )?;
             if program == "cursor"
                 && let Some(why) =
@@ -169,6 +180,23 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             {
                 bail!("coordinator cursor: {why}");
             }
+            if let Fit::Warned(why) = coordinates(program, true) {
+                eprintln!("warning: {why}");
+            }
+            // Past the program's name, or herdr's `agent start … --`, and up to the prompt.
+            let skip = match pane {
+                Some(_) => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
+                None => 1,
+            };
+            let own = argv[skip..].split(|a| a == "--").next().unwrap_or_default();
+            proved(
+                program,
+                own,
+                &works_in.to_string_lossy(),
+                &Default::default(),
+                &[],
+            )
+            .await?;
             if crate::fleet_config::registered(&dir)?.is_empty() {
                 eprintln!(
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
@@ -182,16 +210,9 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 let id = format!("agent:{}/{session}/{COORDINATOR}", host_name(cli));
                 let how = crate::program::Program::of(program).map(|p| p.start.coordinator);
                 let args = match how {
-                    Some(crate::program::start::Coordinator::PromptFile) => {
-                        // Past the program's name, or herdr's `agent start … --`.
-                        let skip = match pane {
-                            Some(_) => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
-                            None => 1,
-                        };
-                        &argv[skip..]
-                    }
                     // Its arguments are the prompt itself: built from the config again.
-                    _ => &[],
+                    Some(Coordinator::Args(_)) | None => &[],
+                    Some(_) => own,
                 };
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let at = folder.as_deref().unwrap_or(&cwd);
@@ -215,7 +236,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             };
             if let Some(folder) = &folder {
                 let sock = mux::Mux::herdr(herdr_socket()?);
-                rotate::folder_reachable(&sock, pane, folder).await?;
+                rotate::folder_reachable(&sock, pane, folder, program).await?;
                 rotate::enter_folder(&sock, pane, folder, rotate::CD_WAIT).await?;
             }
             let st = std::process::Command::new(&argv[0])
@@ -1657,7 +1678,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // A bad fleet.toml refuses here, before the old session is told to end its turn.
     crate::fleet_config::coordinator_model(&dir)?;
     if let Some(folder) = rotate::coordinator_folder(&dir)? {
-        rotate::folder_reachable(&sock, &pane, &folder).await?;
+        rotate::folder_reachable(&sock, &pane, &folder, setup::ROTATES_TO).await?;
     }
     let log = std::fs::OpenOptions::new()
         .create(true)

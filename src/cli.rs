@@ -2449,7 +2449,7 @@ mod tests {
                 continue;
             }
             assert!(worker.starts_with("yes"), "{row:?}");
-            let runs = setup::coordinator_argv(kind, d.path(), "P".into(), None).is_ok();
+            let runs = setup::coordinator_argv(kind, d.path(), "P".into(), None, d.path()).is_ok();
             assert_eq!(coordinator.starts_with("yes"), runs, "{row:?}");
         }
     }
