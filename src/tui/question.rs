@@ -273,7 +273,7 @@ fn settled(app: &App, o: &Open) -> Option<String> {
     let mine = o.press.as_ref().map(|(id, _)| id);
     let hold = app.state.asks.get(&i.id).and_then(|a| {
         let waits = a.pending().map(|p| &p.hold);
-        waits.or_else(|| match a {
+        waits.or(match a {
             crate::state::AskState::Answered(a) => a.hold.as_ref(),
             _ => None,
         })
