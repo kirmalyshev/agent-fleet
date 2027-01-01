@@ -224,7 +224,100 @@ fn typed(ansi: &str) -> Option<String> {
 /// It draws its trust dialog from the top of a fresh pane: on a tall one it sits above a run of
 /// blank rows, so the whole pane is read, the dialog anchored to its layout.
 fn blocking(lines: &[String]) -> Option<&'static str> {
-    claude_trust_dialog(lines).then_some(CLAUDE_TRUST_CAUSE)
+    if claude_trust_dialog(lines) {
+        return Some(CLAUDE_TRUST_CAUSE);
+    }
+    offer_dialog(lines).then_some(CLAUDE_OFFER_CAUSE)
+}
+
+/// Why its offer of the fullscreen renderer holds an agent (#3253): the choice is a person's.
+pub(crate) const CLAUDE_OFFER_CAUSE: &str = "claude offers its fullscreen renderer: answer it once in a claude of your own, then start the agent again";
+
+/// The offer by its layout: the title on its own line, both options, and its footer as the last
+/// line. Text that quotes it has the input box below, so it is no dialog.
+fn offer_dialog(lines: &[String]) -> bool {
+    let mut up = lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
+    up.next() == Some("enter to confirm · esc to cancel")
+        && up.next().is_some_and(|l| l.ends_with("2. not now"))
+        && up.next().is_some_and(|l| l.ends_with("1. yes, try it"))
+        && up.any(|l| l == "try the new fullscreen renderer?")
+}
+
+/// `tui` of its settings file came in this version, by its changelog.
+const TUI_SINCE: &str = "2.1.110";
+
+/// The variables that choose its renderer, whatever `tui` says.
+pub(crate) const RENDERER_VARS: [&str; 2] = [
+    "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN",
+    "CLAUDE_CODE_NO_FLICKER",
+];
+
+/// What `claude --version` says for the program `path` finds, the host's `PATH` by default.
+pub(crate) fn claude_version(path: Option<&str>) -> Option<String> {
+    // A test never runs the operator's own program: it is told a claude that knows `tui`.
+    if cfg!(test) {
+        return Some("2.1.358 (Claude Code)".into());
+    }
+    let program = std::env::split_paths(&path.map_or_else(
+        || std::env::var_os("PATH").unwrap_or_default(),
+        std::ffi::OsString::from,
+    ))
+    .map(|dir| dir.join("claude"))
+    .find(|p| p.is_file())?;
+    let within = std::time::Duration::from_secs(20);
+    crate::platform::tools::output_within(program.to_str()?, &["--version"], within)
+}
+
+/// The `tui` the fleet's settings file names for a claude of `version`: what the person saved
+/// (`theirs`, their settings, which a spawned claude does not read), and the classic renderer,
+/// whose text the multiplexer keeps, when they saved none. Always one of these two words and never
+/// a text from a file: a value claude does not take drops the whole file, the fleet's guard with
+/// it. None where that claude does not know the key, and where the renderer was named for the
+/// start: a variable of the profile, or `tui` in the settings of one of `folders`, which the
+/// fleet's file would override.
+pub(crate) fn renderer<'a>(
+    theirs: &Value,
+    version: Option<&str>,
+    asked_by_env: bool,
+    folders: impl IntoIterator<Item = &'a Path>,
+) -> Option<&'static str> {
+    let said = version?.split_whitespace().next()?;
+    if crate::version::triple(said) < crate::version::triple(TUI_SINCE) || asked_by_env {
+        return None;
+    }
+    let names_tui = |file: std::path::PathBuf| {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| !v["tui"].is_null())
+    };
+    let mut files = folders.into_iter().flat_map(|dir| {
+        ["settings.json", "settings.local.json"].map(|f| dir.join(".claude").join(f))
+    });
+    if files.any(names_tui) {
+        return None;
+    }
+    let on = |name: &str| {
+        let v = theirs["env"][name].as_str()?.to_ascii_lowercase();
+        match v.as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    };
+    let [classic, fullscreen] = RENDERER_VARS;
+    match (on(classic), on(fullscreen), &theirs["tui"]) {
+        (Some(true), _, _) | (_, Some(false), _) => Some("default"),
+        (_, Some(true), _) => Some("fullscreen"),
+        (_, _, Value::Null) => Some("default"),
+        (_, _, v) if v == "default" => Some("default"),
+        (_, _, v) if v == "fullscreen" => Some("fullscreen"),
+        _ => None,
+    }
 }
 
 /// Why Claude Code's folder-trust dialog holds an agent (#487): trusting a folder is the
@@ -345,6 +438,35 @@ fn endpoint(_: &[String], env: &BTreeMap<String, String>) -> Option<Endpoint> {
 mod tests {
     use super::*;
     use crate::spawn::tests::{CLAUDE_TRUST, READY_BOX};
+
+    /// As Claude Code 2.1.358 drew it in a trial that forced it.
+    const OFFER: &str = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+  Try the new fullscreen renderer?\n\
+\n\
+  · Flicker-free output: no more flashing during long responses\n\
+  · Mouse support: click to move your cursor or expand results\n\
+  · Selected text auto-copies to your clipboard\n\
+\n\
+  ❯ 1. Yes, try it\n\
+    2. Not now\n\
+\n\
+  enter to confirm · esc to cancel\n";
+
+    #[test]
+    fn claudes_offer_of_its_renderer_is_a_blocked_cause_and_a_quote_of_it_is_none() {
+        let tall = format!("{OFFER}{}", "\n".repeat(40));
+        for screen in [OFFER, &tall] {
+            assert_eq!(
+                blocking_screen(Some("claude"), screen),
+                Some(CLAUDE_OFFER_CAUSE)
+            );
+        }
+        assert_eq!(blocking_screen(Some("codex"), OFFER), None);
+        let quoted = format!("{OFFER}{READY_BOX}");
+        assert_eq!(blocking_screen(Some("claude"), &quoted), None);
+        let loose = "Try the new fullscreen renderer?\n";
+        assert_eq!(blocking_screen(Some("claude"), loose), None);
+    }
 
     #[test]
     fn claudes_folder_trust_dialog_is_a_blocked_cause_for_the_operator() {

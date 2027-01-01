@@ -1955,6 +1955,18 @@ show each tell twice.
   Without one, or when it fails or takes over 5 s, they show context used and the 5 hour and
   week limits with their reset times. It is read when the agent starts; for one already running,
   `agent-fleet restart` reads it again.
+- A Claude Code the fleet starts, the coordinator too, draws in the
+  [classic renderer](https://code.claude.com/docs/en/fullscreen) (`tui` in the fleet's own
+  settings file), so that the multiplexer keeps its text and Panes can read it back. The price, in
+  those panes only: you give up what the fullscreen renderer adds, such as mouse clicks, an input
+  box that stays at the bottom, and its flat memory in long conversations. A fullscreen choice
+  you saved (`/tui fullscreen`) reaches the agents too: their History then shows one screen. To keep
+  yours and have the agents alone classic, set `env = { CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN = "1" }`
+  in their profile in `fleet.toml`. The coordinator has no profile: for it, put `"tui": "default"` in
+  `.claude/settings.local.json` of the folder it starts in. A Claude Code below 2.1.110 gets no
+  setting. An agent that runs keeps what it has until its next fresh start.
+- Claude Code may offer its fullscreen renderer when it starts. The fleet never answers: the spawn
+  fails and says so. Answer it once in a `claude` of your own.
 
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)
@@ -2561,9 +2573,11 @@ herdr says only that no row is above, which is also so for a pane that has print
 screen. Scroll such a program in its own terminal.
 
 Which renderer a Claude Code uses follows its own rules: its environment variables, its `tui`
-setting, and else its own default, which depends on your setup. A spawned claude and the
-coordinator do not read your user settings, so your `tui` setting there does not reach them; it
-reaches one you started yourself and then adopted.
+setting, and else its own default, which depends on your setup. For a claude it starts, the
+coordinator too, the fleet names the renderer itself: the one you saved, and the classic one when
+you saved none. So a saved fullscreen choice reaches the agents, and History then shows one screen.
+How to have the agents alone classic is said where the guide tells what a spawned claude is given.
+A claude you started yourself and then adopted keeps its own rules.
 
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.

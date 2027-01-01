@@ -25,6 +25,7 @@ pub(crate) mod start;
 mod template;
 
 pub use claude::project_folder;
+pub(crate) use claude::{RENDERER_VARS, claude_version, renderer as claude_renderer};
 pub(crate) use cursor::CURSOR;
 pub(crate) use grok::GROK;
 
