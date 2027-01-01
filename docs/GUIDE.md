@@ -2377,9 +2377,14 @@ ssh, `o` shows the address; it has no sign-in in it, so a new browser asks for o
 
 To answer a question: `Enter` opens it on the whole screen, `1` to `9` pick an option, `y` sends it.
 Before the `y` nothing goes out, and the line says what goes to whom; any other key sends nothing.
-`w` writes your own words, and an option that asks for words opens the field too. When the hub
-refuses or does not answer, the screen says so and your words stay in the field. `n` goes to the
-next question. There is no Undo here yet: a sent answer is changed on the board.
+`w` writes your own words, and an option that asks for words opens the field too. Where the board
+has "Send it back", `b` does the same: the card goes to who then decides, with the words you typed
+under `w`. When the hub refuses or does not answer, the screen says so and your words stay in the
+field. `n` goes to the next question.
+
+The hub holds a sent answer for its Undo time, as for the board: while "Sent." stands there, `u`
+takes it back, also from the question opened again. An approval taken back approves nothing. A hub
+that holds no answers sends at once and offers no `u`.
 
 `agent-fleet tui --all` watches every instance on this machine (`agent-fleet instances`). The
 lines under the title name each one with its agents, working agents and findings, `replica` when
@@ -2394,7 +2399,7 @@ others.
 
 | Tab | Shows | Keys |
 |---|---|---|
-| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval | `Enter` open a question; then `1`–`9` pick, `w` your own words, `A` approve with your words (on a card that marks the yes to a merge, `A` or that option's number: the merges and their commits are asked back, and your own words approve none), `n` the next one, `Esc` back. What a goal asks is answered on the board: `o` |
+| 1 Inbox | What waits for you, in the board's words: the questions, "Blocks work" first, then the oldest; what a goal asks (reached? new words? a wait on you, a new goal to start); the answered questions, "Approved" for an approval; last, the newest three proposals of agents, not counted | `Enter` open a question; then `1`–`9` pick, `w` your own words, `b` send it back, `u` undo, `n` the next one, `Esc` back. On a card that marks the yes to a merge, that option's number approves: the merges and their commits are asked back, and your own words approve none. `A` is there only on a merge card that marks no yes, and approves it with your words. What a goal asks is answered on the board: `o`. `Enter` reads a proposal; it is started or turned down on the board |
 | 2 Goals | By project, in the board's order: who leads it, tasks done, when it last moved; below, when it is reached, what waits, what is blocked, the lead's last words | `Enter` its questions, `t` its tasks, `p` its lead's pane, `L` give it to a lead (`goal give`; the leads who are up stand there and `Tab` completes them) |
 | 3 Agents | Blocked, stuck, working, idle: state, time in it, task; from 120 columns also role, host, branch; below, what holds the chosen one up | `Enter` or `p` its pane, `m` send a message (`tell`), `R` set or clear its role, `H` hand it off (`handoff --to`) |
 | 4 Tasks | The tasks that have not ended: blocked, in work, not started; time in it, owner, title; a goal's own list (`t` on Goals) has its failed tasks too | `Enter` or `p` its owner's pane, `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `w` / `W` add / remove a task it waits for |
