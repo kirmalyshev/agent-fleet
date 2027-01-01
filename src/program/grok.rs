@@ -45,6 +45,7 @@ pub(super) const PROGRAM: Program = Program {
         home: None,
         before_brief: BeforeBrief::NoBlockingScreen,
         args: None,
+        proof: None,
         log_flag: None,
         resume: None,
         resume_word: "--resume",

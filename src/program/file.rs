@@ -97,6 +97,7 @@ const CAREFUL: Program = Program {
         home: None,
         before_brief: BeforeBrief::Nothing,
         args: None,
+        proof: None,
         log_flag: None,
         resume: None,
         resume_word: "--resume",
@@ -515,6 +516,7 @@ mod tests {
             home,
             before_brief,
             args,
+            proof,
             log_flag,
             resume,
             resume_word,
@@ -525,7 +527,7 @@ mod tests {
         } = start;
         assert!(strongest.is_empty());
         assert!(setup == Setup::Untouched && before_brief == BeforeBrief::Nothing);
-        assert!(home.is_none() && args.is_none() && log_flag.is_none());
+        assert!(home.is_none() && args.is_none() && log_flag.is_none() && proof.is_none());
         assert!(resume.is_none() && t3code.is_none() && command_env.is_none());
         assert_eq!(resume_word, "--resume");
         let Coordinator::Args(args) = coordinator else {

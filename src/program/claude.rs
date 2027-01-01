@@ -45,6 +45,7 @@ pub(super) const CLAUDE: Program = Program {
         home: Some(("CLAUDE_CONFIG_DIR", ".claude")),
         before_brief: BeforeBrief::InputBox,
         args: Some(args),
+        proof: None,
         log_flag: None,
         resume: Some(resume),
         resume_word: "--resume",

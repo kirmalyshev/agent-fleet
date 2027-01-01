@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
@@ -15,6 +15,8 @@ use super::screen::{
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
+
+pub(crate) mod guard;
 
 pub(super) const CODEX: Program = Program {
     kind: "codex",
@@ -46,6 +48,10 @@ pub(super) const CODEX: Program = Program {
         home: Some(("CODEX_HOME", ".codex")),
         before_brief: BeforeBrief::NoBlockingScreen,
         args: Some(args),
+        proof: Some(crate::program::start::Proof {
+            env: &guard::ENV,
+            ask: guard::proof,
+        }),
         log_flag: None,
         resume: Some(resume),
         resume_word: "resume",
@@ -326,19 +332,22 @@ pub(crate) fn limit_reset(
 /// replaces codex's own `projects` for the run, so the path is keyed as given and as resolved:
 /// codex looks up its cwd, which is the real path when the given one runs through a symlink.
 /// An outdated codex also asks to update before its prompt, and the brief would wait on that
-/// dialog until the spawn times out: the check is off for the run.
+/// dialog until the spawn times out: the check is off for the run. The guard goes the same way
+/// (`guard.rs`).
 fn args(at: &At<'_>) -> Result<Vec<String>> {
     let keys: BTreeSet<String> = [at.tree.to_string(), at.real.clone()].into();
     let table: Vec<String> = keys
         .into_iter()
         .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
         .collect();
-    Ok(vec![
+    let mut out = vec![
         "-c".into(),
         format!("projects={{{}}}", table.join(",")),
         "-c".into(),
         "check_for_update_on_startup=false".into(),
-    ])
+    ];
+    out.extend(guard::start(at).context("the fleet's guard for codex")?);
+    Ok(out)
 }
 
 /// `resume` is a word of its own there, before the arguments, with the session's id or `--last`.
