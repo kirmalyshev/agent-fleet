@@ -552,10 +552,20 @@ const SPOOL_LINES: [&str; 4] = [
     "spool.verdicts.jsonl",
 ];
 
+/// The folders of an instance's folder that hold its agents' notes: the context snapshots
+/// (`context_snapshot::context_file`), and the read cursors and turn marks of `signal`.
+const AGENT_NOTES: [&str; 2] = ["claude-context", "said"];
+
 /// Whether `dir` holds nothing but a spool with no line in it: what a CLI leaves in the folder of
 /// an instance that never was one, or is over (#2623). A line that waits, or was refused, means
 /// somebody wrote there for real; so does anything else, or a folder that cannot be listed.
 pub(crate) fn only_a_drained_spool(dir: &Path) -> bool {
+    drained_spool_and(dir, &[])
+}
+
+/// [`only_a_drained_spool`], but for the `folders` named: a file or a link of such a name is not
+/// one of them.
+fn drained_spool_and(dir: &Path, folders: &[&str]) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
@@ -565,14 +575,20 @@ pub(crate) fn only_a_drained_spool(dir: &Path) -> bool {
         let is = |names: &[&str]| names.iter().any(|n| name == *n);
         is(&SPOOL_LOCKS)
             || is(&SPOOL_LINES) && e.metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+            || is(folders) && e.file_type().is_ok_and(|t| t.is_dir())
     })
 }
 
-/// Removes `dir` if [`only_a_drained_spool`] holds it: under the spool's lock, and not while a
-/// replay runs. Whether it is gone.
-pub(crate) fn remove_drained_spool(dir: &Path) -> bool {
+/// Removes the folder of a released instance that holds nothing but a drained spool and its
+/// agents' notes (#1290): under the spool's lock, and not while a replay runs. No link is
+/// followed, `dir` included. Whether it is gone.
+pub(crate) fn remove_released_instance(dir: &Path) -> bool {
+    let may_go = || {
+        std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+            && drained_spool_and(dir, &AGENT_NOTES)
+    };
     // Asked first: the locks are not made in a folder that stays.
-    if !only_a_drained_spool(dir) {
+    if !may_go() {
         return false;
     }
     let held = crate::lock::lock_blocking(&dir.join(SPOOL_LOCKS[0]));
@@ -580,8 +596,11 @@ pub(crate) fn remove_drained_spool(dir: &Path) -> bool {
     let (Ok(_held), Ok(Some(_flusher))) = (held, flusher) else {
         return false;
     };
-    if !only_a_drained_spool(dir) {
+    if !may_go() {
         return false;
+    }
+    for name in AGENT_NOTES {
+        let _ = std::fs::remove_dir_all(dir.join(name));
     }
     for name in SPOOL_LINES.iter().chain(&SPOOL_LOCKS) {
         let _ = std::fs::remove_file(dir.join(name));
