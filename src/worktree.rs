@@ -3854,7 +3854,7 @@ mod tests {
         use crate::sweep::deletions::tests::{ago, git_at};
         type Make = fn(&Path, &str);
         let cases: [(&str, Make); 8] = [
-            ("many/0", |_, t| {
+            ("dirty", |_, t| {
                 std::fs::write(Path::new(t).join("many/0"), "mine\n").unwrap();
             }),
             ("locked: mine", |co, t| {

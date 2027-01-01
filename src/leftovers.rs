@@ -2802,7 +2802,7 @@ pub(crate) mod tests {
         let set = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect::<BTreeSet<_>>();
         let kept = |s: &State| kept_in(&dirs, &[s], "h").unwrap();
         assert_eq!(kept(&s), set(&["/w/two"]), "not answered yet");
-        let answer = serde_json::json!({"answer": "keep 1; give up 2"});
+        let answer = serde_json::json!({"answer": "keep 1; give up 2", "msg": "m"});
         let answer = Known::AskAnswered(serde_json::from_value(answer).unwrap());
         s.apply(&event("c2", 2, ActorKind::Human, answer, Some("c1")));
         assert_eq!(kept(&s), set(&["/w/a", "/w/two"]));
@@ -2828,6 +2828,21 @@ pub(crate) mod tests {
         assert!(
             err.contains(&file) && torn[0].detail.contains(&file),
             "{torn:?}"
+        );
+    }
+
+    /// #3100: the card is no urgent question, and its choices are the ones it always had.
+    #[tokio::test]
+    async fn the_card_is_not_urgent_and_offers_what_it_always_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake) = crate::host::tests::fake_host_with_hub(dir.path()).await;
+        super::raise(host.clone(), vec!["/w/a".into()]).await;
+        let view = host.view().unwrap();
+        let ask = view.state.asks.values().next().unwrap().ask();
+        assert!(ask.not_urgent);
+        assert_eq!(
+            ask.options,
+            ["keep all", "give up all", "keep 1", "give up 1"]
         );
     }
 

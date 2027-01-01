@@ -1439,11 +1439,13 @@ pub(crate) mod tests {
         let co = d.path().canonicalize().unwrap().join("co");
         write(&co, "src/a", "later\n");
         publish(&co);
+        // Dated after the others: git stops its walk early over commits that are older.
+        let at = ago(3600);
         let more = |n: usize| {
             let mut stream = String::new();
             for _ in 0..n {
-                stream += "commit refs/remotes/origin/main\ncommitter t <t@example.com> 1 +0000\n\
-                           data 1\nm\n";
+                stream += "commit refs/remotes/origin/main\n";
+                stream += &format!("committer t <t@example.com> {at} +0000\ndata 1\nm\n");
                 if stream.matches("from ").count() == 0 {
                     stream += "from refs/remotes/origin/main^0\n";
                 }

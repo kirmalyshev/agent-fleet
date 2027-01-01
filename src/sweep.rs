@@ -8604,7 +8604,8 @@ mod tests {
             let (trees, probe) = ([tree.clone()], idle_probe());
             sweep_orphans(&trees, &none.0, &none.1, &none.1, None, probe, no_pr, kept).await
         };
-        let keeps = || -> Answer { Box::pin(async { Ok(BTreeSet::from([real.clone()])) }) };
+        let keeps =
+            || -> crate::sweep::Answer { Box::pin(async { Ok(BTreeSet::from([real.clone()])) }) };
         let rep = sweep(&keeps).await;
         assert!(tree.exists(), "{rep:?}");
         assert_eq!(rep.kept[0].2, Phrase::KeptByAnswer.text());
