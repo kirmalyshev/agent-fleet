@@ -6,8 +6,17 @@ use super::*;
 use crate::event::{BOARD_ACTOR, GoalOutcome, Speaker};
 use crate::state::{GoalPhase, OPERATOR, PhaseEvent};
 
-/// The newest records of the person's that a quote is looked for in.
+/// The newest records of the person's that a quote is looked for in, and how old one may be.
 const LOOKED: usize = 2000;
+const DAYS: i64 = 7;
+/// A quote of fewer words than the first is no order. Of fewer than the second it stands in too
+/// much to prove anything, and counts only as a whole answer on a card.
+const LEAST: usize = 2;
+const FEW: usize = 3;
+/// How a tell typed into a pane starts, now and before.
+const TELLS: [&str; 2] = ["[fleet ", "[agent-fleet "];
+/// Stands where a paste or a tell was cut out: no quote runs across it.
+const CUT: &str = "\n\u{1}\n";
 
 /// Line breaks and runs of spaces are not words.
 fn spaced(s: &str) -> String {
@@ -16,6 +25,43 @@ fn spaced(s: &str) -> String {
 
 pub(super) fn stands_in(said: &str, words: &str) -> bool {
     spaced(said).contains(&spaced(words))
+}
+
+/// Whether the word ends its sentence.
+fn ends(word: &str) -> bool {
+    word.trim_end_matches(['"', '\'', ')', ']', '»', '”'])
+        .ends_with(['.', '!', '?', '…'])
+}
+
+fn bare(word: &str) -> &str {
+    word.trim_end_matches(['.', '!', '?', '…'])
+}
+
+/// Whether `words` are whole sentences or lines of `said`, spacing aside: a piece of one may say
+/// the opposite, as "close the goal" does out of "do not close the goal".
+fn whole_in(said: &str, words: &str) -> bool {
+    // Each word of `said`, and whether a sentence or a line ends with it.
+    let said: Vec<(&str, bool)> = (said.lines())
+        .flat_map(|line| {
+            let mut of: Vec<(&str, bool)> = line.split_whitespace().map(|w| (w, ends(w))).collect();
+            if let Some(last) = of.last_mut() {
+                last.1 = true;
+            }
+            of
+        })
+        .collect();
+    let words: Vec<&str> = words.split_whitespace().collect();
+    let Some(last) = words.len().checked_sub(1) else {
+        return false;
+    };
+    said.windows(words.len()).enumerate().any(|(at, run)| {
+        (at == 0 || said[at - 1].1)
+            && run[last].1
+            && run.iter().zip(&words).enumerate().all(|(i, ((s, _), w))| {
+                // The mark that ends the quote may be left out.
+                s == w || i == last && bare(s) == *w
+            })
+    })
 }
 
 /// What of a line of a pane is the person's own: not a text they pasted, which may be an
@@ -32,16 +78,26 @@ fn own_lines(said: &str) -> String {
         // A paste cut before its end is a paste to the end.
         rest = end.map_or("", |i| &after[i..]);
         // A paste splits what stands around it: no quote runs across it.
-        own.push('\u{1}');
+        own.push_str(CUT);
     }
     own.push_str(rest);
-    own.lines()
-        .map(|l| match l.trim_start().starts_with("[fleet ") {
-            true => "\u{1}",
-            false => l,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    without_tells(own)
+}
+
+/// `said` without the fleet's tells: from the first one to the end of the last `(ack <id>)` or
+/// `(event <id>)`, and with none after it, to the end. Not to the first: a tell's text, an
+/// agent's, may write one.
+fn without_tells(said: String) -> String {
+    let Some(at) = TELLS.iter().filter_map(|t| said.find(t)).min() else {
+        return said;
+    };
+    let tells = &said[at..];
+    let end = ["(ack ", "(event "]
+        .iter()
+        .filter_map(|m| tells.rfind(m))
+        .max()
+        .and_then(|i| tells[i..].find(')').map(|j| i + j + 1));
+    format!("{}{CUT}{}", &said[..at], end.map_or("", |i| &tells[i..]))
 }
 
 /// The person's words in one record of the log; `None` for everything an agent or the hub wrote.
@@ -112,20 +168,51 @@ impl Hub {
                 "{goal} is not open: nothing to end"
             )));
         }
+        let count = words.split_whitespace().count();
+        if count < LEAST {
+            return Err(Reject::Conflict(format!(
+                "one word is no order, so {goal} stays as it is: its lead asks the person with a \
+                 card (`agent-fleet goal close`), or quote the sentence they wrote"
+            )));
+        }
+        // Written since the goal was made and last reopened, and not long ago.
+        let since = (Some(g.made).max(g.reopened))
+            .max(Some(chrono::Utc::now() - chrono::Duration::days(DAYS)));
         let records = self
             .store
             .persons_records(by, LOOKED)
             .map_err(|err| Reject::Internal(format!("{err:#}")))?;
-        let found = records.iter().any(|(r, text)| {
-            persons_words(r, text.as_deref(), by).is_some_and(|said| stands_in(&said, words))
+        let mut records = records.iter().filter(|(r, _)| Some(r.ts) > since);
+        if count < FEW {
+            let of_goal = |task: Option<&str>| {
+                let task = task.and_then(|t| self.state.tasks.get(t));
+                task.and_then(|t| t.goal.as_ref()).map(|g| &g.goal) == Some(goal)
+            };
+            let whole = records.any(|(r, text)| {
+                matches!(r.body, event::Body::Known(Known::AskAnswered(_)))
+                    && of_goal(r.task.as_deref())
+                    && persons_words(r, text.as_deref(), by)
+                        .is_some_and(|said| spaced(&said) == spaced(words))
+            });
+            return match whole {
+                true => Ok(()),
+                false => Err(Reject::Conflict(format!(
+                    "under {FEW} words prove too little, so {goal} stays as it is: so short a \
+                     quote counts only as the whole answer on a card of one of its tasks. Quote \
+                     the sentence they wrote."
+                ))),
+            };
+        }
+        let found = records.any(|(r, text)| {
+            persons_words(r, text.as_deref(), by).is_some_and(|said| whole_in(&said, words))
         });
         match found {
             true => Ok(()),
             false => Err(Reject::Conflict(format!(
-                "these words are nowhere the person wrote them, so {goal} stays as it is. Looked \
-                 in: the lines they typed in your pane (not what they pasted), their texts from \
-                 the board and their answers on cards, the newest {LOOKED} of these records. \
-                 Quote them as written."
+                "no whole sentence or line the person wrote says these words since {goal} was \
+                 made or reopened, in the last {DAYS} days, so it stays as it is. Looked in: the \
+                 lines they typed in your pane (not what they pasted), their texts from the board \
+                 and their answers on cards. Quote whole sentences or lines, as written."
             ))),
         }
     }

@@ -1,7 +1,7 @@
 // The lines under a project's goals (#2166): its work with no goal, and what is folded away.
 import {useState} from 'react';
 import {Icon} from '@astryxdesign/core/Icon';
-import {HStack} from '@astryxdesign/core/Layout';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Divider} from '@astryxdesign/core/Divider';
 import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
@@ -10,7 +10,8 @@ import {ChevronDown, ChevronRight, ChevronUp} from 'lucide-react';
 import {GOAL_PATHS, type GoalProject, type Reached} from '../goals.ts';
 import {ago, goalAddress, noGoalAddress, proposalsAddress, plural, short} from '../goalsView.ts';
 import {isSettled, useAsked} from '../useAsked.ts';
-import {Dim, Words} from './goalParts.tsx';
+import {Reopen} from './GoalActs.tsx';
+import {Dim, EndedLine, Words} from './goalParts.tsx';
 
 export function ProjectFoot({project, token, now, isNew}: {project: GoalProject; token: string; now: number; /** The hub offers what is new: proposals show. */ isNew?: boolean}) {
   const [isOpen, setOpen] = useState(false);
@@ -53,10 +54,14 @@ export function ProjectFoot({project, token, now, isNew}: {project: GoalProject;
             align="first-line"
             label={<Words><Link href={goalAddress(g.id)} color="primary">{g.text}</Link></Words>}
             description={
-              <HStack gap={2} vAlign="center" wrap="wrap">
-                <Token size="sm" color={g.outcome === 'reached' ? 'green' : 'default'} label={g.outcome === 'reached' ? 'Reached' : 'Dropped'} />
-                <Dim>{[g.lead && short(g.lead), ago(g.at, now)].filter(Boolean).join(' · ')}</Dim>
-              </HStack>
+              <VStack gap={1}>
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Token size="sm" color={g.outcome === 'reached' ? 'green' : 'default'} label={g.outcome === 'reached' ? 'Reached' : 'Dropped'} />
+                  <Dim>{[g.lead && short(g.lead), ago(g.at, now)].filter(Boolean).join(' · ')}</Dim>
+                  <Reopen goal={g} token={token} />
+                </HStack>
+                {g.ended && <EndedLine ended={g.ended} />}
+              </VStack>
             }
           />
         ))}

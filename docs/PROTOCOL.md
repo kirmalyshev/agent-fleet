@@ -635,7 +635,19 @@ The phase. A new version keeps a goal `proposed` or `open`, and puts a `closing`
 | closing | `goal.closed` naming this proposal | the person | reached or dropped |
 | closing | `goal.returned` naming this proposal | the person, its writer | open |
 | open, closing | `goal.closed` naming none | the person | reached or dropped |
+| open, closing | `goal.closed` with `why`, naming the proposal or none | the coordinator | reached or dropped |
 | reached, dropped | `goal.reopened` naming that close | the person | open |
+
+**The coordinator ends a goal on the person's words** (#3306, `goal end`). `why` is the words. The
+hub takes an agent's `goal.closed` from the coordinator alone, and only where the words are whole
+sentences or lines, spacing aside, of what the person wrote: a line they typed in the
+coordinator's pane (`said.kept`, without what they pasted and without a fleet tell), a text of
+theirs from the board, or their answer on a card; among the newest 2000 such records, written after
+the goal was made and last reopened, and in the last 7 days. A quote of one word is refused; one of
+two words counts only as the whole answer on a card of one of the goal's tasks. The command sends
+the typed lines the turn's end has not sent yet before it writes. The goal keeps who ended it and
+the words; only the person reopens it. This guards against a mistake and against other agents'
+text, not against a coordinator that writes its own `said.kept`.
 
 Who answers: nobody, unconfirmed, or confirmed at a version. `goal.given` to another leaves it
 unconfirmed (a lead that writes its own goal is confirmed at 1), `goal.confirmed` with the current

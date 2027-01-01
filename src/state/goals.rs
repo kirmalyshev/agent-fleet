@@ -59,6 +59,9 @@ pub struct Goal {
     /// before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<EndedBy>,
+    /// When the person last reopened it: words from before end it no more (#3306).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened: Option<DateTime<Utc>>,
     /// `goal.linked` (#2823), the first added first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
@@ -980,6 +983,7 @@ impl State {
                 start: e.re.clone(),
                 order: Vec::new(),
                 ended: None,
+                reopened: None,
             },
         );
     }
@@ -1186,6 +1190,7 @@ impl State {
                 {
                     g.phase = next;
                     g.ended = None;
+                    g.reopened = Some(e.ts);
                     g.moved = e.ts;
                 }
             }

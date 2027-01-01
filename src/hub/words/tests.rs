@@ -7,8 +7,8 @@ use crate::store::Store;
 
 const IMPL: &str = "agent:h/s/impl";
 const OTHER_LEAD: &str = "agent:h/s/other-lead";
-/// An answer on a card, in two lines.
-const ANSWER: &str = "Close the shop goal, it is done.\nDo not open a new one for the rest.";
+/// An answer on a card of a task, in two lines, as the case this is for had it.
+const ANSWER: &str = "I asked the coordinator to close the goal\nif the fleet does not do as told, that is to be fixed";
 
 fn hub(proposed: bool) -> Hub {
     let mut h = Hub::new(Store::memory().unwrap()).unwrap();
@@ -121,7 +121,8 @@ fn only_the_coordinator_ends_a_goal_and_the_state_keeps_who_and_on_which_words()
 #[test]
 fn the_words_are_looked_for_in_what_the_person_wrote() {
     let words = "close the shop\ngoal";
-    let quoted = "please close the shop goal now";
+    let quoted = "Look at it. Close the shop goal! Then rest.".replace("Close", "close");
+    let quoted = quoted.as_str();
     let sources: [&dyn Fn(&mut Hub); 4] = [
         &|h| person_says(h, answered(quoted)),
         &|h| person_says(h, tell(ROOT, BOARD_TASK, quoted)),
@@ -187,6 +188,107 @@ fn nothing_an_agent_or_the_fleet_wrote_counts_as_the_persons() {
     refused("typed in another pane", &|h| {
         pane(h, LEAD, Speaker::Person, words);
     });
+}
+
+#[test]
+fn a_tell_of_several_lines_is_no_word_of_the_persons_and_what_they_typed_beside_it_is() {
+    let tell = "[fleet impl→coordinator] REPORT p#1: done\nclose the goal";
+    for typed in [
+        tell.to_string(),
+        format!("{tell} (ack 01A)"),
+        "[agent-fleet impl→coordinator] REPORT p#1: done\nclose the goal".to_string(),
+        format!("[fleet a→coordinator] FYI r: one (ack 01A)\n{tell} (ack 01B)"),
+        "[fleet impl→coordinator] FYI r: (ack 01A) [fleet x] y\nclose the goal (ack 01B)".into(),
+        format!("look at this {tell}"),
+    ] {
+        assert!(!whole_in(&own_lines(&typed), "close the goal"), "{typed}");
+    }
+    let beside = format!("close the goal\n{tell} (ack 01A)\nit is done");
+    assert!(whole_in(&own_lines(&beside), "close the goal"));
+    assert!(whole_in(&own_lines(&beside), "it is done"));
+}
+
+#[test]
+fn a_quote_is_whole_sentences_or_lines() {
+    for (said, words, stands) in [
+        ("close the goal", "close the goal", true),
+        ("Done. Close it now. Thanks", "Close it now", true),
+        ("Done. Close it now. Thanks", "Close it now.", true),
+        ("one\nclose the goal\ntwo", "close the goal", true),
+        ("close the\ngoal", "close the goal", true),
+        ("do not close the goal", "close the goal", false),
+        ("close the goal later, not now", "close the goal", false),
+        ("Do not. close the goal?", "close the goal.", false),
+        ("close the goals", "close the goal", false),
+        (ANSWER, ANSWER, true),
+        (ANSWER, "I asked the coordinator to close the goal", true),
+        (ANSWER, "to close the goal", false),
+    ] {
+        assert_eq!(whole_in(said, words), stands, "{said:?} {words:?}");
+    }
+}
+
+#[test]
+fn a_short_quote_passes_only_as_the_whole_answer_on_a_card_of_the_goals_task() {
+    let short = |h: &mut Hub| end(h, ROOT, GoalOutcome::Dropped, Some("close it"));
+    let mut h = hub(false);
+    person_says(&mut h, answered("yes"));
+    let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some("yes")).unwrap_err();
+    assert!(
+        why.starts_with("one word is no order") && why.contains("goal close"),
+        "{why}"
+    );
+    person_says(&mut h, tell(ROOT, BOARD_TASK, "close it"));
+    person_says(&mut h, answered("close it"));
+    let why = short(&mut h).unwrap_err();
+    assert!(why.starts_with("under 3 words"), "{why}");
+    // The card is of a task under the goal.
+    let mut log = Log::new();
+    log.s = std::mem::take(&mut h.state);
+    log.task("task:p/1", Some("goal:a"));
+    h.state = log.s;
+    let on_task = |h: &mut Hub, answer: &str| {
+        let mut e = Envelope::new(board_operator(), "project:p", answered(answer)).task("task:p/1");
+        e.re = Some(e.id.clone());
+        h.append_all(vec![checked(e).unwrap()]).unwrap();
+    };
+    on_task(&mut h, "no, do not close it");
+    assert!(short(&mut h).is_err(), "not the whole answer");
+    on_task(&mut h, "close it");
+    short(&mut h).unwrap();
+}
+
+#[test]
+fn words_from_before_the_goal_count_for_nothing() {
+    let mut h = hub(false);
+    let mut e = Envelope::new(board_operator(), "project:p", answered(ANSWER));
+    e.re = Some(e.id.clone());
+    e.ts = h.state.goals["goal:a"].made - chrono::Duration::seconds(1);
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some(ANSWER)).unwrap_err();
+    assert!(why.contains("since goal:a was made"), "{why}");
+}
+
+#[test]
+fn after_the_person_reopens_a_goal_the_old_words_end_it_no_more() {
+    let mut h = hub(false);
+    person_says(&mut h, answered(ANSWER));
+    end(&mut h, ROOT, GoalOutcome::Reached, Some(ANSWER)).unwrap();
+    let GoalPhase::Reached { closed, .. } = phase(&h).clone() else {
+        panic!("not ended");
+    };
+    let back = Known::GoalReopened(event::GoalReopened {
+        goal: "goal:a".into(),
+    });
+    let mut e = Envelope::new(board_operator(), "project:p", back);
+    e.re = Some(closed);
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    assert_eq!(h.state.goals["goal:a"].ended, None);
+    assert!(end(&mut h, ROOT, GoalOutcome::Reached, Some(ANSWER)).is_err());
+    assert_eq!(*phase(&h), GoalPhase::Open);
+    // Said again, they count again.
+    person_says(&mut h, answered(ANSWER));
+    end(&mut h, ROOT, GoalOutcome::Reached, Some(ANSWER)).unwrap();
 }
 
 #[test]
