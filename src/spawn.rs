@@ -1231,10 +1231,12 @@ async fn run_spawn(
         if let Err(e) = agent_start(host, &r.name, &prof, pane).await {
             // A second start of a program that ended at once: the multiplexer still holds its
             // name, which says nothing of what happened (#3290).
-            if tries > 0 && named.is_some() && format!("{e:#}").contains("agent_name_taken") {
+            if tries > 0 && format!("{e:#}").contains("agent_name_taken") {
                 let screen = screen_tail(&host.cfg.mux, pane).await;
+                let look = named.as_ref().map(|_| format!(". {LOOK}"));
                 bail!(
-                    "{NO_TURN_SEEN}. {LOOK}; the pane's last lines:\n{}",
+                    "{NO_TURN_SEEN}{}; the pane's last lines:\n{}",
+                    look.unwrap_or_default(),
                     without_brief(&screen, &brief).trim_end()
                 );
             }
@@ -7938,6 +7940,28 @@ profile = "devin"
         assert!(matches!(got, super::Brief::Taken { .. }));
         // Read once and not, then asked again.
         assert!(stub.calls().iter().filter(|m| *m == "agent.wait").count() > 1);
+    }
+
+    /// The multiplexer holds the name of a program that ended at once: a second start's
+    /// refusal says nothing of what happened. A name taken before the first keeps its words.
+    #[tokio::test]
+    async fn a_name_held_after_the_first_start_is_not_what_the_person_reads() {
+        let gone = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        let (took, held) = (json!({"result": {}}), err("agent_name_taken"));
+        for (starts, second) in [(vec![took, held.clone()], true), (vec![held], false)] {
+            let script = [
+                ("pane.process_info", vec![gone.clone()]),
+                ("pane.read", vec![pane_read("claude: bye")]),
+                ("agent.start", starts),
+            ];
+            let (_, r) = program_spawn("claude", &script).await;
+            let error = r.error.unwrap();
+            let plain = "the program ended and no turn of it was seen";
+            assert_eq!(error.contains(plain), second, "{error}");
+            assert_eq!(error.contains("agent_name_taken"), !second, "{error}");
+            assert_eq!(error.contains("claude: bye"), second, "{error}");
+        }
     }
 
     #[tokio::test]

@@ -83,7 +83,8 @@ mod tests {
     use crate::program::Program;
     use serde_json::json;
 
-    const BRIEF: &str = "/s/brief/brief.md";
+    /// A space and a quote: the file holds the path JSON-escaped.
+    const BRIEF: &str = "/a \"s\" b/brief/brief.md";
 
     fn watch(kind: &str, root: &Path) -> Watch {
         Watch {
