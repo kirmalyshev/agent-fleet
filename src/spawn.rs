@@ -1192,15 +1192,29 @@ async fn run_spawn(
         String::new()
     };
     // Its own error below: a screen quoted here could hold the brief (#3290).
-    let no_key = matches!(sent, Ok(Brief::Ended | Brief::Unread));
+    let no_key = matches!(sent, Ok(Brief::Ended { .. } | Brief::Unread { .. }));
     if !no_key && let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
         bail!("{cause}; the screen:\n{screen}");
     }
     match sent {
-        Ok(stop @ (Brief::Ended | Brief::Unread)) => {
+        Ok(stop @ (Brief::Ended { .. } | Brief::Unread { .. })) => {
+            // Once it was typed, never word it as if nothing had happened.
+            const LOOK: &str = "Look at the pane and at the worktree before you give the task \
+                                out again";
             let why = match stop {
-                Brief::Ended => "the program ended before it took the brief",
-                _ => "the pane's processes cannot be read, so the brief was not typed",
+                Brief::Ended { typed: false } => {
+                    "the program ended before it took the brief".to_string()
+                }
+                Brief::Ended { typed: true } => format!(
+                    "the program ended after the brief was typed and may not have read it: the \
+                     shell may have run lines of it. {LOOK}"
+                ),
+                Brief::Unread { typed: false } => {
+                    "the pane's processes cannot be read, so the brief was not typed".to_string()
+                }
+                _ => {
+                    format!("the pane's processes cannot be read after the brief was typed. {LOOK}")
+                }
             };
             bail!(
                 "{why}; the pane's last lines:\n{}",
@@ -6678,17 +6692,32 @@ profile = "devin"
         };
         let (on, gone, unread) = (front(7), front(1), json!({ "result": {} }));
         let ended = "the program ended before it took the brief";
+        let after = "the program ended after the brief was typed and may not have read it: the \
+                     shell may have run lines of it. Look at the pane and at the worktree before \
+                     you give the task out again";
         // The first look is the one after the start; then one before each key.
         for (looks, sends, enters, why) in [
             (vec![on.clone(), gone.clone()], 0, 0, ended),
-            (vec![on.clone(), on.clone(), gone.clone()], 1, 0, ended),
+            (vec![on.clone(), on.clone(), gone.clone()], 1, 0, after),
             (
                 vec![on.clone(), on.clone(), on.clone(), gone.clone()],
                 1,
                 1,
-                ended,
+                after,
             ),
-            (vec![on.clone(), unread], 0, 0, "cannot be read"),
+            (
+                vec![on.clone(), unread.clone()],
+                0,
+                0,
+                "cannot be read, so the brief was not typed",
+            ),
+            (
+                vec![on.clone(), on.clone(), unread],
+                1,
+                0,
+                "cannot be read after the brief was typed. Look at the pane and at the worktree \
+                 before you give the task out again",
+            ),
         ] {
             let (calls, r) = program_spawn(
                 "codex",
@@ -6724,16 +6753,18 @@ profile = "devin"
         let (on, gone) = (front(7), front(1));
         let (with_box, none) = (pane_read(READY_BOX), pane_read("$ "));
         // The first look is the one after the start.
-        for (looks, reads, sends) in [
+        for (looks, reads, sends, why) in [
             (
                 vec![on.clone(), gone.clone(), on.clone()],
                 vec![none.clone()],
                 0,
+                "ended before it took the brief",
             ),
             (
                 vec![on.clone(), on.clone(), gone, on.clone()],
                 vec![with_box, none],
                 1,
+                "ended after the brief was typed",
             ),
         ] {
             let (calls, r) = program_spawn(
@@ -6749,7 +6780,7 @@ profile = "devin"
             assert_eq!(count("agent.prompt"), sends, "{calls:?}");
             assert_eq!(count("agent.send_keys"), 0, "{calls:?}");
             let error = r.error.unwrap();
-            assert!(error.contains("ended before it took the brief"), "{error}");
+            assert!(error.contains(why), "{error}");
         }
     }
 

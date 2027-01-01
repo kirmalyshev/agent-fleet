@@ -5563,7 +5563,8 @@ Enter, after every other wait, the host asks the pane's processes what is in fro
 (`pane.process_info`; where that names the shell alone, tmux and Orca, the system is asked for the
 foreground group of its terminal). The shell itself in front, or gone, fails the spawn with `the
 program ended before it took the brief`; processes that cannot be told fail it too, with no key.
-Either error quotes the pane's last lines without those that hold text of the brief. T3 Code,
+Once the brief was typed, either error says so instead and sends the person to look at the pane
+and the worktree before the task is given out again. Either error quotes the pane's last lines without those that hold text of the brief. T3 Code,
 which has no shell, is not asked (#3290). On success the host
 writes `agent.role` (level, lead from the request) and `task.assigned` for the spawn's task —
 `task:<repo name>/<issue>`, or `task:<repo name>/<name>` with no issue; none for a handoff with

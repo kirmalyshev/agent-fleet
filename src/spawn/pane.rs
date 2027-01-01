@@ -100,19 +100,20 @@ pub(super) enum Brief {
     NeverTook,
     /// The brief was sent and the run it started failed: the multiplexer's own reason.
     RunFailed { why: String },
-    /// The program left the pane's shell alone before a send or the Enter.
-    Ended,
+    /// The program left the pane's shell alone before a send or the Enter; `typed` where the
+    /// brief had gone out once.
+    Ended { typed: bool },
     /// The pane's processes could not be read before a send or the Enter.
-    Unread,
+    Unread { typed: bool },
 }
 
 /// Why the next key must not be typed, asked of the pane's processes: `None` with a program
 /// in front of the shell.
-async fn no_key(host: &Host, pane: &str) -> Option<Brief> {
+async fn no_key(host: &Host, pane: &str, typed: bool) -> Option<Brief> {
     match at_bare_shell(&host.cfg.mux, pane).await {
         Some(false) => None,
-        Some(true) => Some(Brief::Ended),
-        None => Some(Brief::Unread),
+        Some(true) => Some(Brief::Ended { typed }),
+        None => Some(Brief::Unread { typed }),
     }
 }
 
@@ -194,10 +195,10 @@ pub(super) async fn brief_send(
                     if at_bare_shell(sock, pane).await != Some(true) {
                         return Err(e);
                     }
-                    state = Brief::Ended;
+                    state = Brief::Ended { typed: n > 1 };
                     continue;
                 }
-                if let Some(stop) = no_key(host, pane).await {
+                if let Some(stop) = no_key(host, pane, n > 1).await {
                     state = stop;
                 } else if prompt(30_000).await.is_ok() {
                     state = Brief::Taken { n };
@@ -215,7 +216,7 @@ pub(super) async fn brief_send(
                         if at_bare_shell(sock, pane).await != Some(true) {
                             return Err(e);
                         }
-                        state = Brief::Ended;
+                        state = Brief::Ended { typed: true };
                         continue;
                     }
                 } else {
@@ -227,7 +228,7 @@ pub(super) async fn brief_send(
                         continue;
                     }
                 }
-                if let Some(stop) = no_key(host, pane).await {
+                if let Some(stop) = no_key(host, pane, true).await {
                     state = stop;
                     continue;
                 }
@@ -260,8 +261,8 @@ pub(super) async fn brief_send(
             | Brief::Blocked { .. }
             | Brief::NeverTook
             | Brief::RunFailed { .. }
-            | Brief::Ended
-            | Brief::Unread => {
+            | Brief::Ended { .. }
+            | Brief::Unread { .. } => {
                 return Ok(state);
             }
         }
