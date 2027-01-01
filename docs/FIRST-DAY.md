@@ -113,12 +113,14 @@ decide. For example:
 
 Say the last two sentences whenever you want to see the work first. Setup asked who says yes to a
 merge. With **Ask me every time**, which it takes when you do not choose, the fleet does not merge
-without your yes to that exact version. With **Ask me about what a user sees**, the leads judge
-which change that is. With **Leads decide**, a change may be merged into your repository after an
-agent's review and the repository's checks, without asking you; if merging publishes your site, that
-puts it online. A program holds the agents to your choice on GitHub only; elsewhere they are told
-it. A fleet set up before setup asked has no choice made: there the agents are told to ask you where
-the repository's rules do not say who merges.
+without your yes to that version; bringing your main branch into it, with no conflict and nothing
+edited by hand, needs no new yes. With **Ask me about what a user sees**, the leads judge which
+change that is. With **Leads decide**, a change may be merged into your repository after an agent's
+review and the repository's checks, without asking you; if merging publishes your site, that puts it
+online. A program holds the agents to your choice for a repository on GitHub, or on a OneDev or
+GitLab server named in the settings; elsewhere they are only told it. A fleet set up before setup
+asked has no choice until you make one with `agent-fleet setup --merges`: until then the agents are
+told to ask you where the repository's rules do not say who merges.
 
 ### 4. Answer in the Inbox
 
@@ -127,7 +129,8 @@ a recommendation. You do not have to watch the agents work.
 
 The leads also ask each other. A goal's page on the board shows those questions, and **Answer it
 yourself** lets you step in. Its **Rules** button shows who decides what for that project;
-**Change**, on the rows that have it, says who does from then on, you or a lead.
+**Change**, on the rows that have it, sets who does, you or a lead. Where **Save** opens a pull
+request, that counts once it is merged.
 
 ### 5. Accept the result, then give a second task
 
