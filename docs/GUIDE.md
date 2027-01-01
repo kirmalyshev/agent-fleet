@@ -779,7 +779,9 @@ same proofs of its work. All of these must hold, and one that fails or cannot be
   `HEAD`'s and its last reflog entry. A `git status`, a fetch or `git gc` changes none of these.
 
 The whole directory goes, ignored files such as `.env` included; the branch stays (`dev clean`
-deletes it when it is finished). `dev ls` says `keep: goes in <time>` for a tree only the idle time
+deletes it when it is finished). That holds for a tree with changed files the default branch has too,
+and for it no card asks first: what its last commit's own `.gitignore` files ignore (an `.env`,
+caches) goes with it. `dev ls` says `keep: goes in <time>` for a tree only the idle time
 keeps. A tree with any other uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
 with its size and the reason. So is one with a change `git status` does not show, as git was told
 not to look at the file (`git update-index --assume-unchanged` or `--skip-worktree`); a file a
