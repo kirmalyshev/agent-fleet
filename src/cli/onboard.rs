@@ -34,6 +34,7 @@ mod steps;
 mod still;
 
 pub(crate) use steps::follow_moved;
+pub(in crate::cli) use steps::typed_command;
 mod last_words;
 mod stop;
 mod units;

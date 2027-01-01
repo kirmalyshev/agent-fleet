@@ -5,6 +5,7 @@ pub(crate) mod assess;
 pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod coordinator_move;
+mod coordinator_pane;
 pub(crate) mod ctx;
 pub(crate) mod due;
 pub(crate) mod ended;
@@ -439,17 +440,17 @@ pub(crate) enum Cmd {
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each
-    /// connected repository with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this
-    /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
-    /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
+    /// connected repository with the project rules to read for it. With `claude`,
+    /// `codex`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its
+    /// first message has it take the root-coordinator role. Only `claude` and `codex` support `--pane`, only `claude` `rotate`. `tick` snapshots host pressure, quota, PRs
     /// and probes and wakes the coordinator only on change.
     #[command(args_conflicts_with_subcommands = true)]
     Coordinator {
         #[command(subcommand)]
         cmd: Option<CoordinatorCmd>,
-        /// The agent program to start (`claude`, `omp` or `cursor`). Omit to print the prompt.
+        /// The agent program to start (`claude`, `codex`, `omp` or `cursor`). Omit to print the prompt.
         program: Option<String>,
-        /// Start Claude in this herdr pane (at a shell prompt) instead of this terminal.
+        /// Start it in this herdr pane (at a shell prompt) instead of this terminal.
         #[arg(long, requires = "program")]
         pane: Option<String>,
     },
@@ -2451,7 +2452,7 @@ mod tests {
                 continue;
             }
             assert!(worker.starts_with("yes"), "{row:?}");
-            let runs = setup::coordinator_argv(kind, d.path(), "P".into(), None).is_ok();
+            let runs = setup::coordinator_argv(kind, d.path(), "P".into(), None, d.path()).is_ok();
             assert_eq!(coordinator.starts_with("yes"), runs, "{row:?}");
         }
     }

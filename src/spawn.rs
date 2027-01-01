@@ -43,7 +43,7 @@ use crate::git::text as git;
 use crate::lean::*;
 use crate::program::Program;
 use crate::program::screen::*;
-use crate::program::start::{At, Setup, claude_setup, setup_of};
+use crate::program::start::{At, Place, Setup, claude_setup, setup_of, unguarded};
 use crate::rejects::*;
 use crate::retire::retire_in;
 
@@ -126,6 +126,34 @@ struct Done {
     worktree: String,
     /// The branch the fresh tree was made on, when not the requested one (#1155).
     branch: Option<String>,
+    /// What is to be said of a start that the guard does not reach.
+    unguarded: Option<String>,
+}
+
+/// Whether `tree` is a checkout of its own, no linked worktree.
+pub(crate) fn is_checkout(tree: &str) -> bool {
+    Path::new(tree).join(".git").is_dir()
+}
+
+/// Said in the host's log, and to who started it unless their own command did
+/// (`cli::spawns`): a host's own handoff has no command, and another machine does not know that
+/// this one runs its agents in T3 Code.
+async fn say_unguarded(host: &Host, sp: &Spawn, why: &str) {
+    let r = &sp.request;
+    eprintln!("agent-fleet host: spawn {}: {why}", r.name);
+    let here = format!("agent:{}/", host.cfg.host);
+    let by_hand = !sp.by.starts_with("host:");
+    if by_hand && (host.cfg.mux.has_shell() || sp.by.starts_with(&here)) {
+        return;
+    }
+    let to = match (is_agent_id(&sp.by), &r.lead) {
+        (true, _) => sp.by.clone(),
+        (false, Some(lead)) => lead.clone(),
+        (false, None) => COORDINATOR.into(),
+    };
+    let about = format!("unguarded:{}", r.agent);
+    let text = format!("{} on {}: {why}", r.name, host.cfg.host);
+    host.tell_ref(to, "INFO", &about, text).await;
 }
 
 async fn worktree_create(
@@ -545,7 +573,10 @@ async fn run_spawn(
     check_wire_fields(&checkout, r).await?;
     let mut grok_program = None;
     if prof.kind == "grok" {
-        grok::admit(&prof.args, r.in_place).with_context(|| format!("profile {:?}", r.profile))?;
+        // A handoff may name a checkout as its tree and say nothing of it.
+        let named = r.worktree.as_deref().is_some_and(is_checkout);
+        grok::admit(&prof.args, r.in_place || named)
+            .with_context(|| format!("profile {:?}", r.profile))?;
         if !host.cfg.mux.has_shell() {
             bail!("grok needs a pane with a shell, for the agent's own HOME");
         }
@@ -1257,6 +1288,14 @@ async fn run_spawn(
     }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
+        unguarded: unguarded(
+            &prof.kind,
+            r.level,
+            Place {
+                checkout: is_checkout(&answer_wt),
+                given: shell,
+            },
+        ),
         worktree: answer_wt,
         branch: other_branch,
     })
@@ -2347,6 +2386,9 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 None => false,
             };
             finish_up(host, sp, landed).await;
+            if let Some(why) = &done.unguarded {
+                say_unguarded(host, sp, why).await;
+            }
         }
         Err(err) => {
             undo(host, r, &made).await;
@@ -7684,6 +7726,81 @@ profile = "devin"
         let error = result(&host).unwrap().error;
         let calls = stub.calls.lock().unwrap();
         (error, calls.iter().any(|(m, _)| m == "agent.start"))
+    }
+
+    /// Every program but grok may be the coordinator by a spawn in place; where the guard does not
+    /// reach, who asked is told once: by their own command, or by the host for its handoff.
+    #[tokio::test]
+    async fn a_spawn_takes_every_program_as_the_coordinator_and_says_who_has_no_guard() {
+        for (kind, by, told) in [
+            ("devin", "host:h", true),
+            ("agy", "host:h", true),
+            ("opencode", "host:h", true),
+            ("omp", "host:h", true),
+            ("omp", "human:me", false),
+            ("codex", "host:h", false),
+        ] {
+            crate::program::codex_stand_in(None);
+            let bin = crate::tmpdir::base().unwrap().join("bin");
+            crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml_path = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml_path).unwrap();
+            let profile = format!("[profiles.other]\nkind = \"{kind}\"\nprefix = \"o-\"\n");
+            std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
+            let made = vec![ws_created("unused")];
+            let (host, _stub) = run(dir.path(), &[("workspace.create", made)]).await;
+            let mut r = req(None);
+            r.profile = "other".into();
+            r.name = "coordinator".into();
+            r.agent = "agent:h/s/coordinator".into();
+            r.level = Some(Level::RootCoordinator);
+            r.lead = None;
+            r.in_place = true;
+            let mut sp = spawn_of(r);
+            sp.by = by.into();
+            execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+            let done = result(&host).unwrap();
+            assert!(done.ok, "{kind}: {done:?}");
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let said: Vec<&MsgSent> = all
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::MsgSent(m)) if m.reference.starts_with("unguarded:") => {
+                        Some(m)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(said.len(), usize::from(told), "{kind} by {by}: {said:?}");
+            assert!(said.iter().all(|m| m.text.contains(kind)), "{said:?}");
+        }
+    }
+
+    /// Its guard is a file in its tree, and a person's checkout gets none: by no way does it work
+    /// there, and nothing is opened or written.
+    #[tokio::test]
+    async fn grok_never_works_in_a_checkout() {
+        for (in_place, handed) in [(true, false), (true, true), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml_path = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml_path).unwrap();
+            let profile = "[profiles.other]\nkind = \"grok\"\nprefix = \"o-\"\n";
+            std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
+            let (host, stub) = run(dir.path(), &[]).await;
+            let mut r = req(handed.then(|| co.display().to_string()));
+            r.profile = "other".into();
+            r.level = Some(Level::RootCoordinator);
+            r.in_place = in_place;
+            r.replaces = handed.then(|| "agent:h/s/dv-7".into());
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            let why = result(&host).unwrap().error.unwrap();
+            assert!(why.contains("grok cannot work in place"), "{why}");
+            assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+            assert!(!co.join(".grok").exists());
+        }
     }
 
     /// It would skip the guard and run on: it is not started, and the spawn says why.

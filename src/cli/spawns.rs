@@ -1,6 +1,7 @@
 //! Starting agents: `spawn` (an agent on an issue or a titled task), `unqueue` (take a queued
 //! spawn out) and `handoff` (hand an agent's work to a new agent).
 
+use crate::program::start::{Place, unguarded};
 use crate::*;
 
 /// The shells `agent`'s pane runs besides the agent (#743): read from herdr and the process
@@ -27,6 +28,22 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
         .as_u64()
         .ok_or("herdr named no shell pid")?;
     Ok(spawn::background_shells(&scan::Procs::read(), shell as u32))
+}
+
+/// Where `host` would start it, as far as this machine knows: of another host on T3 Code that host
+/// speaks itself (`spawn::say_unguarded`).
+fn place(ctx: &Ctx, host: &str, checkout: bool) -> Place {
+    let chats = host == ctx.host_name()
+        && crate::fleet_config::machine_dir(&ctx.cli.instance).is_some_and(|d| {
+            matches!(
+                crate::fleet_config::mux_kind(&d),
+                Ok(crate::fleet_config::MuxKind::T3Code)
+            )
+        });
+    Place {
+        checkout,
+        given: !chats,
+    }
 }
 
 /// The tree `handoff --worktree`/`--fresh` asks for (#779); clap refuses both together.
@@ -673,6 +690,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Some(n) => crate::state::task_id(&repo, n),
         None => crate::brief::title_task_id(&repo, &name),
     };
+    if let Some(why) = unguarded(&prof.kind, Some(d.level), place(ctx, &d.host, in_place)) {
+        eprintln!("warning: {why}");
+    }
     let target_ref = match issue_n {
         Some(n) => format!("{repo}#{n}"),
         None => repo.clone(),
@@ -1151,6 +1171,10 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     if state.agents.contains_key(&req.agent) {
         bail!("{} is already up", req.agent);
     }
+    // A handoff names the checkout of an in-place agent as its tree.
+    let main = local && req.worktree.as_ref().is_some_and(|w| spawn::is_checkout(w));
+    let at = place(ctx, &req.host, req.in_place || sp.request.in_place || main);
+    warnings.extend(unguarded(&cfg.profiles[&to].kind, req.level, at));
     for w in &warnings {
         eprintln!("warning: {w}");
     }

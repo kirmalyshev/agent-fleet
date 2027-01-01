@@ -9,13 +9,11 @@ use std::process::{Command, Output};
 mod common;
 
 fn run(t: &Path, args: &[&str]) -> Output {
-    let path = std::env::var_os("PATH").unwrap();
-    let bin = std::iter::once(t.join("bin")).chain(std::env::split_paths(&path));
     Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(args)
         .current_dir(t)
         .env_clear()
-        .env("PATH", std::env::join_paths(bin).unwrap())
+        .env("PATH", common::path_without_agents(&t.join("bin")))
         .env("HOME", t)
         .env("AGENT_FLEET_HOME", t.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))
