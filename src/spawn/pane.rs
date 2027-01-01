@@ -13,8 +13,8 @@ use crate::mux::{FirstRun, herdr_call};
 pub(super) use crate::pane_setup::env_arithmetic_guard;
 pub(crate) use crate::pane_setup::env_export_line;
 pub(super) use crate::pane_setup::{
-    ProfileEnv, check_env_files, goes_first, lower, pane_identity, pane_ready, pane_run_confirmed,
-    profile_env, starts_file,
+    Checked, ProfileEnv, check_env_files, goes_first, lower, pane_identity, pane_ready,
+    pane_run_confirmed, profile_env,
 };
 #[cfg(test)]
 pub(super) use crate::pane_setup::{env_file_guard, env_file_line};
