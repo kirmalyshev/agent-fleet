@@ -6577,7 +6577,7 @@ silent until it has read its log. This is about the updates it asks itself for;
 |---|---|---|
 | its last update, however that was asked | 5 min from that restart where the running process's own start was silent for under 5 s, else 1 hour; then the newest commit it may take | the host's log, which says which; it is not behind meanwhile |
 | a merge asked of it and unanswered, a merge or gate it runs (a detached one too), a gate or batch of another process in its checkouts | until none is left, at most 3 hours | `doctor`, after 10 min: `update waits for a merge since ..` |
-| tells not rung yet to its agents, without the status lines that never ring by themselves | until they are rung, at most 15 min, the longest a tell waits on purpose | the host's log; `behind_since` starts after them |
+| tells due to ring and not rung yet, to its agents. One that rests holds nothing: a status line, an expired one, one to an agent stopped on its account, a [quiet one](#quiet-tells-to-a-lead) that waits for others, one that waits for the coordinator's next digest | until they are rung, at most 3 min: an idle agent in reach is rung within seconds | the host's log; `behind_since` starts after them |
 
 Both limits count from the end of that time, so together they are never more than 3 hours. A held
 update takes no lock, so no merge waits for it. Once it is asked for, new gates wait for it as
