@@ -291,7 +291,7 @@ impl Host {
             // Under its name of now alone, also where a file still has the one before.
             // A pane's own id as a name leaves no trace in the log: the same pane says it.
             let listed = up.agents.iter().filter(|(_, at)| **at == pane);
-            let gone = listed.filter(|(old, _)| !state.agents.contains_key(*old));
+            let gone = listed.filter(|(old, _)| !state.agents.contains_key(old));
             let mut olds: BTreeSet<String> = gone.map(|(old, _)| old.clone()).collect();
             olds.extend(state.scratch_names(&agent).map(String::from));
             olds.remove(&agent);
