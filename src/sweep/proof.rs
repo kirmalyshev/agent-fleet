@@ -714,8 +714,9 @@ impl Settled {
             out.push_str(&format!(" and {} more;", self.kept.len() - NAMED));
         }
         out.push_str(&format!(
-            " {} test repositories went with the rest. Push or copy what is needed, then delete \
-             the folder; the host also asks again at its disk pass",
+            " {} test repositories went with the rest. Push or copy what is needed and delete \
+             nothing: the host looks again at each disk pass and removes what is no longer \
+             unique. You are told this once",
             self.rubbish
         ));
         Some(out)
@@ -1689,6 +1690,8 @@ mod tests {
             "{told:?}"
         );
         assert!(!told[0].1.contains("K=9"), "no content");
+        // #2812: no agent may delete it, so none is asked to.
+        assert!(told[0].1.contains("delete nothing"), "{told:?}");
         let records = held_records(&f.base, "h");
         assert_eq!(records.len(), 1);
         let held = records[0].0.clone();

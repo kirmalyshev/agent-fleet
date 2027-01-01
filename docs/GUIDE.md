@@ -1208,8 +1208,9 @@ it holds nothing unique: every commit on the connected checkout's remote or on a
 of that checkout, nothing uncommitted or
 stashed, no hook or setting of its own, every ignored file equal to the checkout's. A repository
 with no file in it, in its index or in any commit, holds nothing, whatever its remote. What stays is
-told to the agent's lead with the failing proof and listed by `doctor`; push or copy what is
-needed, then delete the folder.
+told to the agent's lead once, with the failing proof, and listed by `doctor`. No agent is asked to
+delete it: push or copy what is needed, and the host, which looks again at each disk pass, removes
+what is no longer unique.
 Nothing mounted in a scratch folder is removed: unmount it, then delete the folder.
 The sweep and a retire remove a copy by the same proof: an ignored file equal to the checkout's
 does not keep it, a differing one does and is named. A repository with no remote, or one in a
