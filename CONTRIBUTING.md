@@ -402,6 +402,8 @@ installers goes there.
 | `src/rotate/vacancy.rs` | What is kept while no coordinator runs after a rotation (`Vacant`, #3163), and how it stands in the rotation file for an older program. |
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge (and the lock that says so), and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
+| `src/tick/scheduled.rs` | The host's own `coordinator tick` (#2233): which machine runs it, when, and what a second machine's tick leaves unsaid. |
+| `src/tick/handed.rs` | How a sealed host's tick hands its events to the host, which posts them (#3239): the socket pair, what the host takes, its limits. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
 | `src/job.rs` | A merge gate run as a process of its own (`agent-fleet job-run`): its directory, start, adoption by a restarted host and result. |
 | `src/limits.rs` | The limits on agents' memory and tasks (#2216), switched off by default: the `[limits]` settings, the line that moves each command into a scope of its own, the slices' limits and the merge gate's. |

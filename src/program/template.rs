@@ -96,6 +96,7 @@ pub(super) const PROGRAM: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking::NONE,
     detaching: None,
     commands: Commands {
@@ -137,6 +138,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         start,
         account,
         version_of,
+        model_words,
         asking,
         detaching,
         commands,
@@ -151,6 +153,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(turn_prompt.is_none() && !stop_check && typed.is_none() && newline.is_none());
     assert!(matches!(token_log, TokenLog::No) && conversations.is_empty());
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
+    assert!(model_words.is_none());
     assert!(detaching.is_none());
     assert!(asking.levels.is_empty() && !asking.signalled && asking.questions.is_empty());
     assert!(skills.is_none());

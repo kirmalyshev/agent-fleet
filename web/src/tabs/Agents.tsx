@@ -6,7 +6,7 @@ import {pixel, proportional, Table, useTableTreeData, useTableTreeState, type Ta
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {restSummary} from '../atRest.ts';
 import {age} from '../board.ts';
-import {AgentLink} from '../agentLink.tsx';
+import {AgentLink, RunsOn} from '../agentLink.tsx';
 import {Cell, Tag} from '../Cells.tsx';
 import {AgentState} from '../StateMark.tsx';
 import {shortId} from '../findings.ts';
@@ -43,6 +43,7 @@ function Name({id, children}: {id: string; children: ReactNode}) {
     <Marked isMarked={useContext(Asked) === id}>
       <VStack gap={0.5}>
         <Text display="block"><AgentLink agent={id} isHere /></Text>
+        <RunsOn agent={id} />
         {children}
       </VStack>
     </Marked>

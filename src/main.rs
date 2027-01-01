@@ -254,7 +254,10 @@ fn every_instance(matches: &clap::ArgMatches, base: &std::path::Path) -> Result<
 }
 
 fn main() -> Result<()> {
+    // First: a tick of a sealed host hides before anything else (#3239).
     // SAFETY: no thread has started yet, here and at the `set_var` below.
+    unsafe { tick::handed::take() };
+    // SAFETY: as above.
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
@@ -1174,7 +1177,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     }
                 }
             }
-            print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
+            print!("{}", ui::ps_in(&s, now, &checkouts, &roots));
+            print!("{}", ui::waiting_tasks(&s, now))
         }
         Cmd::Room => {
             let client = ctx.client()?;

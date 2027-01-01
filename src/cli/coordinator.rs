@@ -840,6 +840,44 @@ fn rotate_acks(
     acks
 }
 
+/// What a tick writes with: the sealed host that started it, else this program's own token.
+struct TickOut<'a> {
+    ctx: &'a Ctx,
+    /// What was not written, and why: such a tick did not complete (#3239).
+    unwritten: std::sync::Mutex<Vec<String>>,
+}
+
+impl TickOut<'_> {
+    async fn write(&self, what: &str, e: Envelope<Known>) -> Result<()> {
+        let wrote = match tick::handed::host() {
+            Some(host) => host.write(&e).await.map(|line| println!("{line}")),
+            None => self.ctx.write(e).await.map(drop),
+        };
+        // A conflict is the hub's word that the fleet moved on meanwhile: nothing is broken.
+        let moved_on = |e: &anyhow::Error| {
+            e.downcast_ref::<crate::client::Refused>()
+                .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT)
+        };
+        if let Err(e) = &wrote
+            && !moved_on(e)
+        {
+            let line = format!("{what} not written: {e:#}");
+            self.unwritten.lock().unwrap().push(line);
+        }
+        wrote
+    }
+
+    /// The first of what was not written, and how many there are.
+    fn all_written(&self) -> Result<()> {
+        let unwritten = self.unwritten.lock().unwrap();
+        match unwritten.as_slice() {
+            [] => Ok(()),
+            [one] => bail!("{one}"),
+            [first, rest @ ..] => bail!("{first}; and {} more", rest.len()),
+        }
+    }
+}
+
 pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let Cmd::Coordinator {
         cmd: Some(CoordinatorCmd::Tick { dry_run, baseline }),
@@ -1115,6 +1153,10 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         write_failed = true;
     }
     reported = tick::reported_or_raw(reported, &snap, read_failed || write_failed);
+    let out = TickOut {
+        ctx,
+        unwritten: Default::default(),
+    };
     // The wake first: it never waits on the PR lookups and writes below.
     // #1469: told once for each shipped text, with the changes and like one.
     let stale = crate::shipped::untold(&dir);
@@ -1183,7 +1225,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                 group: None,
                 answer_by: None,
             });
-            ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
+            let e = Envelope::new(by, &ctx.cli.project, body);
+            out.write(tick::TICK_KIND, e).await?;
             if let Err(e) = crate::shipped::mark_told(&dir, &stale) {
                 eprintln!("agent-fleet: tick: what was told is not kept: {e}");
             }
@@ -1233,38 +1276,47 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         id: format!("host:{}", ctx.host_name()),
     };
     for o in observed {
-        let what = format!("{}#{}", o.repo, o.pr);
+        let what = format!("pr.state of {}#{}", o.repo, o.pr);
         let body = Known::PrState(o);
         // An unwritten observation is written by the next tick.
-        if let Err(e) = ctx
-            .write(Envelope::new(host.clone(), &ctx.cli.project, body))
-            .await
-        {
-            eprintln!("agent-fleet: tick: pr.state of {what} not written: {e:#}");
+        let e = Envelope::new(host.clone(), &ctx.cli.project, body);
+        if let Err(e) = out.write(&what, e).await {
+            eprintln!("agent-fleet: tick: {what} not written: {e:#}");
         }
     }
-    write_rings(ctx, &host, rings).await;
+    write_rings(&out, &host, rings).await;
     // A tick that failed above does not count; a quiet one does.
-    if woke.is_ok()
-        && !*dry_run
-        && let Err(e) = tick::write_completed(&tick::completed_path(&dir), chrono::Utc::now())
-    {
+    let completed = tick::completed_path(&dir);
+    let before = tick::read_completed(&completed).ok().flatten();
+    let counts = woke.is_ok() && out.all_written().is_ok() && !*dry_run;
+    if counts && let Err(e) = tick::write_completed(&completed, chrono::Utc::now()) {
         eprintln!("agent-fleet: tick: completion not recorded: {e:#}");
     }
     // #3173: last, as it may wait a minute for its second look: nothing else waits with it.
     if let Some(book) = lost_book.filter(|_| !lists.is_empty()) {
         let mut book = book;
         let book = book.as_mut().map_err(|why| why.as_str());
-        running_jobs(ctx, &host, &gh, &dir, &state, &lists, book, main_runs).await;
+        running_jobs(&out, &host, &gh, &dir, &state, &lists, book, main_runs).await;
     }
-    woke
+    let written = out.all_written();
+    if counts && written.is_err() {
+        // What was refused last takes the completion back.
+        let back = match before {
+            Some(at) => tick::write_completed(&completed, at),
+            None => std::fs::remove_file(&completed).map_err(Into::into),
+        };
+        if let Err(e) = back {
+            eprintln!("agent-fleet: tick: completion not taken back: {e:#}");
+        }
+    }
+    woke.and(written)
 }
 
 /// #3173: the running jobs of the open PRs and default branches: whose machine is gone, which are
 /// slow, and what waits long for a machine. `main_runs` has the runs the red reads listed.
 #[allow(clippy::too_many_arguments)]
 async fn running_jobs(
-    ctx: &Ctx,
+    out: &TickOut<'_>,
     host: &Actor,
     gh: &str,
     dir: &std::path::Path,
@@ -1283,29 +1335,29 @@ async fn running_jobs(
     if let Some(mut seen) = seen {
         let lost = std::mem::take(&mut seen.lost);
         let lost = red_main::silent::again::act(gh, state, dir, book, lost).await;
-        let spooled = tick::spooled_tells(&ctx.paths.spool());
+        let spooled = tick::spooled_tells(&out.ctx.paths.spool());
         let rings = red_main::silent::rings(state, &lost, &spooled);
-        write_rings(ctx, host, rings).await;
+        write_rings(out, host, rings).await;
         let main_runs = main_runs.unwrap_or_default();
         let asks = (gh, &cache, &main_runs);
         let who = |repo: &str| ci_time::lead(state, repo, chrono::Utc::now());
         let rings = red_main::usual::rings(asks, state, dir, &seen, &spooled, &who).await;
-        write_rings(ctx, host, rings).await;
+        write_rings(out, host, rings).await;
     }
     if let Err(e) = cache.save(&file) {
         eprintln!("agent-fleet: tick: workflow files not kept: {e:#}");
     }
 }
 
-async fn write_rings(ctx: &Ctx, host: &Actor, rings: Vec<MsgSent>) {
+async fn write_rings(out: &TickOut<'_>, host: &Actor, rings: Vec<MsgSent>) {
     for ring in rings {
         let what = format!("{} {} to {}", ring.kind, ring.reference, ring.to);
         println!("coordinator tick: {what}");
         // The write prints whether it was sent or spooled; a spooled ring is not built
         // again while it waits, and an unwritten one is owed again by the next tick.
         let body = Known::MsgSent(ring);
-        let e = Envelope::new(host.clone(), &ctx.cli.project, body);
-        if let Err(e) = ctx.write(e).await {
+        let e = Envelope::new(host.clone(), &out.ctx.cli.project, body);
+        if let Err(e) = out.write(&what, e).await {
             eprintln!("agent-fleet: tick: {what} not written: {e:#}");
         }
     }

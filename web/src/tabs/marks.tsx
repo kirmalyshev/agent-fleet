@@ -102,7 +102,7 @@ function Task({task}: {task: TaskRef}) {
 }
 
 /** The agents behind the lead a row names (#1718). A filter that finds one opens this while it holds. */
-export function Members({id, agents, where, more}: {id: string; agents: string[]; where?: string | null; more?: string}) {
+export function Members({id, agents, where, more, withRuns}: {id: string; agents: string[]; where?: string | null; more?: string; /** Under a task: each agent's program and model too (#3258). */ withRuns?: boolean}) {
   const {open, filter} = useKept();
   if (!agents.length && !more) return null;
   const key = `members:${id}`;
@@ -110,7 +110,7 @@ export function Members({id, agents, where, more}: {id: string; agents: string[]
   return (
     <Collapsible isOpen={open[key] ?? (!!filter.trim() && matches(filter, ...agents.map(shortId)))} onOpenChange={next => setOpen(key, next)} trigger={<Text type="supporting" color="secondary">Details</Text>}>
       <Text type="supporting" color="secondary" wordBreak="break-word">
-        {agents.length > 0 && <>{agents.length > 1 ? 'agents ' : 'agent '}<AgentLinksList agents={agents} type="supporting" /></>}
+        {agents.length > 0 && <>{agents.length > 1 ? 'agents ' : 'agent '}<AgentLinksList agents={agents} type="supporting" withRuns={withRuns} /></>}
         {agents.length > 0 && rest && ' · '}
         {rest}
       </Text>

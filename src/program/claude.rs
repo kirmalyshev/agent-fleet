@@ -68,6 +68,7 @@ pub(super) const CLAUDE: Program = Program {
         sessions: Sessions::Claude,
     },
     version_of: Some(version_of),
+    model_words: Some(model_words),
     asking: super::Asking {
         levels: &[
             &["--permission-mode", "acceptEdits"],
@@ -89,6 +90,19 @@ pub(super) const CLAUDE: Program = Program {
         login: "claude auth login",
     }),
 };
+
+/// `claude-opus-5-6` is `Opus 5.6`.
+fn model_words(id: &str) -> Option<String> {
+    let (family, version) = id.strip_prefix("claude-")?.split_once('-')?;
+    // A date after the version is the build's, not a name anybody says.
+    let version: Vec<&str> = version.split('-').filter(|p| p.len() < 8).collect();
+    let is_number = |p: &&str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    let is_named = family.starts_with(|c: char| c.is_ascii_lowercase());
+    (is_named && !version.is_empty() && version.iter().all(is_number)).then(|| {
+        let (first, rest) = family.split_at(1);
+        format!("{}{rest} {}", first.to_ascii_uppercase(), version.join("."))
+    })
+}
 
 /// Its native install keeps `…/claude/versions/<x.y.z>`, one executable each, and links
 /// `claude` to one of them. An npm install runs as `node` and tells nothing.

@@ -510,7 +510,9 @@ pub(crate) enum Cmd {
     Block {
         task: String,
         what: String,
-        /// Who or what has to act.
+        /// Who or what has to act: an agent or a task of the fleet, `human:<name>` for a person
+        /// who operates it, or an outside party in your words, as `--owner "Acme support"`. The
+        /// task says whom it waits for; with none named, that is not said.
         #[arg(long)]
         owner: Option<String>,
         /// The condition that clears it.
@@ -707,7 +709,7 @@ pub(crate) enum Cmd {
         recommendation: Option<String>,
         /// Context shown under the question. A line holds at most 280 characters (links not
         /// counted) and one link. http(s) URLs and owner/repo#n become links, and a
-        /// "Label: <url>" line becomes an "Open <label>" link. Write one item per line:
+        /// "Label: <url>" line becomes a link named by the label as written. Write one item per line:
         ///
         /// - owner/repo#101 developer tool: also deletes old test databases
         /// - owner/repo#102 two-way sync: users edit fields, the other side gets the change

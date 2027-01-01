@@ -1042,7 +1042,11 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           await soon(page, link('#102').waitFor());
           assert.equal(await link('#102').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/102');
           assert.equal(await link('acme/storefront-and-checkout#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/101');
-          assert.equal(await link('Open build log').count(), 1);
+          assert.equal(await link('Build log').count(), 1);
+          // A link out of the board is underlined, in the text, the head and the options (#3277).
+          const lines = await (width < 768 ? page.locator('body') : first).locator('a[target="_blank"]').evaluateAll(all => all.map(a => getComputedStyle(a).textDecorationLine));
+          assert.ok(lines.length >= 4);
+          assert.deepEqual([...new Set(lines)], ['underline']);
           assert.equal(await link('#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/101');
           await page.getByRole('tooltip').waitFor({state: 'hidden'});
           assert.doesNotMatch(await first.innerText(), /https:/);

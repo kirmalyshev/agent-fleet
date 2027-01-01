@@ -117,6 +117,7 @@ const CAREFUL: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking::NONE,
     detaching: None,
     commands: Commands {
@@ -456,6 +457,7 @@ mod tests {
             start,
             account,
             version_of,
+            model_words,
             detaching,
             commands,
             sign_in,
@@ -471,7 +473,12 @@ mod tests {
         assert_eq!(newline, Some("\n"));
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());
-        assert!(version_of.is_none() && detaching.is_none() && skills.is_none());
+        assert!(
+            model_words.is_none()
+                && version_of.is_none()
+                && detaching.is_none()
+                && skills.is_none()
+        );
         assert_eq!(
             asking.level(&["--approval-mode".into(), "yolo".into()]),
             "--approval-mode yolo"
