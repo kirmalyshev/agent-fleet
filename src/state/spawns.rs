@@ -1538,9 +1538,6 @@ impl State {
 }
 
 impl State {
-    /// The fold of the events only spawns read: a spawn's request, queue moves, start and result.
-    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
-    /// variants only.
     /// Marks the spawn a host's `UNBLOCKED` names; a tell of another kind of news names no spawn.
     pub(super) fn note_trust_told(&mut self, d: &MsgSent) {
         if d.kind == TellKind::Unblocked.wire()
@@ -1550,6 +1547,9 @@ impl State {
         }
     }
 
+    /// The fold of the events only spawns read: a spawn's request, queue moves, start and result.
+    /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
+    /// variants only.
     pub(super) fn fold_spawns(&mut self, e: &Event, k: &Known) {
         let ts = e.ts;
         match k {

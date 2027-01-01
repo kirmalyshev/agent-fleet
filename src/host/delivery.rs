@@ -3818,6 +3818,34 @@ mod tests {
         assert_eq!(SAW_WORKING, Duration::from_secs(20));
     }
 
+    /// #3346: what the refusing host says once the folder is trusted rings a coordinator at rest.
+    #[tokio::test]
+    async fn a_hosts_unblocked_rings_a_coordinator_at_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let mut news = tell("UNBLOCKED");
+        news.actor = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        for e in [coordinator_role("agent:h/s/a"), news] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        let rung = || {
+            let prompts = fake.prompts.lock().unwrap();
+            prompts
+                .iter()
+                .any(|p| format!("{p:?}").contains("UNBLOCKED"))
+        };
+        assert!(until(rung).await, "the coordinator was not rung");
+    }
+
     #[tokio::test]
     async fn a_busy_agent_is_not_rung() {
         let dir = tempfile::tempdir().unwrap();

@@ -542,8 +542,6 @@ async fn fetch(checkout: &Path, args: &[&str], left: &mut Duration) -> Result<()
     Ok(())
 }
 
-/// The whole request: worktree or workspace, ready, env scrub, agent start, brief. `made`
-/// accumulates what was created so the caller can hand it back on failure.
 /// What a start that failed to show a turn or its input box also says where the profile's config
 /// still asks about the folder: claude's first screens come ahead of that question, and no check
 /// of the screen knows them (#3346).
@@ -554,6 +552,8 @@ fn trust_unasked(prof: &Profile, checkout: &Path) -> String {
     }
 }
 
+/// The whole request: worktree or workspace, ready, env scrub, agent start, brief. `made`
+/// accumulates what was created so the caller can hand it back on failure.
 async fn run_spawn(
     host: &Host,
     id: &str,
