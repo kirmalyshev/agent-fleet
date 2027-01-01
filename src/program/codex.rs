@@ -47,6 +47,7 @@ pub(super) const CODEX: Program = Program {
         setup: Setup::Codex,
         home: Some(("CODEX_HOME", ".codex")),
         before_brief: BeforeBrief::NoBlockingScreen,
+        first_message: Some(&["--", "{line}"]),
         args: Some(args),
         proof: Some(crate::program::start::Proof {
             env: &guard::ENV,

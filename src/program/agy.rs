@@ -43,6 +43,7 @@ pub(super) const AGY: Program = Program {
         setup: Setup::Untouched,
         home: None,
         before_brief: BeforeBrief::Nothing,
+        first_message: None,
         args: Some(args),
         proof: None,
         log_flag: Some("--log-file"),

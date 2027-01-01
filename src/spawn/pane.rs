@@ -98,6 +98,45 @@ pub(super) enum Brief {
     RunFailed { why: String },
 }
 
+/// How long a program started with its brief as its first message has to show a turn.
+const FIRST_TURN_WAIT: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 60_000 });
+
+/// Whether the turn of a first message began (#3290), with nothing typed. Proof is the
+/// program's own report of a prompt, or the agent seen `working`: `done` and `idle` are also
+/// what a program shows that never started one.
+pub(super) async fn first_message_taken(
+    host: &Host,
+    r: &SpawnRequested,
+    kind: &str,
+    pane: &str,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Result<Brief> {
+    let sock = &host.cfg.mux;
+    let deadline = tokio::time::Instant::now() + FIRST_TURN_WAIT;
+    loop {
+        if host.reported_prompt(&r.agent, kind, since) {
+            return Ok(Brief::Taken { n: 1 });
+        }
+        let working = json!({ "target": r.name, "until": ["working"], "timeout_ms": 1_000 });
+        if herdr_call(sock, "agent.wait", working).await.is_ok() {
+            return Ok(Brief::Taken { n: 1 });
+        }
+        let screen = screen_text(sock, pane)
+            .await
+            .context("cannot read the screen after the start")?;
+        if let Some(cause) = blocking_screen(Some(kind), &screen) {
+            return Ok(Brief::Blocked { cause });
+        }
+        if at_bare_shell(sock, pane).await == Some(true) {
+            return Ok(Brief::Ended { typed: false });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Brief::NeverTook);
+        }
+        tokio::time::sleep(crate::pane_shell::INPUT_SETTLE).await;
+    }
+}
+
 /// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
 /// `done`: herdr 0.9.5 reports codex 0.172's fresh home screen as `done`, never `idle`, #305),
 /// prompt with a wait for working|blocked|done; a stall gets one Enter — it ships a paste sitting

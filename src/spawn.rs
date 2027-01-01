@@ -1141,6 +1141,15 @@ async fn run_spawn(
         );
         shellless_brief(&brief, &vars)
     };
+    // Written before the start, so that the program's first message can name it (#3290).
+    let named = match Program::of(&prof.kind).and_then(|p| p.start.first_message) {
+        Some(form) if shell && !prof.args.iter().any(|a| a == "--") => {
+            let file = brief_file(&r.agent, &brief)?;
+            let line = crate::program::start::brief_line(&file);
+            Some((form, line))
+        }
+        _ => None,
+    };
     // Before the start: a host that dies during it still knows what it started.
     let mut fleet_env = identity.clone();
     if !profile_project && let Some(p) = prof.env.get("AGENT_FLEET_PROJECT") {
@@ -1174,6 +1183,11 @@ async fn run_spawn(
         },
     );
     made.recorded = true;
+    // After the record: a later start must not be given the line again.
+    if let Some((form, line)) = &named {
+        prof.args
+            .extend(form.iter().map(|a| a.replace("{line}", line)));
+    }
     // No doorbell lands in the brief, from before the agent can be rung (#2714).
     let _briefing = host.briefing(pane);
     let mut tries = 0;
@@ -1205,7 +1219,10 @@ async fn run_spawn(
                 .context("ctrl-c before the agent.start retry")?;
             continue;
         }
-        let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
+        let sent = match named {
+            Some(_) => first_message_taken(host, r, &prof.kind, pane, started).await,
+            None => brief_send(host, r, &brief, &prof.kind, pane).await,
+        };
         // #799: a start whose typed command got a stray `~` is cleared and made once more. Only
         // where the processes show the shell alone: what is typed into a program that runs
         // reaches it as messages. Where that cannot be told there is no retry.
@@ -1250,6 +1267,10 @@ async fn run_spawn(
                 .collect::<String>();
             bail!("{cause}{file}; the screen:\n{screen}")
         }
+        Ok(Brief::NeverTook) if named.is_some() => bail!(
+            "the agent was started with its brief as its first message and no turn of it was \
+             seen; the screen:\n{screen}"
+        ),
         Ok(Brief::NeverTook) => bail!("the agent never took the brief; the screen:\n{screen}"),
         Ok(Brief::RunFailed { why }) => bail!("the agent's first run failed: {why}"),
         Ok(_) => bail!("the brief is undelivered; the screen:\n{screen}"),
@@ -1260,6 +1281,34 @@ async fn run_spawn(
         worktree: answer_wt,
         branch: other_branch,
     })
+}
+
+/// `brief` in a file of `agent`'s scratch that only this user reads, in a folder of its own.
+fn brief_file(agent: &str, brief: &str) -> Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let dir = crate::tmpdir::dir(agent)
+        .with_context(|| format!("no scratch folder for {agent}'s brief"))?
+        .join(crate::lean::BRIEF_DIR);
+    let file = dir.join("brief.md");
+    let write = || -> std::io::Result<()> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)?
+            .write_all(brief.as_bytes())
+    };
+    write().with_context(|| format!("write the brief to {}", file.display()))?;
+    Ok(file)
 }
 
 /// Whether `agent` has declared a role of its own since `since`: the host writes one only after

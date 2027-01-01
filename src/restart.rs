@@ -88,11 +88,21 @@ fn base(path: &str) -> &str {
 /// is not that program.
 pub fn program_args<'a>(kind: &str, argv: &'a [String]) -> Option<&'a [String]> {
     let first = argv.first()?;
-    if base(first) == kind {
-        return Some(&argv[1..]);
+    let args = if base(first) == kind {
+        &argv[1..]
+    } else {
+        // An npm install runs as `node <path>/<kind>`.
+        (base(first) == "node" && base(argv.get(1)?) == kind).then(|| &argv[2..])?
+    };
+    // The line that named a spawn's brief is no argument of a later start (#3290).
+    match args {
+        [kept @ .., dashes, line]
+            if dashes == "--" && line.contains(crate::program::start::BRIEF_MARK) =>
+        {
+            Some(kept)
+        }
+        _ => Some(args),
     }
-    // An npm install runs as `node <path>/<kind>`.
-    (base(first) == "node" && base(argv.get(1)?) == kind).then(|| &argv[2..])
 }
 
 #[cfg(test)]

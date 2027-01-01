@@ -44,6 +44,7 @@ pub(super) const CLAUDE: Program = Program {
         setup: Setup::Claude,
         home: Some(("CLAUDE_CONFIG_DIR", ".claude")),
         before_brief: BeforeBrief::InputBox,
+        first_message: Some(&["--", "{line}"]),
         args: Some(args),
         proof: None,
         log_flag: None,

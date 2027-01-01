@@ -146,6 +146,9 @@ fn fleet_hooks(config_root: &Path) -> Value {
     })
 }
 
+/// The folder of an agent's scratch that holds its brief.
+pub(crate) const BRIEF_DIR: &str = "brief";
+
 /// Adds a rule to `settings` that lets claude read under `dir`, beside the operator's own.
 fn allow_read(settings: &mut Value, dir: &Path) {
     let permissions = &mut settings["permissions"];
@@ -684,6 +687,8 @@ fn browser_off_args_for(
             if let Some(dir) = keep.received {
                 allow_read(&mut settings, dir);
             }
+            // The brief's file, also for a restart and after a compaction (#3290).
+            allow_read(&mut settings, &scratch.join(BRIEF_DIR));
             if !herdr.is_empty() {
                 settings["hooks"]["SessionStart"] = herdr.into();
             }

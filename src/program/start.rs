@@ -28,6 +28,10 @@ pub(crate) struct Start {
     /// checkout has one of that name too. `None`: the fleet does not know where its skills are.
     pub home: Option<(&'static str, &'static str)>,
     pub before_brief: BeforeBrief,
+    /// The arguments that give the program a first message, `{line}` in them replaced by the
+    /// line that names the brief's file: a spawn then types no brief (#3290). `None`: it is
+    /// not known to take one, and the brief is typed once it rests at its prompt.
+    pub first_message: Option<&'static [&'static str]>,
     /// The arguments a start in a fresh tree needs beside the profile's own, once whatever else
     /// it needs is done: mostly the answer to "do you trust this folder?", which would hold the
     /// brief.
@@ -206,6 +210,18 @@ pub(crate) enum Coordinator {
     /// With these arguments, `{prompt}` and `{opening}` in them replaced by the prompt and the
     /// first message, in the current terminal.
     Args(&'static [&'static str]),
+}
+
+/// What marks the line that names a brief's file, so that no later start repeats it.
+pub(crate) const BRIEF_MARK: &str = "is the brief the fleet gives you";
+
+/// The first message of an agent whose brief is the file `path`.
+pub(crate) fn brief_line(path: &Path) -> String {
+    format!(
+        "The file {} {BRIEF_MARK}, this agent: read all of it now and follow it. \
+         Read it again after your context is compacted.",
+        path.display()
+    )
 }
 
 /// `Coordinator::Args` filled in. A `{opening}` inside the prompt stays as it is.

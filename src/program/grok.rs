@@ -44,6 +44,7 @@ pub(super) const PROGRAM: Program = Program {
         setup: Setup::Untouched,
         home: None,
         before_brief: BeforeBrief::NoBlockingScreen,
+        first_message: None,
         args: None,
         proof: None,
         log_flag: None,

@@ -96,6 +96,7 @@ const CAREFUL: Program = Program {
         setup: Setup::Untouched,
         home: None,
         before_brief: BeforeBrief::Nothing,
+        first_message: None,
         args: None,
         proof: None,
         log_flag: None,
@@ -515,6 +516,7 @@ mod tests {
             setup,
             home,
             before_brief,
+            first_message,
             args,
             proof,
             log_flag,
@@ -525,6 +527,7 @@ mod tests {
             strongest,
             t3code,
         } = start;
+        assert!(first_message.is_none());
         assert!(strongest.is_empty());
         assert!(setup == Setup::Untouched && before_brief == BeforeBrief::Nothing);
         assert!(home.is_none() && args.is_none() && log_flag.is_none() && proof.is_none());

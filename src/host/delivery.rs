@@ -1259,6 +1259,11 @@ impl Host {
         kind.is_some_and(|k| self.prompt_seen(to, k, rung, true, Some(bell)))
     }
 
+    /// Whether `agent`'s program (`kind`) reported a prompt after `since`.
+    pub(crate) fn reported_prompt(&self, agent: &str, kind: &str, since: DateTime<Utc>) -> bool {
+        self.prompt_seen(agent, kind, since, true, None)
+    }
+
     /// After a ring at `rung`: whether `to`'s program (`kind`) reported the turn it started
     /// (`prompt`), waiting up to `PROMPT_WAIT`. Only an agent whose program has reported a
     /// `prompt` under that name before is asked — a pane's name outlives a program swapped in
