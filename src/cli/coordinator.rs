@@ -2,7 +2,7 @@
 //! config, before any context), `coordinator rotate` (hand the role to a fresh session) and
 //! `coordinator tick` (wake the coordinator only on change).
 
-use crate::program::start::{Coordinator, Fit, coordinates, proved};
+use crate::program::start::{Coordinator, Fit, Guard, coordinates, proved};
 use crate::*;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -158,14 +158,17 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             // Resolved before the start, and absolute: the program starts in another folder.
             let folder = rotate::coordinator_folder(&dir)?;
             let dir = std::path::absolute(&dir)?;
+            let of = crate::program::Program::of(program);
             // Where it will work: the folder of the machine's file, else where the shell stands.
+            // A pane is asked only for a program that is given its guard for that folder.
+            let asks = of.is_some_and(|p| matches!(p.start.guard, Guard::OnStart(Some(_))));
             let works_in = match (&folder, pane) {
                 (Some(folder), _) => folder.clone(),
-                (None, Some(pane)) => {
+                (None, Some(pane)) if asks => {
                     let sock = mux::Mux::herdr(herdr_socket()?);
                     rotate::pane_shell(&sock, pane).await?.0
                 }
-                (None, None) => std::env::current_dir()?,
+                (None, _) => std::env::current_dir().unwrap_or_default(),
             };
             let argv = setup::coordinator_argv(
                 program,
@@ -183,15 +186,10 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             if let Fit::Warned(why) = coordinates(program, true) {
                 eprintln!("warning: {why}");
             }
-            // Past the program's name, or herdr's `agent start … --`, and up to the prompt.
-            let skip = match pane {
-                Some(_) => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
-                None => 1,
-            };
-            let own = argv[skip..].split(|a| a == "--").next().unwrap_or_default();
+            let own = own_args(&argv, pane.is_some());
             proved(
                 program,
-                own,
+                before_prompt(own),
                 &works_in.to_string_lossy(),
                 &Default::default(),
                 &[],
@@ -208,12 +206,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 && let Some(session) = crate::agent_id::session_here(|k| std::env::var(k).ok())
             {
                 let id = format!("agent:{}/{session}/{COORDINATOR}", host_name(cli));
-                let how = crate::program::Program::of(program).map(|p| p.start.coordinator);
-                let args = match how {
-                    // Its arguments are the prompt itself: built from the config again.
-                    Some(Coordinator::Args(_)) | None => &[],
-                    Some(_) => own,
-                };
+                let args = of.map_or(&[][..], |p| recorded(p.start.coordinator, own));
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let at = folder.as_deref().unwrap_or(&cwd);
                 match crate::client::Paths::resolve(instance) {
@@ -1706,6 +1699,29 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// The program's own arguments in `argv`: past its name, or herdr's `agent start … --`.
+fn own_args(argv: &[String], in_pane: bool) -> &[String] {
+    let skip = match in_pane {
+        true => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
+        false => 1,
+    };
+    &argv[skip..]
+}
+
+fn before_prompt(own: &[String]) -> &[String] {
+    own.split(|a| a == "--").next().unwrap_or_default()
+}
+
+/// What the record of a start by hand keeps of its arguments.
+fn recorded(how: Coordinator, own: &[String]) -> &[String] {
+    match how {
+        Coordinator::PromptFile => own,
+        // Its arguments are the prompt itself: built from the config again.
+        Coordinator::Args(_) => &[],
+        Coordinator::ByPath(_) => before_prompt(own),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// #2227: a coordinator in a chat is not rotated, and the words say how to a fresh chat.
@@ -1728,6 +1744,28 @@ mod tests {
     }
 
     use super::*;
+
+    /// Claude's record is what it was before there was a general start: all but the program.
+    #[test]
+    fn a_start_by_hand_is_recorded_with_what_a_restart_needs() {
+        let d = tempfile::tempdir().unwrap();
+        for pane in [None, Some(("p1", COORDINATOR))] {
+            let start = |kind: &str| {
+                let argv = setup::coordinator_argv(kind, d.path(), "P".into(), pane, d.path());
+                let how = crate::program::Program::of(kind).unwrap().start.coordinator;
+                let argv = argv.unwrap();
+                let own = own_args(&argv, pane.is_some());
+                (own.to_vec(), recorded(how, own).to_vec())
+            };
+            let (own, kept) = start("claude");
+            assert_eq!(own[..2], ["--name", COORDINATOR]);
+            assert_eq!(kept, own);
+            let (own, kept) = start("codex");
+            assert_eq!(kept, crate::program::codex_guard_args());
+            assert_eq!(kept[..], own[..own.len() - 2]);
+            assert!(start("omp").1.is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn doctor_names_a_coordinator_resumed_without_its_folder_and_lean_start() {

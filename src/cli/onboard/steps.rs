@@ -1495,11 +1495,19 @@ fn before_a_new_fleet(
     Err(Halt::asks(stop.said()))
 }
 
-fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Result<Choice> {
+/// Those of `agents` that may be the coordinator. With none, all: the start itself refuses with its
+/// reason, and a fleet whose coordinator runs already goes on.
+fn may_coordinate(agents: &[Found]) -> Vec<&Found> {
     let fits = |a: &&Found| !matches!(coordinates(a.kind, true), Fit::Refused(_));
-    // With none that may coordinate the start itself says so: one that runs already goes on.
-    let some = agents.iter().any(|a| fits(&a));
-    let offered: Vec<&Found> = agents.iter().filter(|a| !some || fits(a)).collect();
+    let fit: Vec<&Found> = agents.iter().filter(fits).collect();
+    match fit.is_empty() {
+        true => agents.iter().collect(),
+        false => fit,
+    }
+}
+
+fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Result<Choice> {
+    let offered = may_coordinate(agents);
     let usable: Vec<&'static str> = offered
         .iter()
         .filter(|a| a.signed_in != Some(false))
@@ -3445,6 +3453,25 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Setup picks no program that the start would refuse while another is there.
+    #[test]
+    fn setup_offers_the_programs_that_may_coordinate() {
+        let kinds = |found: &[&'static str]| {
+            let found: Vec<Found> = found
+                .iter()
+                .map(|kind| Found {
+                    kind,
+                    signed_in: None,
+                })
+                .collect();
+            let kinds: Vec<&str> = may_coordinate(&found).iter().map(|a| a.kind).collect();
+            kinds.join(" ")
+        };
+        assert_eq!(kinds(&["agy", "codex", "devin", "omp"]), "codex omp");
+        assert_eq!(kinds(&["devin", "claude"]), "claude");
+        assert_eq!(kinds(&["agy", "devin"]), "agy devin");
+    }
+
     #[test]
     fn a_yes_is_taken_out_of_a_command_and_every_other_choice_stays() {
         let mut args: Vec<String> = [
