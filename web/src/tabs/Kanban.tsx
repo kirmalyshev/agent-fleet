@@ -14,7 +14,6 @@ import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {folded} from '../answers.ts';
 import {OpenPane, usePanes} from '../OpenPane.tsx';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
-import {ExtLink} from '../ExtLink.tsx';
 import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbox.ts';
 import {PlainWords} from '../PlainWords.tsx';
 import {SentFiles} from '../Attach.tsx';
@@ -24,6 +23,7 @@ import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fle
 import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth, SendBack, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
+import {taskAddress} from '../taskView.ts';
 import {waitWords} from '../waits.ts';
 import {named, seatOf} from '../team.ts';
 import {AgentLink, RunsOn} from '../agentLink.tsx';
@@ -50,14 +50,14 @@ function Reason({text}: {text?: string}) {
   );
 }
 
-function Head({name, url, at, agent}: {name: string; url?: string | null; at: string; /** The card is this agent's, not a task's. */ agent?: string}) {
+function Head({name, task, at, agent}: {name: string; /** The card's task: its page (#3251) has the web address. */ task?: string; at: string; /** The card is this agent's, not a task's. */ agent?: string}) {
   return (
     <HStack gap={2} hAlign="between" vAlign="start">
       <StackItem size="fill">
         {agent ? (
           <AgentLink agent={agent} name={name} />
-        ) : url && webUrl(url) ? (
-          <ExtLink type="code" href={url} tooltip={url}>{name}</ExtLink>
+        ) : task ? (
+          <Link href={taskAddress(task)} hasUnderline><Text type="code" wordBreak="break-all">{name}</Text></Link>
         ) : (
           <Text type="code" wordBreak="break-all">{name}</Text>
         )}
@@ -96,7 +96,7 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
   return (
     <Card padding={3} data-row="">
       <VStack gap={1}>
-        <Head name={name} url={task?.url} at={card.since} agent={task ? undefined : seat} />
+        <Head name={name} task={task ? card.id! : undefined} at={card.since} agent={task ? undefined : seat} />
         {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
         <ForGoal task={task} board={board} />
         {!task && <LedGoals agent={seat} board={board} />}

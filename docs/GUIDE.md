@@ -1799,6 +1799,13 @@ Know before the first spawn:
   lead is told. The screen names no reset, so no `on_quota` handoff runs on a guess, and the fleet
   reads the screen again after 30 minutes. `Try Again` there is yours to press.
 - It needs herdr for its state; a tmux host does not read its screen.
+- The guard is asked before Grok's web search and before its page tool, and refuses both today.
+  What x.ai itself opens for a search the guard would not see. Whether x.ai searches inside an
+  answer without asking, for a signed-in account, is not known.
+- To take the search tool away, set `GROK_BACKEND_SEARCH = "0"` in the profile's `env` in
+  `fleet.toml`: Grok's own models are then not offered it. Whether that also stops a search inside
+  an answer is not known. Where Grok's settings name a search model with an endpoint of its own,
+  the tool stays, and the guard is asked there.
 - The guard was proven on Grok Build 2.0.25, on Linux, in both modes with a stand-in model
   (`scripts/grok-live-proof.sh`), not yet with a real account's model. On another major version
   `doctor` says so.
@@ -1960,6 +1967,18 @@ say why. So:
   Without one, or when it fails or takes over 5 s, they show context used and the 5 hour and
   week limits with their reset times. It is read when the agent starts; for one already running,
   `agent-fleet restart` reads it again.
+- A Claude Code the fleet starts, the coordinator too, draws in the
+  [classic renderer](https://code.claude.com/docs/en/fullscreen) (`tui` in the fleet's own
+  settings file), so that the multiplexer keeps its text and Panes can read it back. The price, in
+  those panes only: you give up what the fullscreen renderer adds, such as mouse clicks, an input
+  box that stays at the bottom, and its flat memory in long conversations. A fullscreen choice
+  you saved (`/tui fullscreen`) reaches the agents too: their History then shows one screen. To keep
+  yours and have the agents alone classic, set `env = { CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN = "1" }`
+  in their profile in `fleet.toml`. The coordinator has no profile: for it, put `"tui": "default"` in
+  `.claude/settings.local.json` of the folder it starts in. A Claude Code below 2.1.110 gets no
+  setting. An agent that runs keeps what it has until its next fresh start.
+- Claude Code may offer its fullscreen renderer when it starts. The fleet never answers: the spawn
+  fails and says so. Answer it once in a `claude` of your own.
 
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)
@@ -2561,9 +2580,11 @@ herdr says only that no row is above, which is also so for a pane that has print
 screen. Scroll such a program in its own terminal.
 
 Which renderer a Claude Code uses follows its own rules: its environment variables, its `tui`
-setting, and else its own default, which depends on your setup. A spawned claude and the
-coordinator do not read your user settings, so your `tui` setting there does not reach them; it
-reaches one you started yourself and then adopted.
+setting, and else its own default, which depends on your setup. For a claude it starts, the
+coordinator too, the fleet names the renderer itself: the one you saved, and the classic one when
+you saved none. So a saved fullscreen choice reaches the agents, and History then shows one screen.
+How to have the agents alone classic is said where the guide tells what a spawned claude is given.
+A claude you started yourself and then adopted keeps its own rules.
 
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
@@ -2638,7 +2659,14 @@ in its place: `Cursor · profile fast`.
 On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
 with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
 not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
-number of a task's blockers opens their words. On Findings a finding's subject opens that agent,
+number of a task's blockers opens their words. A task's name on either opens the task's own page
+(`#tasks/task=<id>`), also for one with no web address; an issue's or a PR's address is the link
+under the title there. The page shows the task's state, owner and lead, what was asked about it with
+the answers, and a field to write about it. What you write goes to the owner while it is up and the task has not ended, else to the lead,
+else to the coordinator: the line beside **Send** says to whom and where an answer comes, and above
+the field stands how far your words got, for about a day after they were read. An owner or a lead
+answers with a card or in its pane, the coordinator with a report in the Inbox.
+On Findings a finding's subject opens that agent,
 task (`#tasks/task=<id>`), worktree (`#worktrees/<key>`) or resource (`#resources/<key>`). An
 address that names something no longer there says so.
 Tasks calls a task nobody started "Not started" and shows the open ones and the last week's failures;
@@ -2742,7 +2770,10 @@ asks "What should the fleet do?": what you send reaches the root coordinator as 
 A press on one of the three examples puts its text in the field and sends nothing. The window closes
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
-and read. Under it stand the agents started for it, each with its machine and state, linked to the
+and read. Under a report stands the card it speaks of, a link while it waits and with your answer
+after, where the report names the card's id, or the card is of a task of that work and was raised
+before the report; **Reply** opens a field that sends your words on it to the coordinator.
+Under a line stand the agents started for it, each with its machine and state, linked to the
 Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. When the work has ended the coordinator reports once (`agent-fleet tell human:board DONE press:<press> "…"`), also for a task it found done already or needless: the words stand under the line, two lines of them until **Whole report**, and the line reads `Done` or `Failed` as the tasks ended, `Answered` where no task was made or one is still open. It then stays a day unless cleared, also if it had left the list; a report is taken for up to 7 days after that. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
