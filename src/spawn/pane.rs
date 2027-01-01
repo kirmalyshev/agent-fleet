@@ -1,6 +1,7 @@
 //! Driving a pane: shell input, ctrl-c, the readiness probe and the confirmed setup lines, the
 //! agent start, the brief's send, and reading the screen.
 
+use crate::first_turn::Watch;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -121,24 +122,40 @@ async fn no_key(host: &Host, pane: &str, typed: bool) -> Option<Brief> {
 /// than the typed way waits in all.
 const FIRST_TURN_WAIT: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 150_000 });
 
-/// Whether the turn of a first message began (#3290), with nothing typed. Proof is the
-/// program's own report of the prompt, or the agent seen `working`: `done` and `idle` are also
-/// what a program shows that never started one.
+/// Did the turn of `r`'s first message begin (#3290)? Proof is the program's own report of the
+/// prompt, the line in its session file, or the agent seen `working`: `done` and `idle` are
+/// also what a program shows that never started one, and `blocked` what a dialog before any
+/// turn shows.
+async fn turn_began(
+    host: &Host,
+    r: &SpawnRequested,
+    kind: &str,
+    since: chrono::DateTime<chrono::Utc>,
+    session: Option<&Watch>,
+) -> bool {
+    if host.reported_prompt(&r.agent, kind, since) || session.is_some_and(|s| s.shows(since)) {
+        return true;
+    }
+    let working = json!({ "target": r.name, "until": ["working"], "timeout_ms": 1_000 });
+    herdr_call(&host.cfg.mux, "agent.wait", working)
+        .await
+        .is_ok()
+}
+
+/// Waits for [`turn_began`], typing nothing.
 pub(super) async fn first_message_taken(
     host: &Host,
     r: &SpawnRequested,
     kind: &str,
     pane: &str,
     since: chrono::DateTime<chrono::Utc>,
+    session: Option<&Watch>,
 ) -> Result<Brief> {
     let sock = &host.cfg.mux;
     let deadline = tokio::time::Instant::now() + FIRST_TURN_WAIT;
     loop {
-        if host.reported_prompt(&r.agent, kind, since) {
-            return Ok(Brief::Taken { n: 1 });
-        }
-        let working = json!({ "target": r.name, "until": ["working"], "timeout_ms": 1_000 });
-        if herdr_call(sock, "agent.wait", working).await.is_ok() {
+        // Asked at every look: a session file holds the line within a second of the turn's start.
+        if turn_began(host, r, kind, since, session).await {
             return Ok(Brief::Taken { n: 1 });
         }
         // A screen that cannot be read is read again: the agent may be at work behind it.
@@ -152,6 +169,10 @@ pub(super) async fn first_message_taken(
             return Ok(Brief::Ended { typed: false });
         }
         if tokio::time::Instant::now() >= deadline {
+            // Once more after the last wait: what follows closes the pane.
+            if turn_began(host, r, kind, since, session).await {
+                return Ok(Brief::Taken { n: 1 });
+            }
             screen.context("cannot read the screen after the start")?;
             return Ok(Brief::NeverTook);
         }

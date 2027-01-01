@@ -5591,7 +5591,9 @@ arguments end with `--` and one line: that the file is the brief the fleet gives
 read and followed, and read again after a compaction. Nothing of the brief is typed. Claude Code
 may read that folder without asking. The file lives and goes with the scratch. The line is in no
 start record, and a restart or a hand-off that copies a running agent's arguments leaves it out.
-The brief counts as taken when the program reports the prompt, or the agent is seen `working`,
+The brief counts as taken when the program reports the prompt, its session file holds that line
+as a user's message written since the start (`projects/<tree>/` under the Claude config dir,
+`sessions/<day>/` under `CODEX_HOME`; the first 1 MiB of a file), or the agent is seen `working`,
 within 150 s; `done` and `idle` prove nothing, and a screen that cannot be read is read again
 until the time is up. A report made before the multiplexer could name the program (`?`) counts
 here, and no report older than the start. Once a prompt was reported the program is not started

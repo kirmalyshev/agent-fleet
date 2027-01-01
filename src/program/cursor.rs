@@ -42,6 +42,7 @@ pub(super) const PROGRAM: Program = Program {
         home: None,
         before_brief: BeforeBrief::NoBlockingScreen,
         first_message: None,
+        session_file: None,
         args: Some(args),
         proof: None,
         log_flag: None,

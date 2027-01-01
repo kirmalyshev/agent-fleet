@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 
 use super::Program;
 use crate::event::Level;
@@ -32,6 +33,8 @@ pub(crate) struct Start {
     /// line that names the brief's file: a spawn then types no brief (#3290). `None`: it is
     /// not known to take one, and the brief is typed once it rests at its prompt.
     pub first_message: Option<&'static [&'static str]>,
+    /// Where its sessions write what they were told (`first_turn`). `None`: not known.
+    pub session_file: Option<SessionFile>,
     /// The arguments a start in a fresh tree needs beside the profile's own, once whatever else
     /// it needs is done: mostly the answer to "do you trust this folder?", which would hold the
     /// brief.
@@ -210,6 +213,19 @@ pub(crate) enum Coordinator {
     /// With these arguments, `{prompt}` and `{opening}` in them replaced by the prompt and the
     /// first message, in the current terminal.
     Args(&'static [&'static str]),
+}
+
+/// Where a program keeps the file of a session, and what in it is a user's message.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionFile {
+    /// The variable that moves the program's own folder, and that folder's name in the home
+    /// directory.
+    pub env: &'static str,
+    pub dot: &'static str,
+    /// The folders a session started at the time, in the tree, writes into.
+    pub folders: fn(&Path, &str, DateTime<Utc>) -> Vec<PathBuf>,
+    /// The `content` of a line of it that is a user's message.
+    pub said: fn(&serde_json::Value) -> Option<&serde_json::Value>,
 }
 
 /// What marks the line that names a brief's file, so that no later start repeats it.

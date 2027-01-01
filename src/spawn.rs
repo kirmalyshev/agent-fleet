@@ -1146,7 +1146,7 @@ async fn run_spawn(
         Some(form) if shell && !prof.args.iter().any(|a| a == "--") => {
             let file = brief_file(&r.agent, &brief)?;
             let line = crate::program::start::brief_line(&file, &r.name);
-            Some((form, line))
+            Some((form, line, file))
         }
         _ => None,
     };
@@ -1184,12 +1184,36 @@ async fn run_spawn(
     );
     made.recorded = true;
     // After the record: a later start must not be given the line again.
-    if let Some((form, line)) = &named {
+    if let Some((form, line, _)) = &named {
         // The fleet's own words, never a person's (`typed`).
         crate::typed::note(&host.cfg.data_dir, line);
         prof.args
             .extend(form.iter().map(|a| a.replace("{line}", line)));
     }
+    let session = named.as_ref().and_then(|(_, _, brief)| {
+        let files = Program::of(&prof.kind)?.start.session_file?;
+        // The folder the pane's shell names, else the profile's, else the usual one.
+        let shells = told.as_ref().and_then(|t| t.get(files.env)?.clone());
+        let shells = shells.map(std::ffi::OsString::from);
+        let home = home.as_deref()?;
+        let root = shells
+            .or_else(|| {
+                crate::fleet_config::profile_env_value(
+                    &prof.env,
+                    &prof.unset_env,
+                    home,
+                    files.env,
+                    |name| std::env::var_os(name),
+                )
+            })
+            .map_or_else(|| home.join(files.dot), PathBuf::from);
+        Some(crate::first_turn::Watch {
+            files,
+            root,
+            tree: wt.clone(),
+            brief: brief.to_string_lossy().into_owned(),
+        })
+    });
     // No doorbell lands in the brief, from before the agent can be rung (#2714).
     let _briefing = host.briefing(pane);
     let mut tries = 0;
@@ -1239,7 +1263,10 @@ async fn run_spawn(
             continue;
         }
         let sent = match named {
-            Some(_) => first_message_taken(host, r, &prof.kind, pane, started).await,
+            Some(_) => {
+                let session = session.as_ref();
+                first_message_taken(host, r, &prof.kind, pane, started, session).await
+            }
             None => brief_send(host, r, &brief, &prof.kind, pane).await,
         };
         // #799: a start whose typed command got a stray `~` is cleared and made once more. Only
@@ -1317,7 +1344,7 @@ async fn run_spawn(
         }
         Ok(Brief::NeverTook) if named.is_some() => bail!(
             "the agent was started with its brief as its first message and no turn of it was \
-             seen; the screen:\n{screen}"
+             seen. {LOOK}; the screen:\n{screen}"
         ),
         Ok(Brief::NeverTook) => bail!("the agent never took the brief; the screen:\n{screen}"),
         Ok(Brief::RunFailed { why }) => bail!("the agent's first run failed: {why}"),
@@ -7836,7 +7863,7 @@ profile = "devin"
             let mut r = req(None);
             r.agent = "agent:h/s/cx-7".into();
             reported(&host, &r.agent, program, ts);
-            let got = super::pane::first_message_taken(&host, &r, "claude", "w:1", since)
+            let got = super::pane::first_message_taken(&host, &r, "claude", "w:1", since, None)
                 .await
                 .unwrap();
             let got = matches!(got, super::Brief::Taken { .. });
@@ -7874,6 +7901,27 @@ profile = "devin"
         }
     }
 
+    /// The proof that appears only after the last wait still counts: what follows closes the
+    /// pane.
+    #[tokio::test]
+    async fn a_proof_at_the_last_look_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        // One look never ends before the deadline; only the look after it finds `working`.
+        let late = vec![err("timeout"), json!({"result": {}})];
+        let script = [("agent.wait", late), ("pane.read", vec![pane_read("")])];
+        let (host, stub) = run(dir.path(), &script).await;
+        let mut r = req(None);
+        r.agent = "agent:h/s/cx-7".into();
+        let got = super::pane::first_message_taken(&host, &r, "codex", "w:1", Utc::now(), None)
+            .await
+            .unwrap();
+        assert!(matches!(got, super::Brief::Taken { .. }));
+        assert_eq!(
+            stub.calls().iter().filter(|m| *m == "agent.wait").count(),
+            2
+        );
+    }
+
     #[tokio::test]
     async fn a_screen_not_read_once_does_not_fail_a_first_message() {
         let dir = tempfile::tempdir().unwrap();
@@ -7884,11 +7932,11 @@ profile = "devin"
         let (host, stub) = run(dir.path(), &script).await;
         let mut r = req(None);
         r.agent = "agent:h/s/cx-7".into();
-        let got = super::pane::first_message_taken(&host, &r, "codex", "w:1", Utc::now())
+        let got = super::pane::first_message_taken(&host, &r, "codex", "w:1", Utc::now(), None)
             .await
             .unwrap();
         assert!(matches!(got, super::Brief::Taken { .. }));
-        // Read once and not, then looked again.
+        // Read once and not, then asked again.
         assert!(stub.calls().iter().filter(|m| *m == "agent.wait").count() > 1);
     }
 
