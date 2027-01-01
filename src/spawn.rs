@@ -692,6 +692,10 @@ async fn run_spawn(
             crate::lean::trust_command(&checkout, c, h, &prof.unset_env)
         );
     }
+    // T3 Code takes no arguments for its claude, so no settings of the fleet's either.
+    if claude_setup(&prof.kind) && host.cfg.mux.has_shell() {
+        crate::lean::guard::admitted(prof.env.get("PATH").map(String::as_str)).await?;
+    }
     let mut other_branch = None;
     let mut fetching = fetch_time();
     let res = match &existing {
@@ -8212,6 +8216,23 @@ profile = "devin"
     /// A spawn of profile `codex` (kind codex) with `script`; the stub's calls and the result.
     async fn codex_spawn(script: &[(&str, Vec<Value>)]) -> (Vec<(String, Value)>, SpawnResult) {
         program_spawn("codex", script).await
+    }
+
+    /// A claude whose guard cannot be found gets no tree and no pane; another program is not
+    /// asked for it.
+    #[tokio::test]
+    async fn no_claude_starts_without_its_guard() {
+        let base = crate::tmpdir::base().unwrap();
+        std::fs::create_dir_all(base.join("no-guard")).unwrap();
+        let (calls, r) = program_spawn("claude", &[]).await;
+        let e = r.error.unwrap();
+        assert!(
+            e.contains("claude is not started: the fleet's guard"),
+            "{e}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        let (calls, _) = program_spawn("codex", &[]).await;
+        assert!(calls.iter().any(|(m, _)| m == "worktree.create"));
     }
 
     /// A spawn of profile `kind` (prefix `cx-`) against the stub, `script` after the worktree.

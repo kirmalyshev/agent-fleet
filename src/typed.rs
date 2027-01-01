@@ -23,7 +23,7 @@ fn notes(data: &Path) -> PathBuf {
 
 /// The hash of `text` without its white space and its paste wrapper: a program may rewrap what
 /// was typed.
-fn mark(text: &str) -> String {
+pub(crate) fn mark(text: &str) -> String {
     let text = text.trim();
     let text = crate::tell::pasted(text).unwrap_or(text);
     let mut hash = Blake2s256::new();

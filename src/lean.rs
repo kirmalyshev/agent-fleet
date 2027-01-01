@@ -1,6 +1,8 @@
 //! The lean start of an agent program: the settings, hooks, MCP servers and flags the fleet starts
 //! it with in place of the operator's own, and which folders claude trusts.
 
+pub(crate) mod guard;
+
 use crate::program::claude_renderer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -127,9 +129,11 @@ pub(crate) fn wide_hooks(program: &str) -> serde_json::Map<String, Value> {
     hooks
 }
 
-fn fleet_hooks(config_root: &Path) -> Value {
-    let hooks = hooks("agent-fleet");
-    json!({
+fn fleet_hooks(config_root: &Path) -> Result<Value> {
+    let mut hooks = hooks("agent-fleet");
+    let guard = guard::entry(&guard::program()?);
+    hooks.insert("PreToolUse".into(), json!([guard]));
+    Ok(json!({
         "hooks": hooks,
         "statusLine": status_line(&Value::Null),
         "skipDangerousModePermissionPrompt": true,
@@ -144,7 +148,7 @@ fn fleet_hooks(config_root: &Path) -> Value {
             config_root.join("CLAUDE.md"),
         ],
         "env": { "BASH_DEFAULT_TIMEOUT_MS": "600000" },
-    })
+    }))
 }
 
 /// The folder of an agent's scratch that holds its brief.
@@ -196,21 +200,28 @@ fn user_settings(config_root: &Path) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Writes the operator's status line as it is now into the fleet's settings `file`, for a
-/// restart (#1502): claude reads the file only as it starts. The config root is the one the
-/// file's `claudeMdExcludes` was built from.
-pub(crate) fn refresh_status_line(file: &Path) -> Result<()> {
+/// Writes the guard's entry and the operator's status line as they are now into the fleet's
+/// settings `file`, for a restart (#1502): claude reads the file only as it starts. The config
+/// root is the one the file's `claudeMdExcludes` was built from. An error: the guard's entry was
+/// not written. A status line that stays the old one is only said.
+pub(crate) fn refresh_settings(file: &Path) -> Result<()> {
     let text = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
     let mut v: Value =
         serde_json::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
-    let root = v["claudeMdExcludes"][1]
+    guard::renew(&mut v, &guard::program()?);
+    let line = v["claudeMdExcludes"][1]
         .as_str()
         .and_then(|p| Path::new(p).parent())
-        .with_context(|| format!("{} names no config root", file.display()))?;
-    v["statusLine"] = status_line(&user_settings(root)?["statusLine"]);
+        .with_context(|| format!("{} names no config root", file.display()))
+        .and_then(user_settings)
+        .map(|theirs| v["statusLine"] = status_line(&theirs["statusLine"]));
     let tmp = file.with_extension("json.tmp");
     std::fs::write(&tmp, v.to_string()).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, file).with_context(|| format!("write {}", file.display()))
+    std::fs::rename(&tmp, file).with_context(|| format!("write {}", file.display()))?;
+    if let Err(e) = line {
+        eprintln!("agent-fleet host: {}: status line: {e:#}", file.display());
+    }
+    Ok(())
 }
 
 /// What a lean claude may do stays what the operator's own settings say (#1162): their
@@ -689,7 +700,7 @@ fn browser_off_args_for(
             // User settings are not read, so the fleet's own hooks ride in a flag file.
             let hooks = scratch.join("fleet-settings.json");
             let root = config.parent().unwrap_or(Path::new("/"));
-            let mut settings = fleet_hooks(root);
+            let mut settings = fleet_hooks(root)?;
             let (policy, herdr) = user_policy(root)?;
             settings.as_object_mut().unwrap().extend(policy);
             if let Some(dir) = keep.received {

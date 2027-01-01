@@ -53,6 +53,7 @@ mod said;
 mod say;
 mod unread;
 mod wait;
+mod words;
 
 /// How many recent timings of a posted event the hub keeps for its percentiles.
 const TIMINGS: usize = 1000;
@@ -729,6 +730,7 @@ impl Hub {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
+        self.refuses_close(&e)?;
         self.refuses_mark(&e)?;
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
@@ -1136,13 +1138,11 @@ impl Hub {
             }
         };
         let coordinator = self.state.coordinator() == Some(writer);
-        // Line breaks and runs of spaces are not words.
-        let spaced = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match went_to {
             Some((to, said)) if coordinator || self.state.recipient(&to) == Some(writer) => {
                 // Not the line under them: a title is not what the person wrote there.
-                let said = spaced(say::words_of(&said));
-                if words.all(|w| said.contains(&spaced(w))) {
+                let said = say::words_of(&said);
+                if words.all(|w| words::stands_in(said, w)) {
                     return Ok(());
                 }
                 Err(Reject::Conflict(format!(

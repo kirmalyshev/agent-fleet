@@ -363,6 +363,10 @@ impl super::Host {
         let program = &place(&seat.at)
             .context("the seat names no chat server")?
             .program;
+        // The chat would find no guard: before the old one is told to end.
+        if let Err(e) = crate::lean::guard::admitted(None).await {
+            return self.abort_move(seat, &format!("{e:#}")).await;
+        }
         let sock = self.cfg.mux.agents();
         {
             // No doorbell is typed between the look and the line.
@@ -1180,6 +1184,19 @@ mod tests {
         let seat = seat_at(dir.path(), At::Agreed(place()));
         seat_move::note(dir.path(), &notes).unwrap();
         *fake.info_fails.lock().unwrap() = true;
+        host.end_old(&seat, "w:1").await.unwrap();
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(seat::read(dir.path()), Read::Missing, "given up");
+    }
+
+    #[tokio::test]
+    async fn no_exit_is_typed_while_the_chat_would_find_no_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, notes) = pretend(dir.path()).await;
+        let seat = seat_at(dir.path(), At::Agreed(place()));
+        seat_move::note(dir.path(), &notes).unwrap();
+        let base = crate::tmpdir::base().unwrap();
+        std::fs::create_dir_all(base.join("no-guard")).unwrap();
         host.end_old(&seat, "w:1").await.unwrap();
         assert!(fake.prompts.lock().unwrap().is_empty());
         assert_eq!(seat::read(dir.path()), Read::Missing, "given up");

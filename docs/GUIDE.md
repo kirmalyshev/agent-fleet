@@ -1838,6 +1838,19 @@ If you wire the hooks in both files, keep each command byte-identical: Claude Co
 identical command once, but a differently spelled one (a full path) twice, and two `hook unread`s
 show each tell twice.
 
+These lines are for a claude that you start. One that the fleet starts has its hooks from the fleet,
+a worker, a lead and the coordinator, also in its T3 Code chat, but no other agent in T3 Code. Its `hook bash`
+names agent-fleet by its full path and, where that is gone, takes the one on the PATH. With neither
+there, or when the guard ends badly or takes over 20 seconds, the command is refused with words that
+say why. So:
+
+- Such a claude is not started, restarted or handed a task while agent-fleet is at neither place.
+- While you update agent-fleet, a command waits up to 5 seconds for it. `self-update` does not take
+  a build whose guard fails on a harmless command.
+- When it stays away, the host tells the agent's lead once, or you by a card, and `doctor` says it as
+  `guard`. Install agent-fleet again. An agent whose path changed gets the new one with
+  `agent-fleet restart <agent>`.
+
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
   kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`), a
   `herdr pane send-text|send-keys|run` or `herdr agent prompt|send-keys` into another agent's
@@ -3494,6 +3507,15 @@ yes does not wait for it.
 
 Agents write links: a goal and a task can carry up to 20, with `agent-fleet goal link <goal> <url>`
 and `task link <task> <url>`; `--source` marks where the work came from, `--remove` takes one away.
+
+### Ending a goal by telling the coordinator
+
+Tell the coordinator clearly that a goal is reached, or to give it up: in its pane, from the board,
+or in an answer on a card. It ends the goal with `agent-fleet goal end <goal> --reached|--given-up
+--said "<your words>"`. The hub takes only whole sentences or lines that you wrote in the last 7
+days, since the goal was made or last reopened; one word, such as "yes", is no order, and two words
+count only when they are all you wrote at once. A question keeps its question mark. Only you open it again,
+with **Reopen** on the goal's page.
 
 ### The order of projects
 
