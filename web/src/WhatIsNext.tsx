@@ -1,11 +1,10 @@
 import {useState} from 'react';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {VStack} from '@astryxdesign/core/Layout';
-import {Link} from '@astryxdesign/core/Link';
 import {Text} from '@astryxdesign/core/Text';
-import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {freeAgents, nextPieces, noNewAgent, type AtRest} from './atRest.ts';
 import type {Board} from './board.ts';
+import {ExtLink} from './ExtLink.tsx';
 import {opened} from './opened.ts';
 
 const KEY = 'agents next';
@@ -37,7 +36,7 @@ export function WhatIsNext({rest, state}: {rest: AtRest; state: Board['state']})
           {next.map((p, i) => (
             <span key={p.name}>
               {i > 0 && ', '}
-              {p.url ? <Link href={p.url} target="_blank" hasUnderline>{p.name}<VisuallyHidden> (opens in new tab)</VisuallyHidden></Link> : p.name}
+              {p.url ? <ExtLink href={p.url}>{p.name}</ExtLink> : p.name}
               {` \u201c${p.title}\u201d`}
             </span>
           ))}
