@@ -1,15 +1,16 @@
 //! #1361: the built `agent-fleet coordinator tick` records that it ran only when it completes.
 
+mod common;
+
 use std::path::Path;
-use std::process::Command;
 
 /// A tick against a hub nobody listens on: it reads the local replica, or fails without one.
 fn tick(t: &Path, args: &[&str]) -> bool {
-    Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    common::agent_fleet()
         .args(["coordinator", "tick", "--hub", "http://127.0.0.1:1"])
         .args(args)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", common::closed_path())
         .env("HOME", t)
         .env("AGENT_FLEET_HOME", t.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))

@@ -4,11 +4,10 @@
 
 mod common;
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use common::{ClosedHome, HubSocket, Watch, write_script};
 
-const BIN: &str = env!("CARGO_BIN_EXE_agent-fleet");
 const GH: &str = r#"#!/bin/sh
 case "$*" in
   "pr list "*) echo '[
@@ -28,9 +27,9 @@ fn a_refused_tick_by_hand_fails_by_name_and_did_not_complete() {
         std::fs::create_dir(t.join(sub)).unwrap();
     }
     let command = |data: &str| {
-        let mut c = Command::new(BIN);
+        let mut c = common::agent_fleet();
         c.env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("PATH", common::closed_path())
             .closed_home(t)
             .env("AGENT_FLEET_HOME", t.join(data))
             .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))

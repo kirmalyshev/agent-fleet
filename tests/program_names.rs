@@ -134,3 +134,33 @@ fn a_name_is_counted_in_product_code_alone() {
         assert_eq!(count(none), 0, "{none}");
     }
 }
+
+/// A test that runs the built program could start a real agent from the machine's own `PATH`, on
+/// the account of whoever runs the tests. `tests/common` starts it with a closed one.
+#[test]
+fn the_built_program_is_started_on_a_closed_path_alone() {
+    let mut files = BTreeMap::new();
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    sources(&tests, "", &mut files);
+    let built = concat!("CARGO_BIN_EXE", "_agent-fleet");
+    let open = [
+        format!("Command::new(env!(\"{built}\"))"),
+        "Command::new(BIN)".into(),
+        concat!("var_os(\"", "PATH\")").into(),
+        concat!("var(\"", "PATH\")").into(),
+        concat!("\"PATH\", \"", "/usr/bin").into(),
+    ];
+    let runs = |text: &str| text.contains(built) || text.contains("common::agent_fleet()");
+    for (file, text) in &files {
+        if !runs(text) || file.starts_with("common") || file == "program_names" {
+            continue;
+        }
+        for way in &open {
+            assert!(
+                !text.contains(way.as_str()),
+                "tests/{file}: `{way}`: start the program by `common::agent_fleet()`, and give a \
+                 PATH by `common::path_without_agents` or `common::closed_path`"
+            );
+        }
+    }
+}

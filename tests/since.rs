@@ -35,9 +35,9 @@ impl Machine {
 
     /// Nothing of the caller's: a HOME and a data folder of its own.
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin")
+            .env("PATH", common::closed_path())
             .env("HOME", self.at("h"))
             .env("AGENT_FLEET_CONFIG_DIR", self.at("cfg"))
             .env("AGENT_FLEET_HOME", self.at("data"))

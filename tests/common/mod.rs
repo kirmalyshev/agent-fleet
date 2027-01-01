@@ -25,36 +25,69 @@ impl ClosedHome for Command {
     }
 }
 
-/// A `PATH` of `bin`, where a test keeps its stand-ins, and links to the few tools of the system
-/// named here: an agent program may be installed beside them, and no test may start a real one.
-#[allow(dead_code)] // Not every test binary starts an agent.
-pub fn path_without_agents(bin: &Path) -> std::ffi::OsString {
-    const TOOLS: [&str; 16] = [
-        "basename", "cat", "dirname", "env", "git", "grep", "head", "hostname", "ls", "mkdir",
-        "ps", "rm", "sed", "sh", "sleep", "uname",
-    ];
-    let tools = bin.join("tools");
-    if !tools.is_dir() {
+/// The built program, with nothing on its `PATH` but [`closed_path`].
+#[allow(dead_code)] // Not every test binary runs the program.
+pub fn agent_fleet() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    c.env("PATH", closed_path());
+    c
+}
+
+/// The system's tools a test may find. An agent program may be installed beside them, and no
+/// test may start a real one: a stand-in comes before them by [`path_without_agents`].
+const TOOLS: &str = "awk base64 basename bash cargo cat chmod cmp cp curl cut date df diff dirname du echo env \
+    expr false find getconf git grep head hostname id kill launchctl ln loginctl ls lsof mkdir \
+    mkfifo mktemp mv nice node openssl pgrep pmset printf ps python3 readlink realpath rm \
+    rmdir rustc script sed seq setsid sh sleep sort ss stat stty sysctl systemctl systemd-run \
+    tail tee timeout tmux touch tr true uname vm_stat wc xargs xcrun";
+
+/// A `PATH` of links to [`TOOLS`] alone, in one folder for all tests of the build.
+#[allow(dead_code)] // Not every test binary runs the program.
+pub fn closed_path() -> std::ffi::OsString {
+    static MADE: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    let made = MADE.get_or_init(|| {
+        let tools = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let path = std::env::var_os("PATH").unwrap();
-        for tool in TOOLS {
-            let found = std::env::split_paths(&path).map(|d| d.join(tool));
-            if let Some(file) = found.into_iter().find(|f| f.is_file()) {
-                std::os::unix::fs::symlink(file, tools.join(tool)).unwrap();
+        for tool in TOOLS.split_whitespace() {
+            let mut found = std::env::split_paths(&path).map(|d| d.join(tool));
+            let Some(file) = found.find(|f| f.is_file()) else {
+                continue;
+            };
+            let link = tools.join(tool);
+            if link.exists() {
+                continue;
+            }
+            // One left by a tool that moved since.
+            let _ = std::fs::remove_file(&link);
+            match std::os::unix::fs::symlink(file, &link) {
+                // Another test binary made it just now.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                made => made.unwrap(),
             }
         }
-    }
-    std::env::join_paths([bin, &tools]).unwrap()
+        tools.into_os_string()
+    });
+    made.clone()
+}
+
+/// [`closed_path`] with `bin` before it, where a test keeps its stand-ins.
+#[allow(dead_code)] // Not every test binary has one.
+pub fn path_without_agents(bin: &Path) -> std::ffi::OsString {
+    let tools = closed_path();
+    std::env::join_paths([bin, Path::new(&tools)]).unwrap()
 }
 
 /// The listening socket of a hub a test starts, bound here and handed over as a restarting hub
 /// hands its own to its successor (#789). A port chosen and released before the hub binds it can
 /// be taken meanwhile, by a test running beside this one (scripts/ci-test.sh).
+#[allow(dead_code)] // Not every test binary starts a hub.
 pub struct HubSocket {
     pub addr: String,
     socket: std::net::TcpListener,
 }
 
+#[allow(dead_code)]
 impl HubSocket {
     pub fn new() -> Self {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -95,6 +128,7 @@ impl HubSocket {
 }
 
 /// Whether something answers an HTTP request at `addr`.
+#[allow(dead_code)]
 fn answers(addr: &str) -> bool {
     use std::io::{Read as _, Write as _};
     let Ok(mut c) = std::net::TcpStream::connect(addr) else {

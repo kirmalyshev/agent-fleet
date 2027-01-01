@@ -34,9 +34,9 @@ impl Machine {
 
     /// Nothing of the caller's reaches it, no address of a hub either.
     fn command(&self, home: &str) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin")
+            .env("PATH", common::closed_path())
             .env("HOME", self.at(home))
             .env("AGENT_FLEET_CONFIG_DIR", self.at(home).join("cfg"))
             .env("AGENT_FLEET_HOME", self.at(home).join("data"))

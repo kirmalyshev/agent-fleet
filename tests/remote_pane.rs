@@ -45,8 +45,7 @@ PATH='REAL':$PATH exec tmux "$@"
 
 /// The folder of the machine's own `tmux`.
 fn real_tmux() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find(|d| d.join("tmux").is_file())
+    Some(PathBuf::from(common::closed_path())).filter(|d| d.join("tmux").is_file())
 }
 
 /// The far host's line to the hub.
@@ -141,12 +140,9 @@ impl Fleet {
 
     fn env(&self, who: &str) -> Vec<(&'static str, String)> {
         let at = |p: &str| self.path(p).display().to_string();
-        let tmux = real_tmux().map_or_else(String::new, |d| format!(":{}", d.display()));
+        let path = common::path_without_agents(&self.path("shim"));
         vec![
-            (
-                "PATH",
-                format!("{}:/usr/local/bin:/usr/bin:/bin{tmux}", at("shim")),
-            ),
+            ("PATH", path.into_string().unwrap()),
             ("SHELL", "/bin/bash".into()),
             ("TERM", "xterm".into()),
             ("LANG", "C.UTF-8".into()),
@@ -158,7 +154,7 @@ impl Fleet {
     }
 
     fn command(&self, who: &str) -> Command {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = common::agent_fleet();
         cmd.env_clear()
             .envs(self.env(who))
             .current_dir(self.dir.path())

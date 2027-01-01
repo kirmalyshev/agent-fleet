@@ -23,6 +23,7 @@ const DEV: &str = "#!/bin/sh\ncase $1 in\n  clean) ;;\nesac\n";
 fn run(t: &Path, program: &str, args: &[&str]) -> String {
     let out = Command::new(program)
         .args(args)
+        .env("PATH", common::closed_path())
         .current_dir(t.join("co"))
         .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))
         .env("AGENT_FLEET_HOME", t.join("data"))

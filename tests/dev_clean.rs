@@ -210,7 +210,7 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         ),
     );
     let run_in = |dir: &Path, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        let out = common::agent_fleet()
             .args(["--hub", "http://127.0.0.1:1", "--host-name", "h"])
             .args(args)
             .current_dir(dir)
@@ -350,7 +350,7 @@ fn clean_merged(t: &Path, a: &Path, branch: &str, tip: &str) -> impl Fn(&Path, &
     std::fs::write(home.join("replica.db"), "").unwrap();
     let claims = t.join("claims");
     move |dir: &Path, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        let out = common::agent_fleet()
             .args(["--hub", "http://127.0.0.1:1", "--host-name", "h"])
             .args(args)
             .current_dir(dir)

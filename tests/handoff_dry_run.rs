@@ -41,9 +41,9 @@ struct Fleet {
 }
 
 fn program(home: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    let mut c = common::agent_fleet();
     c.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", common::closed_path())
         .env("HOME", home)
         .env("AGENT_FLEET_HOME", home.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", home.join("cfg"));

@@ -6,7 +6,6 @@
 mod common;
 
 use std::path::Path;
-use std::process::Command;
 
 const GH: &str = r#"#!/bin/sh
 [ -e "$HOME/broken" ] && { echo 'gh: not logged in' >&2; exit 1; }
@@ -26,11 +25,11 @@ fn tick(t: &Path) -> String {
 }
 
 fn tick_with(t: &Path, more: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = common::agent_fleet()
         .args(["coordinator", "tick", "--hub", "http://127.0.0.1:1"])
         .args(more)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PATH", common::closed_path())
         .env("HOME", t)
         .env("AGENT_FLEET_HOME", t.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))

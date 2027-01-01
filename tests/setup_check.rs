@@ -25,7 +25,7 @@ fn a_new_machine_is_told_what_to_fix_and_nothing_is_written() {
         &bin.join("claude"),
         "#!/bin/sh\necho '{\"loggedIn\": false, \"email\": \"a@example.com\"}'\nexit 1\n",
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = common::agent_fleet()
         .args(["setup", "--check"])
         .env_clear()
         .env("PATH", &bin)
@@ -56,7 +56,7 @@ fn a_new_machine_is_told_what_to_fix_and_nothing_is_written() {
 fn the_guide_is_printed_with_no_settings_hub_or_terminal() {
     let t = tempfile::tempdir().unwrap();
     let setup = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        common::agent_fleet()
             .arg("setup")
             .args(args)
             .env_clear()
@@ -93,7 +93,7 @@ fn the_guide_is_printed_with_no_settings_hub_or_terminal() {
 fn a_merge_mode_is_offered_and_an_unknown_one_changes_nothing() {
     let t = tempfile::tempdir().unwrap();
     let setup = |arg: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        let out = common::agent_fleet()
             .arg("setup")
             .args(arg)
             .env_clear()
@@ -135,7 +135,7 @@ fn services_with_no_user_manager_are_refused_with_the_way_out_and_nothing_change
         common::write_script(&bin.join(name), "#!/bin/sh\nexit 0\n");
     }
     common::write_script(&bin.join("systemctl"), "#!/bin/sh\nexit 1\n");
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = common::agent_fleet()
         .args(["setup", "--service", "--agreed", "services"])
         .env_clear()
         .env("PATH", &bin)
@@ -179,7 +179,7 @@ fn services_for_a_fleet_that_already_runs_are_refused_and_nothing_changes() {
     let units = t.path().join(".config/systemd/user");
     std::fs::create_dir_all(&units).unwrap();
     std::fs::write(units.join("agent-fleet-hub.service"), "by hand\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = common::agent_fleet()
         .args(["setup", "--service", "--agreed", "services"])
         .env_clear()
         .env("PATH", &bin)
@@ -359,7 +359,7 @@ fn both_words_for_the_coordinators_place_stop_setup_before_anything() {
     for name in ["git", "gh", "herdr", "lsof", "claude"] {
         common::write_script(&bin.join(name), "#!/bin/sh\nexit 0\n");
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = common::agent_fleet()
         .args(["setup", "--agreed", "coordinator-in-t3code"])
         .args(["--agreed", "coordinator-in-herdr"])
         .env_clear()

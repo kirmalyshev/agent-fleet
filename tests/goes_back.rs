@@ -2,8 +2,9 @@
 //! runs where no agent sits: on GitHub, where it never skips, so a green run there means it ran.
 //! Elsewhere it passes without running.
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
 
 /// What an agent of a fleet, or of a terminal of one, has in its environment.
 const MARKS: [&str; 4] = [
@@ -34,10 +35,10 @@ fn apply_in_a_runner_takes_the_keys_out_and_keeps_the_old_file() {
     std::fs::write(&file, before).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let run = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        let out = common::agent_fleet()
             .args(["prepare-downgrade", "--apply"])
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", common::closed_path())
             .env("HOME", dir.path())
             .env("AGENT_FLEET_HOME", dir.path().join("data"))
             .env("AGENT_FLEET_CONFIG_DIR", &cfg)
