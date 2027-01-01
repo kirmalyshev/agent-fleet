@@ -718,7 +718,8 @@ export function PaneTerm({agent, life, token, remote, split, about, below, isPho
       )}
       {isShowingHistory && noneAbove && (
         <Text type="supporting" role="status" data-none-above="">
-          Nothing is kept above this screen. A program that draws the whole screen itself, as Claude Code’s fullscreen renderer does, keeps its earlier text to itself.
+          {/* Read stays open, and a young pane has nothing above either: there, one line. */}
+          Nothing is kept above this screen.{!isRead && ' A program that draws the whole screen itself, as Claude Code’s fullscreen renderer does, keeps its earlier text to itself.'}
         </Text>
       )}
       {files.some(f => f.phase !== 'failed') && <Tiles files={files.filter(f => f.phase !== 'failed')} onRemove={discard} />}

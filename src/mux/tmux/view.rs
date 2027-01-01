@@ -25,7 +25,7 @@ const WATCHED: &str = r#"exec 3<&0
 const OPT_FIT: &str = "@fleet_fit";
 
 /// The pane's occupant and state, one line. The name is last: only it may hold a tab.
-const ROW_FMT: &str = "#{pane_id}|~|#{pid}|~|#{pane_pid}|~|#{pane_dead}|~|#{@fleet}|~|#{pane_in_mode}|~|#{pane_synchronized}|~|#{pane_width}|~|#{pane_height}|~|#{window_width}|~|#{window_height}|~|#{window_id}|~|#{@fleet_name}";
+const ROW_FMT: &str = "#{pane_id}|~|#{pid}|~|#{pane_pid}|~|#{pane_dead}|~|#{@fleet}|~|#{pane_in_mode}|~|#{pane_synchronized}|~|#{pane_width}|~|#{pane_height}|~|#{window_width}|~|#{window_height}|~|#{window_id}|~|#{alternate_on}|~|#{@fleet_name}";
 
 /// What the first frame needs besides the screen itself.
 const SCREEN_FMT: &str = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{alternate_on} #{scroll_region_upper} #{scroll_region_lower}";
@@ -68,13 +68,15 @@ struct Row {
     pane: (u16, u16),
     window: (u16, u16),
     window_id: String,
+    /// On the alternate screen.
+    alternate: bool,
     name: String,
 }
 
 impl Row {
     fn parse(line: &str) -> Option<(&str, Row)> {
-        let f: Vec<&str> = line.splitn(13, super::SEP).collect();
-        if f.len() < 13 {
+        let f: Vec<&str> = line.splitn(14, super::SEP).collect();
+        if f.len() < 14 {
             return None;
         }
         let row = Row {
@@ -87,7 +89,8 @@ impl Row {
             pane: (f[7].parse().ok()?, f[8].parse().ok()?),
             window: (f[9].parse().ok()?, f[10].parse().ok()?),
             window_id: f[11].into(),
-            name: f[12].into(),
+            alternate: f[12] == "1",
+            name: f[13].into(),
         };
         Some((f[0], row))
     }
@@ -468,11 +471,8 @@ impl View {
     /// screen tmux keeps nothing of it there (#3253), and what stands above is from before it, so
     /// that is left out.
     pub(crate) async fn history(&self, lines: u32) -> Result<(String, bool), String> {
-        self.row().await?;
-        let could_not = |_| "tmux could not read the pane".to_string();
-        let on = ["display-message", "-p", "-t", &self.pane, "#{alternate_on}"];
-        let alternate = self.tmux.run(&on).await.map_err(could_not)?.trim() == "1";
-        // `-S 0` is the screen's first row.
+        let alternate = self.row().await?.alternate;
+        // `-S -0` is the screen's first row.
         let from = format!("-{}", if alternate { 0 } else { lines });
         let args = [
             "-u",
@@ -484,8 +484,10 @@ impl View {
             "-t",
             &self.pane,
         ];
-        let text = self.tmux.run(&args).await.map_err(could_not)?;
-        Ok((text.trim_end_matches('\n').into(), alternate))
+        match self.tmux.run(&args).await {
+            Ok(text) => Ok((text.trim_end_matches('\n').into(), alternate)),
+            Err(_) => Err("tmux could not read the pane".into()),
+        }
     }
 }
 

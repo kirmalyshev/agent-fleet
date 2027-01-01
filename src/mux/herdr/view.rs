@@ -65,6 +65,9 @@ pub(crate) struct View {
     /// Scrolled back in herdr when last asked, with each size. Its clones share it: one view's
     /// check, another task's writes.
     back: Arc<AtomicBool>,
+    /// herdr kept no row above the screen when last asked, with `back`: a history reads it, and
+    /// so waits for no call of its own (#3253, #2879).
+    none_above: Arc<AtomicBool>,
     /// herdr's id of the pane's terminal as first seen, shared the same way: a herdr that
     /// restarted may give the pane's name to another program (#2879).
     terminal: Arc<OnceLock<String>>,
@@ -98,6 +101,7 @@ impl View {
             session: session.into(),
             pane: pane.into(),
             back: Arc::default(),
+            none_above: Arc::default(),
             terminal: Arc::default(),
         }
     }
@@ -164,6 +168,8 @@ impl View {
         if let Some(n) = got["pane"]["scroll"]["offset_from_bottom"].as_u64() {
             self.back.store(n > 0, Ordering::Relaxed);
         }
+        let above = got["pane"]["scroll"]["max_offset_from_bottom"].as_u64();
+        self.none_above.store(above == Some(0), Ordering::Relaxed);
     }
 
     pub(crate) fn scrolled_back(&self) -> bool {
@@ -268,14 +274,12 @@ impl View {
             "pane_id": self.pane, "source": "recent", "lines": lines,
             "format": "ansi", "strip_ansi": false,
         });
-        let Ok(read) = herdr_call(&self.mux, "pane.read", params).await else {
-            return Err("herdr could not read the pane".into());
-        };
-        let text = read["read"]["text"].as_str().unwrap_or_default().into();
-        let params = json!({ "pane_id": self.pane });
-        let got = herdr_call(&self.mux, "pane.get", params).await;
-        let above = got.ok();
-        let above = above.and_then(|v| v["pane"]["scroll"]["max_offset_from_bottom"].as_u64());
-        Ok((text, above == Some(0)))
+        match herdr_call(&self.mux, "pane.read", params).await {
+            Ok(v) => Ok((
+                v["read"]["text"].as_str().unwrap_or_default().into(),
+                self.none_above.load(Ordering::Relaxed),
+            )),
+            Err(_) => Err("herdr could not read the pane".into()),
+        }
     }
 }

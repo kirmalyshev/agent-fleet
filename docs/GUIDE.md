@@ -2482,7 +2482,7 @@ herdr says only that no row is above, which is also so for a pane that has print
 screen. Scroll such a program in its own terminal.
 
 Which renderer a Claude Code uses follows its own rules: its environment variables, its `tui`
-setting, and else when you first used it. A spawned claude and the coordinator do not read your user
+setting, and else its own default, which depends on your setup. A spawned claude and the coordinator do not read your user
 settings, so your `tui` setting there does not reach them; it reaches one you started yourself and
 then adopted.
 

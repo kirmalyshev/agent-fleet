@@ -26,7 +26,8 @@ const frame = (cols: number, rows: number) => {
 
 /** Panes, on the coordinator, with one live pane of 223 × 30, whose size the buttons change as the hub does. A Fit gives it
  * fewer columns and more rows, where xterm shifts the screen. */
-async function live(page: Page) {
+/** `first`: what the hub says of itself before its first screen. */
+async function live(page: Page, first: string[] = []) {
   const pane = {said: [] as unknown[], send: (_: string) => {}, close: () => {}, noneAbove: false};
   await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
     pane.send = message => socket.send(message);
@@ -39,6 +40,7 @@ async function live(page: Page) {
       socket.send(JSON.stringify({type: 'fit', on: input.type === 'fit'}));
       socket.send(input.type === 'fit' ? frame(input.cols, input.rows) : frame(223, 30));
     });
+    for (const type of first) socket.send(JSON.stringify({type}));
     socket.send(frame(223, 30));
   });
   // The route reaches only a page loaded after it, so the test starts on another tab.
@@ -153,6 +155,22 @@ test('History of a pane that keeps nothing above its screen says so (#3253)', ()
     await page.getByRole('button', {name: 'Jump to live'}).click();
     await said.waitFor({state: 'detached'});
   }));
+
+test('on a phone Read says it in one line, and History under Screen in full (#3253)', () =>
+  hub.open('#tab=kanban&token=good', PHONE, async page => {
+    const pane = await live(page, ['answers', 'composes']);
+    pane.noneAbove = true;
+    const said = page.locator('[data-none-above]');
+    await said.waitFor();
+    assert.equal(await said.textContent(), 'Nothing is kept above this screen.');
+    await page.getByText('Screen', {exact: true}).click();
+    await said.waitFor({state: 'detached'});
+    // A phone's Screen has no button for it: a finger dragged down at the top reads back.
+    await drag(page, page.locator('[data-pane]'), 200);
+    await said.waitFor();
+    assert.match((await said.textContent())!, /fullscreen renderer/);
+    // Chrome says so of a drag that is synthesized while it scrolls.
+  }, /cancel a touchmove/));
 
 test('on a phone a finger drag scrolls History', () =>
   hub.open('#tab=kanban&token=good', {...PHONE, viewport: {width: 390, height: 500}}, async page => {

@@ -917,20 +917,49 @@ async fn a_prompt_that_comes_up_during_the_paste_gets_no_enter() {
 }
 
 /// #3253: herdr keeps nothing above the screen of a program that draws on the alternate screen, so
-/// what is read back is the screen again. The page is told, to say why.
+/// what is read back is the screen again. The page is told, to say why. The word comes with the
+/// look at the pane each second, which a history reads and does not make.
 #[tokio::test]
 async fn a_history_with_nothing_above_the_screen_says_so() {
     let rig = rig().await;
+    rig.mux.lock().unwrap().above = Some(0);
     let mut socket = rig.pane(LEAD).await;
+    say(&mut socket, json!({"type": "history"})).await;
+    assert_eq!(said(&mut socket).await["none_above"], true);
     for (above, told) in [
-        (Some(0), json!(true)),
         (Some(40), Value::Null),
+        (Some(0), json!(true)),
         (None, Value::Null),
     ] {
         rig.mux.lock().unwrap().above = above;
-        say(&mut socket, json!({"type": "history"})).await;
-        assert_eq!(said(&mut socket).await["none_above"], told, "{above:?}");
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            say(&mut socket, json!({"type": "history"})).await;
+            if said(&mut socket).await["none_above"] == told {
+                break;
+            }
+            assert!(Instant::now() < until, "{above:?} was never told");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
+}
+
+/// #3253, #2879: a phone asks for a history every 2 s in the task that types. It asks herdr for
+/// the text alone: a `pane.get` that hangs delays and fails none.
+#[tokio::test]
+async fn a_history_waits_for_no_pane_get() {
+    let rig = rig().await;
+    rig.mux.lock().unwrap().above = Some(0);
+    let mut socket = rig.pane(LEAD).await;
+    rig.mux.lock().unwrap().hangs = Some("pane.get");
+    let asked = Instant::now();
+    say(&mut socket, json!({"type": "history"})).await;
+    let history = said(&mut socket).await;
+    assert_eq!(history["text"], "older\nlines");
+    assert_eq!(history["none_above"], true, "as last seen");
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    rig.mux.lock().unwrap().hangs = None;
 }
 
 /// A phone's Read asks for less than the whole history.
