@@ -15,7 +15,7 @@ use super::{LIST, List, load, rank, save};
 use crate::comeback::{Verdict, Way};
 use crate::context_snapshot::SessionSeen;
 use crate::event::{
-    AskRaised, AskWithdrawn, BlockerRaised, Envelope, Known, Level, MsgSent, TaskAssigned,
+    AskRaised, AskWithdrawn, BlockerRaised, Envelope, Known, Level, MsgSent, TaskAssigned, TellKind,
 };
 use crate::heavy::Measure;
 use crate::host::delivery::dead_letter_id;
@@ -25,7 +25,7 @@ use crate::mux::herdr_call;
 use crate::platform::Proc;
 use crate::returns::{Entry, STARTING_AT_MOST, State as Return};
 use crate::starts::{Read, Record, Source};
-use crate::state::{AskState, State};
+use crate::state::{AskState, Msg, State, Unread};
 
 /// How long a start that typed nothing waits for its next try.
 const AGAIN_AFTER: TimeDelta = TimeDelta::minutes(5);
@@ -594,18 +594,17 @@ impl Host {
     }
 
     /// Coming back is no turn. One message, only to an agent with an open task that waits on
-    /// no question or blocker, and none where unread tells are still to ring: they ring it.
+    /// no question or blocker, and none where unread tells are still to ring: they ring it. A
+    /// host's status line does not, so it holds no message back. A kind of its own, as a host's
+    /// `INFO` never rings.
     async fn comeback_turn(&self, list: &List, agent: &str, tasks: &[String]) -> bool {
         let Ok(state) = self.view().map(|v| v.state.clone()) else {
             return false;
         };
         let to_me = |to: &str| state.recipient(to).is_some_and(|r| r == agent);
-        if state.msgs().values().any(|m| to_me(&m.to))
-            || state
-                .unread()
-                .values()
-                .any(|u| u.rings < u.msg.max_rings() && to_me(&u.msg.to))
-        {
+        let first = |m: &Msg| to_me(&m.to) && (!m.silent() || m.rings_at_rest());
+        let again = |u: &Unread| to_me(&u.msg.to) && !u.msg.silent() && u.rings < u.msg.max_rings();
+        if state.msgs().values().any(|m| first(m)) || state.unread().values().any(again) {
             return true;
         }
         let asked = |task: &String| {
@@ -641,7 +640,7 @@ impl Host {
         }
         let body = Known::MsgSent(MsgSent {
             to: agent.to_string(),
-            kind: "INFO".into(),
+            kind: TellKind::Back.wire().into(),
             reference: crate::agent_id::short(agent).into(),
             text: format!(
                 "you were brought back after a crash. Your open task: {}. What you ran in the \

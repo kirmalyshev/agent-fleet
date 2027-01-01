@@ -155,7 +155,8 @@ impl Msg {
     pub fn max_rings(&self) -> u32 {
         // A HELD is news once: the same wait re-rung is noise a person, not the recipient,
         // is the one to clear, and idle.rs re-sends nothing of the same text either (#456).
-        if self.kind == "HELD" {
+        // A BACK is one turn after a crash: whatever rings later wakes the agent as well.
+        if ["HELD", "BACK"].contains(&self.kind.as_str()) {
             1
         } else if DIGEST_CALM_KINDS.contains(&self.kind.as_str()) {
             2
@@ -1043,7 +1044,8 @@ impl State {
 
     /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
     /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
-    /// digest), a card for the person (CARD, #2173), a machine about to freeze (HIGH-LOAD, #2367), a human's tell, which is rare and must not sit
+    /// digest), a card for the person (CARD, #2173), a machine about to freeze (HIGH-LOAD, #2367), the turn of a
+    /// coordinator brought back after a crash (BACK, #2548), a human's tell, which is rare and must not sit
     /// unseen, the task a person gave through their chat (#2722), who waits for it to start, and
     /// the result of that task ([`State::ends_a_chats_wait`], #2951).
     pub fn digest_bypass(&self, from: &str, kind: &str, reference: &str) -> bool {
@@ -1055,6 +1057,7 @@ impl State {
             "CHECKS",
             "CARD",
             "HIGH-LOAD",
+            "BACK",
         ]
         .contains(&kind)
             || from.starts_with("human:")
@@ -3991,6 +3994,19 @@ mod tests {
         s.mail.insert(id, crate::tell::Mail::sent(m));
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120), &|_| false);
         assert!(plan.held.contains("h2"), "{plan:?}");
+    }
+
+    /// #2548: a coordinator brought back after a crash does not wait for its digest to go on.
+    #[test]
+    fn the_turn_of_a_coordinator_that_is_back_is_in_no_digest() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        for (id, kind) in [("b", "BACK"), ("t", "TICK")] {
+            let (id, m) = relay(id, "host:h", kind, "x", now - chrono::Duration::minutes(1));
+            s.mail.insert(id, crate::tell::Mail::sent(m));
+        }
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(300), &|_| false);
+        assert_eq!(plan.held, BTreeSet::from(["t".to_string()]));
     }
 
     /// #803: an agent under a domain lead reports to it; the root keeps a BLOCKED, and an
