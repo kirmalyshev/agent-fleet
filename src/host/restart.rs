@@ -10,7 +10,7 @@ use super::*;
 use crate::fleet_config::{Profile, host_profile, no_checkout};
 use crate::lean::{mcp_with, pane_config};
 use crate::program::Program;
-use crate::program::start::{BeforeBrief, before_brief, claude_setup};
+use crate::program::start::{BeforeBrief, before_brief, claude_setup, says_late};
 use crate::restart::{IDLE_BOUND_MIN, Move, Phase};
 use crate::right::Stage;
 
@@ -24,6 +24,8 @@ struct Waits {
     exit: Duration,
     shell: Duration,
     proof: Duration,
+    /// For herdr to name the session of a program that shows its own resume and its prompt.
+    named: Duration,
     poll: Duration,
 }
 
@@ -36,6 +38,7 @@ const WAITS: Waits = Waits {
     exit: ms(300, 5 * 60_000),
     shell: ms(100, 5 * 60_000),
     proof: ms(300, 3 * 60_000),
+    named: ms(30, 10_000),
     poll: ms(5, 1_000),
 };
 
@@ -50,6 +53,9 @@ struct Run {
     /// The command that brings the agent back by hand, once something was typed.
     #[serde(default)]
     recover: String,
+    /// Who named the session it came back in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<Named>,
     /// The host's own, to put a bare program right: no request and no result of it (#2215).
     #[serde(default)]
     right: bool,
@@ -69,6 +75,25 @@ pub(crate) struct Runs {
     unnamed: HashSet<String>,
     /// The panes a start from a record is under way in ([`right::Outcome`]).
     starting: HashSet<String>,
+}
+
+/// Who says which session the program came back in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Named {
+    Herdr,
+    /// The arguments it runs with.
+    Arguments,
+}
+
+impl Run {
+    /// Why it failed, with the way back where there is one.
+    fn failure(&self, why: &str) -> String {
+        match self.recover.is_empty() {
+            true => why.to_string(),
+            false => format!("{why}. Recover it with: {}", self.recover),
+        }
+    }
 }
 
 impl Runs {
@@ -256,6 +281,7 @@ impl Host {
                     pane: pane.unwrap_or_default(),
                     phase,
                     recover: String::new(),
+                    proof: None,
                     right: false,
                 };
                 r.runs.insert(id.clone(), run);
@@ -294,6 +320,10 @@ impl Host {
     /// The last move of a run, what follows from it, and its answer.
     async fn restart_end(self: &Arc<Self>, id: &str, m: Move) {
         let failed = matches!(m, Move::Fail(_));
+        let m = match m {
+            Move::Fail(why) => Move::Fail(self.way_back(id, why).await),
+            m => m,
+        };
         let run = {
             // No doorbell between releasing the pane and taking a lost agent down.
             let _typing = self.typing.lock().await;
@@ -322,10 +352,7 @@ impl Host {
                 .at_shell_leads(&run.agent)
                 .into_iter()
                 .map(|to| {
-                    let text = format!(
-                        "restart of {name} failed: {why}. Recover it with: {}",
-                        run.recover
-                    );
+                    let text = format!("restart of {name} failed: {}", run.failure(why));
                     (to, "BLOCKED", text)
                 })
                 .collect(),
@@ -353,6 +380,27 @@ impl Host {
         }
     }
 
+    /// `why`, and the run's command to recover kept only where the pane's shell stands alone: it
+    /// begins with a line for a shell, which a program there would take as its prompt.
+    async fn way_back(&self, id: &str, why: String) -> String {
+        let run = self.restarts.lock().unwrap().runs.get(id).cloned();
+        let Some(run) = run.filter(|r| !r.recover.is_empty()) else {
+            return why;
+        };
+        let (mux, pane) = (&self.cfg.mux, &run.pane);
+        if program_missing(mux, pane).await {
+            return why;
+        }
+        let there = match crate::pane_shell::shell_alone(mux, pane).await {
+            Some(false) => "a program runs in",
+            _ => "it cannot be told whether a program runs in",
+        };
+        if let Some(run) = self.restarts.lock().unwrap().runs.get_mut(id) {
+            run.recover = String::new();
+        }
+        format!("{why}; {there} {pane}: look there, and type no command into it")
+    }
+
     /// Writes a finished run's result; kept, and tried again next tick, until it is written.
     async fn restart_answer(&self, id: &str) {
         let run = self.restarts.lock().unwrap().runs.get(id).cloned();
@@ -364,15 +412,19 @@ impl Host {
         let (outcome, text) = match &run.phase {
             Phase::Restarted => (
                 RestartOutcome::Restarted,
-                format!("{name} restarted in {} with its session", run.pane),
+                match run.proof {
+                    Some(Named::Arguments) => format!(
+                        "{name} restarted in {} with its session, read from the program's own \
+                         arguments: herdr has not named it yet",
+                        run.pane
+                    ),
+                    _ => format!("{name} restarted in {} with its session", run.pane),
+                },
             ),
             Phase::Refused { why } => (RestartOutcome::Refused, format!("{name}: {why}")),
-            Phase::Failed { why } if run.recover.is_empty() => {
-                (RestartOutcome::Failed, format!("{name}: {why}"))
-            }
             Phase::Failed { why } => (
                 RestartOutcome::Failed,
-                format!("{name}: {why}. Recover it with: {}", run.recover),
+                format!("{name}: {}", run.failure(why)),
             ),
             _ => return,
         };
@@ -606,7 +658,10 @@ impl Host {
         self.restart_move(id, Move::Start);
         self.restart_start(agent, pane, &plan).await?;
         self.restart_move(id, Move::Started);
-        self.restart_prove(agent, pane, &plan).await?;
+        let named = self.restart_prove(agent, pane, &plan).await?;
+        if let Some(run) = self.restarts.lock().unwrap().runs.get_mut(id) {
+            run.proof = Some(named);
+        }
         self.program_started(agent);
         self.record_restart(agent, pane).await;
         Ok(())
@@ -723,7 +778,7 @@ impl Host {
     }
 
     /// The program in the pane was started to resume the plan's session: the proof when herdr
-    /// names no session.
+    /// names no session. The one before it has left by then.
     async fn resumes(&self, pane: &str, plan: &Plan) -> bool {
         let procs = self.restart_procs(pane, &plan.kind).await;
         procs.is_ok_and(|p| {
@@ -734,26 +789,36 @@ impl Host {
 
     /// [`Self::pane_proof`], and the fleet still has the agent up, so no role, lead, task or keep
     /// was touched.
-    async fn restart_prove(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
-        self.pane_proof(agent, pane, plan).await?;
+    async fn restart_prove(&self, agent: &str, pane: &str, plan: &Plan) -> Result<Named, Stop> {
+        let named = self.pane_proof(agent, pane, plan).await?;
         if !self
             .view()
             .is_ok_and(|v| v.state.agents.contains_key(agent))
         {
             return Err(Stop::Fail("the fleet no longer has it up".into()));
         }
-        Ok(())
+        Ok(named)
     }
 
     /// The program is back in the pane, under the agent's name, in the same session, at its
-    /// prompt or working.
-    async fn pane_proof(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
+    /// prompt or working. Where herdr named the session before, its word is waited for. Of a program
+    /// that tells it only at the next turn (`Start::says_late`) the program's own arguments are the
+    /// proof after a while, with its empty prompt line on the screen.
+    async fn pane_proof(&self, agent: &str, pane: &str, plan: &Plan) -> Result<Named, Stop> {
         let deadline = tokio::time::Instant::now() + WAITS.proof;
+        let by_herdr = plan.herdr && !says_late(&plan.kind);
+        let mut shown: Option<tokio::time::Instant> = None;
         let name = short(agent);
-        loop {
+        let named = loop {
+            // Any other look than the one below begins the time anew.
+            let since = shown.take();
             let missing = match self.restart_agent(pane).await {
                 Ok(got) => {
                     let session = got["agent_session"]["value"].as_str();
+                    let named = match session {
+                        Some(_) => Named::Herdr,
+                        None => Named::Arguments,
+                    };
                     if session.is_some_and(|s| s != plan.session) {
                         return Err(Stop::Fail(format!(
                             "it came back in another session ({})",
@@ -766,10 +831,19 @@ impl Host {
                             eprintln!("agent-fleet host: restart: name {pane} {name}: {e:#}");
                         }
                         "under its name"
-                    } else if session.is_none() && (plan.herdr || !self.resumes(pane, plan).await) {
+                    } else if session.is_none() && (by_herdr || !self.resumes(pane, plan).await) {
                         "with a session herdr reports"
+                    } else if session.is_none() && plan.herdr {
+                        if resting(&got) && self.at_empty_prompt(pane, &plan.kind).await {
+                            let first = since.unwrap_or_else(tokio::time::Instant::now);
+                            if first.elapsed() >= WAITS.named {
+                                break named;
+                            }
+                            shown = Some(first);
+                        }
+                        "with a session herdr reports, or at its prompt (a dialog?)"
                     } else if got["agent_status"] == "working" {
-                        break;
+                        break named;
                     } else {
                         let screen = crate::stuck::screen_of(self, pane).await;
                         let ready = screen.is_some_and(|s| {
@@ -777,7 +851,7 @@ impl Host {
                                 || crate::program::screen::input_box_shows(&plan.kind, &s)
                         });
                         if resting(&got) && ready {
-                            break;
+                            break named;
                         }
                         "at its prompt (a dialog?)"
                     }
@@ -788,8 +862,25 @@ impl Host {
                 return Err(Stop::Fail(format!("it did not come back {missing}")));
             }
             tokio::time::sleep(WAITS.poll).await;
-        }
-        Ok(())
+        };
+        Ok(named)
+    }
+
+    /// The program's input line is on the screen with nothing in it, and no dialog is: read as
+    /// before `/exit`.
+    async fn at_empty_prompt(&self, pane: &str, kind: &str) -> bool {
+        let params = json!({ "target": pane, "source": "visible", "format": "ansi",
+            "strip_ansi": false });
+        let got = herdr_call(&self.cfg.mux, "agent.read", params).await;
+        let Some(ansi) = got
+            .ok()
+            .and_then(|v| v["read"]["text"].as_str().map(str::to_string))
+        else {
+            return false;
+        };
+        let plain = crate::program::screen::plain(&ansi);
+        crate::program::screen::typed(kind, &ansi) == Some(false)
+            && crate::program::screen::blocking_screen(Some(kind), &plain).is_none()
     }
 }
 
@@ -969,6 +1060,14 @@ mod tests {
         /// herdr refuses `/exit`.
         exit_refused: bool,
         comes_back_as: Option<String>,
+        /// herdr names no session after a start.
+        unnamed: bool,
+        /// What a codex shows once it is started again.
+        shows: String,
+        /// herdr cannot tell a pane's processes once the program is started again.
+        no_info: bool,
+        /// What the program runs with after a start, when not what it was given.
+        runs_as: Option<Vec<String>>,
         start_ms: u64,
         prompts: Vec<String>,
         /// The lines typed into the pane's shell.
@@ -1071,7 +1170,10 @@ mod tests {
                 return "$ \n".into();
             }
             if self.kind == "codex" {
-                return "› \n\n".into();
+                return match self.starts.is_empty() {
+                    true => "› \n\n".into(),
+                    false => self.shows.clone(),
+                };
             }
             let rule = "─".repeat(20);
             format!("{rule}\n❯ {}\n{rule}\n{}\n", self.typed, self.below)
@@ -1103,11 +1205,14 @@ mod tests {
                     json!({ "agent": self.agent() })
                 }
                 "agent.read" => json!({ "read": { "text": self.screen() } }),
+                "pane.process_info" if self.no_info && !self.starts.is_empty() => {
+                    return Err("unknown_method");
+                }
                 "pane.process_info" => {
                     let mut argv = vec![self.kind.clone()];
                     match self.starts.last() {
                         _ if p["pane_id"] != "w:1" => argv.extend(self.other_args.clone()),
-                        Some(s) => argv.extend(args_of(s)),
+                        Some(s) => argv.extend(self.runs_as.clone().unwrap_or_else(|| args_of(s))),
                         None => argv.extend(self.args.iter().cloned()),
                     }
                     let procs = match self.argv && self.running {
@@ -1166,6 +1271,9 @@ mod tests {
                     self.name = p["name"].as_str().unwrap().into();
                     if let Some(s) = &self.comes_back_as {
                         self.session = Some(s.clone());
+                    }
+                    if self.unnamed {
+                        self.session = None;
                     }
                     json!({})
                 }
@@ -1319,6 +1427,10 @@ mod tests {
             exit_unanswered: false,
             exit_refused: false,
             comes_back_as: None,
+            unnamed: false,
+            shows: "› \n\n".into(),
+            runs_as: None,
+            no_info: false,
             start_ms: 0,
             prompts: Vec::new(),
             lines: Vec::new(),
@@ -2410,6 +2522,7 @@ mod tests {
             pane: "w:1".into(),
             phase: Phase::AtShell,
             recover: String::new(),
+            proof: None,
             right: true,
         };
         f.host
@@ -2547,6 +2660,7 @@ mod tests {
                 pane: "w:1".into(),
                 phase: Phase::Waiting,
                 recover: String::new(),
+                proof: None,
                 right: true,
             };
             f.host.restarts.lock().unwrap().runs.insert(id, run);
@@ -3446,11 +3560,110 @@ mod tests {
             assert!(r.text.contains(why), "{why}: {}", r.text);
             let told = f.told("BLOCKED");
             assert_eq!(told.len(), 1, "{why}: {told:?}");
-            assert!(told[0].text.contains("--kind claude"), "{}", told[0].text);
+            // Only an empty pane takes the command.
             let start = "herdr agent start a --kind claude --pane w:1 -- --resume s1";
-            assert!(told[0].text.contains(start), "{why}: {}", told[0].text);
+            let empty = why == "did not start";
+            assert_eq!(told[0].text.contains(start), empty, "{}", told[0].text);
             assert_eq!(f.downs(), downs, "{why}");
             assert!(!f.host.restart_holds("w:1"));
+        }
+    }
+
+    /// #3292: herdr hears of a resumed codex only after its next turn.
+    #[tokio::test]
+    async fn a_codex_back_with_its_own_resume_at_its_prompt_needs_no_word_of_herdr() {
+        type Change = fn(&mut Fake);
+        let cases: [(Change, Option<&str>); 7] = [
+            (|_| {}, None),
+            (
+                |f| f.runs_as = Some(Vec::new()),
+                Some("a session herdr reports"),
+            ),
+            (|f| f.shows = "starting\n".into(), Some("a dialog?")),
+            (|f| f.shows = "› half a line\n\n".into(), Some("a dialog?")),
+            (
+                |f| f.shows = crate::spawn::tests::HOOKS_DIALOG.into(),
+                Some("a dialog?"),
+            ),
+            (
+                |f| f.runs_as = Some(vec!["resume".into(), "s2".into()]),
+                Some("a session herdr reports"),
+            ),
+            (
+                |f| {
+                    f.unnamed = false;
+                    f.comes_back_as = Some("s2".into());
+                },
+                Some("another session"),
+            ),
+        ];
+        let codex = |f: &mut Fake| {
+            f.kind = "codex".into();
+            f.args = vec!["--model".into(), "x".into()];
+            f.unnamed = true;
+        };
+        crate::program::codex_stand_in(None);
+        let check = async |f: Fx, why: Option<&str>| {
+            let r = f.restart().await;
+            let Some(why) = why else {
+                assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+                assert!(r.text.contains("the program's own arguments"), "{}", r.text);
+                assert!(f.told("BLOCKED").is_empty());
+                return;
+            };
+            assert_ne!(r.outcome, RestartOutcome::Restarted, "{why}: {}", r.text);
+            assert!(r.text.contains(why), "{why}: {}", r.text);
+            assert_eq!(f.downs(), 0, "{why}");
+        };
+        for (change, why) in cases {
+            let f = fx(|f| {
+                codex(f);
+                change(f);
+            });
+            check(f.await, why).await;
+        }
+    }
+
+    /// Every other program is proved by herdr's word, as before.
+    #[tokio::test]
+    async fn a_claude_herdr_names_no_session_of_is_not_back() {
+        let f = fx(|f| f.unnamed = true).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Failed, "{}", r.text);
+        assert!(
+            r.text.contains("with a session herdr reports"),
+            "{}",
+            r.text
+        );
+    }
+
+    /// The command begins with a line for a shell: a program would take it as its prompt.
+    #[tokio::test]
+    async fn the_way_back_is_told_only_for_a_pane_whose_shell_stands_alone() {
+        type Change = fn(&mut Fake);
+        let cases: [(Change, &str); 3] = [
+            (|f| f.unnamed = true, "a program runs in w:1"),
+            (
+                |f| f.no_info = true,
+                "it cannot be told whether a program runs in w:1",
+            ),
+            (|f| f.start_fails = true, "Recover it with: herdr pane run"),
+        ];
+        for (change, says) in cases {
+            let f = fx(|f| {
+                f.unnamed = true;
+                change(f);
+            })
+            .await;
+            let r = f.restart().await;
+            assert_eq!(r.outcome, RestartOutcome::Failed, "{}", r.text);
+            let told = f.told("BLOCKED");
+            assert_eq!(told.len(), 1, "{told:?}");
+            for text in [&r.text, &told[0].text] {
+                assert!(text.contains(says), "{says}: {text}");
+                let way = text.contains("herdr pane run") || text.contains("Recover it with");
+                assert_eq!(way, says.starts_with("Recover"), "{text}");
+            }
         }
     }
 
@@ -3580,12 +3793,14 @@ mod tests {
             pane: "w:1".into(),
             phase: Phase::AtShell,
             recover: "the command".into(),
+            proof: None,
             right: false,
         };
         f.host.restarts.lock().unwrap().runs.insert(id.clone(), run);
         f.host.restarts.lock().unwrap().save(&f.host.cfg.data_dir);
         let loaded = Runs::load(&f.host.cfg.data_dir);
         assert_eq!(loaded.runs[&id].phase, Phase::AtShell);
+        f.fake.lock().unwrap().running = false;
         f.host.restarts_serve().await;
         let r = f.answer(&id).await;
         assert_eq!(r.outcome, RestartOutcome::Failed);

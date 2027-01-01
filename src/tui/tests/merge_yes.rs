@@ -65,9 +65,14 @@ impl Real {
         e.id
     }
 
-    /// Whether the hub has the answer to `ask` as an approval; `None`: it has none.
+    /// Whether the hub has the answer to `ask` as an approval; `None`: it has none. One it holds
+    /// counts: it is sent as it is held.
     async fn record(&self, ask: &str) -> Option<(String, bool)> {
         let s = self.client.state().await.unwrap();
+        if let Some(p) = s.asks[ask].pending() {
+            assert_eq!(s.asks[ask].merge_yes_at(), None, "not yet a yes");
+            return Some((p.answer.clone(), p.approve));
+        }
         let a = s.asks[ask].answered()?;
         // The merge's own reading of the card agrees with the flag wherever a mark is.
         if a.ask.merge_yes.is_some() {
@@ -90,8 +95,11 @@ impl Fleet for Real {
     async fn tell(&self, _: &str, _: &str) -> Result<String> {
         unreachable!()
     }
-    async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String> {
-        self.client.answer(ask, text, approve).await
+    async fn answer(&self, ask: &str, press: &Press) -> Result<Option<Held>> {
+        self.client.answer(ask, press).await
+    }
+    async fn undo(&self, ask: &str, held: &str) -> Result<()> {
+        self.client.undo(ask, held).await
     }
     fn cli(&self) -> Vec<String> {
         vec!["agent-fleet".into()]
@@ -131,9 +139,9 @@ async fn typed(app: &mut App, hub: &[Real; 1], keys: &str) {
 
 /// Sends what is under way and reads the fleet again, as the main loop does.
 async fn sent(app: &mut App, hub: &[Real; 1]) {
-    let (ask, text, approves) = question::sending(app).expect("an answer under way");
-    let got = hub[0].answer(&ask, &text, approves).await;
-    question::answered(app, got);
+    let job = question::job(app).expect("a write under way");
+    let got = question::run(&hub[0], job).await;
+    question::done(app, got);
     refresh(app, hub).await;
 }
 
@@ -153,9 +161,6 @@ async fn on_a_marked_card_the_marked_option_alone_approves() {
     let to = "to prices-lead?";
     for (keys, asked, answer, approves) in [
         ("⏎1", yes.to_string(), "Yes, merge", true),
-        ("⏎A", yes.into(), "Yes, merge", true),
-        // From the list too.
-        ("A", yes.into(), "Yes, merge", true),
         (
             "⏎2",
             format!("Send “Yes, merge — after the release” {to} y send"),
@@ -199,6 +204,8 @@ async fn on_a_marked_card_the_marked_option_alone_approves() {
             sent(&mut app, &hub).await;
             let has = hub[0].record(&ask).await.unwrap();
             assert_eq!(has, (answer.to_string(), approves), "{keys}");
+            // Once the question is read again, its Undo time over.
+            time_over(&mut app, &hub).await;
             // On the question and on the list: the word is the record's.
             for back in ["", "⎋"] {
                 typed(&mut app, &hub, back).await;
@@ -212,40 +219,38 @@ async fn on_a_marked_card_the_marked_option_alone_approves() {
 
 #[tokio::test]
 async fn a_card_of_two_merges_names_both_and_its_yes_is_of_both() {
-    for key in ["1", "A"] {
-        let hub = Real::new().await;
-        let question = "Merge acme/shop#7 and acme/shop#8?";
-        let options = ["Merge both", "Only the first", "No"];
-        let both = [(7, HEAD), (8, OTHER)];
-        let ask = hub[0].raise(question, &options, options[0], &both).await;
-        let mut app = opened_on(&hub, &ask).await;
-        typed(&mut app, &hub, "⏎2").await;
-        let shown = screen(&app, &hub, SIZES[0]);
-        assert!(
-            shown.contains("Send “Only the first” to prices-lead? y send"),
-            "{shown}"
-        );
-        assert!(!shown.contains("Approve"), "{shown}");
-        typed(&mut app, &hub, &format!("x{key}")).await;
-        let want = "Approve the merges of acme/shop#7 at 01234567 and acme/shop#8 at abcdef01? \
+    let hub = Real::new().await;
+    let question = "Merge acme/shop#7 and acme/shop#8?";
+    let options = ["Merge both", "Only the first", "No"];
+    let both = [(7, HEAD), (8, OTHER)];
+    let ask = hub[0].raise(question, &options, options[0], &both).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎2").await;
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(
+        shown.contains("Send “Only the first” to prices-lead? y send"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Approve"), "{shown}");
+    typed(&mut app, &hub, "x1").await;
+    let want = "Approve the merges of acme/shop#7 at 01234567 and acme/shop#8 at abcdef01? \
                     y approve any other key";
-        let shown = screen(&app, &hub, SIZES[0]);
-        assert!(shown.contains(want), "{shown}");
-        // Where it is not whole on the screen, y sends nothing.
-        screen(&app, &hub, (30, 3));
-        typed(&mut app, &hub, "y").await;
-        assert!(question::sending(&app).is_none());
-        screen(&app, &hub, SIZES[0]);
-        typed(&mut app, &hub, "y").await;
-        sent(&mut app, &hub).await;
-        assert_eq!(hub[0].record(&ask).await, Some(("Merge both".into(), true)));
-        let ended = &app.state.asks[&ask];
-        for (pr, head) in both {
-            let about = app
-                .state
-                .merge_about(ended.ask(), question, "acme/shop", pr);
-            assert_eq!(about, Some(crate::state::MergeAbout::One(head.into())));
-        }
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(shown.contains(want), "{shown}");
+    // Where it is not whole on the screen, y sends nothing.
+    screen(&app, &hub, (30, 3));
+    typed(&mut app, &hub, "y").await;
+    assert!(question::job(&app).is_none());
+    screen(&app, &hub, SIZES[0]);
+    typed(&mut app, &hub, "y").await;
+    sent(&mut app, &hub).await;
+    assert_eq!(hub[0].record(&ask).await, Some(("Merge both".into(), true)));
+    let ended = &app.state.asks[&ask];
+    for (pr, head) in both {
+        let about = app
+            .state
+            .merge_about(ended.ask(), question, "acme/shop", pr);
+        assert_eq!(about, Some(crate::state::MergeAbout::One(head.into())));
     }
 }
 
@@ -258,7 +263,7 @@ async fn a_head_that_moved_is_not_what_is_approved() {
         .raise(question, &OPTIONS, OPTIONS[0], &[(7, HEAD)])
         .await;
     let mut app = opened_on(&hub, &ask).await;
-    typed(&mut app, &hub, "⏎A").await;
+    typed(&mut app, &hub, "⏎1").await;
     let moved = serde_json::json!({"type": "pr.state", "data":
         {"repo": "acme/shop", "pr": 7, "state": "open", "head": OTHER}});
     hub[0].post(serde_json::from_value(moved).unwrap()).await;
@@ -295,7 +300,7 @@ async fn a_card_without_the_mark_is_as_it_was() {
         ),
         (
             "Ayes, go⏎",
-            "Approve, and tell prices-lead “yes, go”? y approve",
+            "Approve the merge, and tell prices-lead “yes, go”? y approve",
             "yes, go",
             true,
         ),
@@ -359,12 +364,14 @@ async fn whatever_is_pressed_the_screen_says_what_the_hub_will_have() {
         for _ in 0..300 {
             typed(&mut app, &hub, KEYS[any(KEYS.len())]).await;
             let shown = screen(&app, &hub, SIZES[0]);
-            let Some((ask, text, _)) = question::sending(&app) else {
+            let Some(question::Job::Answer(ask, press)) = question::job(&app) else {
                 continue;
             };
             assert!(shown.contains("Sending to"), "{shown}");
             // Back to the line `y` was pressed on.
-            question::answered(&mut app, Err(anyhow::anyhow!("not yet")));
+            let refused = question::Got::Answered(Err(anyhow::anyhow!("not yet")));
+            question::done(&mut app, refused);
+            let text = press.text;
             let o = app.open.as_mut().unwrap();
             let has_mark = o.item.ask.merge_yes.is_some();
             if matches!(o.step, question::Step::Writing(_)) {
@@ -375,10 +382,7 @@ async fn whatever_is_pressed_the_screen_says_what_the_hub_will_have() {
             }
             let asked = screen(&app, &hub, SIZES[0]);
             let says = asked.contains("y approve");
-            assert_eq!(
-                says,
-                asked.contains("Approve the merge") || asked.contains("Approve, and tell")
-            );
+            assert_eq!(says, asked.contains("Approve the merge"));
             typed(&mut app, &hub, "y").await;
             sent(&mut app, &hub).await;
             let (answer, approves) = hub[0].record(&ask).await.unwrap();
@@ -388,4 +392,199 @@ async fn whatever_is_pressed_the_screen_says_what_the_hub_will_have() {
         }
     }
     assert!(yes > 5 && no > 5 && marked > 10, "{yes} {no} {marked}");
+}
+
+/// The terminal sends as the board does: held, so an approval taken back leaves none, and one
+/// left alone is sent as the approval.
+#[tokio::test]
+async fn an_approval_undone_leaves_no_approval() {
+    let hub = Real::new().await;
+    let ask = hub[0]
+        .raise("Merge acme/shop#7?", &OPTIONS, OPTIONS[0], &[(7, HEAD)])
+        .await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎1y").await;
+    sent(&mut app, &hub).await;
+    assert_eq!(hub[0].record(&ask).await, Some(("Yes, merge".into(), true)));
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(shown.contains("Sent. u undo"), "{shown}");
+
+    typed(&mut app, &hub, "u").await;
+    sent(&mut app, &hub).await;
+    assert_eq!(hub[0].record(&ask).await, None, "no approval is left");
+    let s = hub[0].client.state().await.unwrap();
+    assert_eq!(s.asks[&ask].merge_yes_at(), None);
+    assert!(s.asks[&ask].answered().is_none());
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(shown.contains("Taken back: nothing was sent."), "{shown}");
+
+    // Pressed again it is a new press. Left alone it is sent, as the approval.
+    typed(&mut app, &hub, "1y").await;
+    sent(&mut app, &hub).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+    // Any press sends what is due first.
+    let late = hub[0].client.undo(&ask, "none").await.unwrap_err();
+    assert!(late.to_string().contains("too late to undo"), "{late}");
+    let s = hub[0].client.state().await.unwrap();
+    let a = s.asks[&ask].answered().expect("sent");
+    assert!(a.approve && s.asks[&ask].merge_yes_at().is_some());
+    typed(&mut app, &hub, "u").await;
+    assert!(question::job(&app).is_none(), "its time is over");
+}
+
+/// The press goes, the hub holds it, and the reply is lost on the way back.
+async fn reply_lost(app: &mut App, hub: &[Real; 1]) {
+    let job = question::job(app).expect("a write under way");
+    question::run(&hub[0], job).await;
+    let lost = crate::client::Refused {
+        status: reqwest::StatusCode::BAD_GATEWAY,
+        message: String::new(),
+    };
+    question::done(app, question::Got::Answered(Err(lost.into())));
+}
+
+/// The same words under `A` and under `w` are two presses: neither goes out under the other's
+/// id, and neither beside the one the hub holds.
+#[tokio::test]
+async fn the_same_words_with_another_meaning_are_another_press() {
+    for (first, second, approved) in [("A", "w", true), ("w", "A", false)] {
+        // With the fleet read again after the lost reply, and before that.
+        for read_again in [true, false] {
+            let hub = Real::new().await;
+            let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+            let mut app = opened_on(&hub, &ask).await;
+            typed(&mut app, &hub, &format!("⏎{first}yes⏎y")).await;
+            reply_lost(&mut app, &hub).await;
+            // The field of the second has no words of the first.
+            typed(&mut app, &hub, &format!("⎋{second}yes")).await;
+            if read_again {
+                refresh(&mut app, &hub).await;
+            }
+            typed(&mut app, &hub, "⏎y").await;
+            if !read_again {
+                // The screen cannot know yet: the hub refuses it.
+                sent(&mut app, &hub).await;
+                typed(&mut app, &hub, "⎋").await;
+            }
+            assert!(question::job(&app).is_none());
+            let has = hub[0].record(&ask).await;
+            assert_eq!(has, Some(("yes".into(), approved)), "{first} then {second}");
+            let shown = screen(&app, &hub, SIZES[1]);
+            assert!(shown.contains("already answered"), "{shown}");
+            assert!(shown.contains("u undo"), "{shown}");
+            typed(&mut app, &hub, "u").await;
+            sent(&mut app, &hub).await;
+            assert_eq!(hub[0].record(&ask).await, None);
+        }
+    }
+}
+
+/// The very same press again after a lost reply is taken once, and can still be taken back.
+#[tokio::test]
+async fn the_same_press_after_a_lost_reply_is_the_one_the_hub_holds() {
+    let hub = Real::new().await;
+    let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎Ayes⏎y").await;
+    reply_lost(&mut app, &hub).await;
+    refresh(&mut app, &hub).await;
+    typed(&mut app, &hub, "⏎y").await;
+    sent(&mut app, &hub).await;
+    let at = &app.open.as_ref().expect("open").step;
+    assert!(matches!(at, question::Step::Sent(_, Some(_))), "{at:?}");
+    assert_eq!(hub[0].record(&ask).await, Some(("yes".into(), true)));
+}
+
+/// `u` on an answer another device took back meanwhile: nothing was sent, and that is said.
+#[tokio::test]
+async fn an_undo_of_what_was_taken_back_elsewhere_does_not_say_it_was_sent() {
+    let hub = Real::new().await;
+    let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎1y").await;
+    sent(&mut app, &hub).await;
+    let at = &app.open.as_ref().expect("open").step;
+    let question::Step::Sent(_, Some(held)) = at else {
+        panic!("{at:?}")
+    };
+    hub[0].client.undo(&ask, &held.held).await.unwrap();
+    typed(&mut app, &hub, "u").await;
+    sent(&mut app, &hub).await;
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(shown.contains("Taken back: nothing was sent."), "{shown}");
+    assert!(!shown.contains("already sent"), "{shown}");
+}
+
+/// On a real hub the held answer shows at once in the fleet: the screen stays as it was answered,
+/// with its number and its lines, until the Undo time is over.
+#[tokio::test]
+async fn the_question_stays_as_it_was_answered_while_it_can_be_taken_back() {
+    let hub = Real::new().await;
+    let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎1y").await;
+    sent(&mut app, &hub).await;
+    let held = screen(&app, &hub, SIZES[0]);
+    for want in [
+        "question 1 of 1",
+        "w Answer in your own words",
+        "Sent. u undo",
+    ] {
+        assert!(held.contains(want), "{want}\n{held}");
+    }
+    assert!(!held.contains("answered"), "{held}");
+    // Its time is over: the screen takes in what the hub has.
+    time_over(&mut app, &hub).await;
+    let over = screen(&app, &hub, SIZES[0]);
+    assert!(over.contains("Sent to prices-lead."), "{over}");
+    assert!(!over.contains("Answer in your own words"), "{over}");
+}
+
+/// A 409 that does not say which answer stands, as a proxy sends, is no word that none does.
+#[tokio::test]
+async fn an_empty_conflict_is_not_an_undo() {
+    for body in ["", "{}", "<html>conflict</html>"] {
+        let app = axum::Router::new().route(
+            "/board/undo",
+            axum::routing::post(move || async move { (axum::http::StatusCode::CONFLICT, body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let spool = tempfile::tempdir().unwrap();
+        let client = crate::client::Client::new(&base, "tok".into(), spool.path().into());
+        assert!(client.undo("a", "h").await.is_err(), "{body:?}");
+    }
+}
+
+/// Ends the Undo time of the answer just sent, as the screen counts it, and reads the fleet.
+async fn time_over(app: &mut App, hub: &[Real; 1]) {
+    let o = app.open.as_mut().expect("open");
+    let question::Step::Sent(_, Some(undo)) = &mut o.step else {
+        panic!("{:?}", o.step)
+    };
+    undo.until = Instant::now();
+    refresh(app, hub).await;
+}
+
+/// `u` on a held answer the hub has sent by now: the screen had read that already, and still
+/// says what went.
+#[tokio::test]
+async fn a_late_undo_of_an_answer_already_read_as_sent_says_what_went() {
+    let hub = Real::new().await;
+    let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎3y").await;
+    sent(&mut app, &hub).await;
+    typed(&mut app, &hub, "⎋").await;
+    assert!(app.choose(Tab::Inbox, &ask));
+    typed(&mut app, &hub, "⏎u").await;
+    let job = question::job(&app).expect("an Undo under way");
+    tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+    let got = question::run(&hub[0], job).await;
+    refresh(&mut app, &hub).await;
+    question::done(&mut app, got);
+    let shown = screen(&app, &hub, SIZES[1]);
+    let late = "Undo came too late: “No, wait” was already sent.";
+    assert!(shown.contains(late), "{shown}");
 }

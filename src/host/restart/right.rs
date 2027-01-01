@@ -512,6 +512,7 @@ impl Host {
                 pane: pane.into(),
                 phase: Phase::Waiting,
                 recover: String::new(),
+                proof: None,
                 right: true,
             };
             r.runs.insert(id.clone(), run);
@@ -557,11 +558,7 @@ impl Host {
         let step = match &run.phase {
             Phase::Restarted => Step::Done(id.into()),
             Phase::Refused { .. } => Step::Refused(id.into()),
-            Phase::Failed { why } if run.recover.is_empty() => Step::Failed(id.into(), why.clone()),
-            Phase::Failed { why } => Step::Failed(
-                id.into(),
-                format!("{why}. Recover it with: {}", run.recover),
-            ),
+            Phase::Failed { why } => Step::Failed(id.into(), run.failure(why)),
             _ => return,
         };
         let done = matches!(step, Step::Done(_));
