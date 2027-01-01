@@ -221,7 +221,9 @@ const ANSWERS = /\{[^{}]*"type":"(?:typed|refused|last|named)"[^{}]*\}/g;
  */
 async function silentProxy(to: number) {
   let isDown = false;
-  const open: {isSilent: boolean; isSocket: boolean; ends: Socket[]}[] = [];
+  const open: {isSilent: boolean; isDeaf: boolean; isSocket: boolean; ends: Socket[]}[] = [];
+  /** What was typed and answered on each socket, as the page heard it: the newest number. */
+  const answered: number[] = [];
   const startedAt = Date.now();
   const story: string[] = [];
   /** What happened when, in ms: a failure tells it, as the order says who lost what. */
@@ -230,33 +232,37 @@ async function silentProxy(to: number) {
   const server = createServer(from => {
     if (isDown) return void from.destroy();
     const hub = connect(to, '127.0.0.1');
-    const pair = {isSilent: false, isSocket: false, ends: [from, hub]};
+    const pair = {isSilent: false, isDeaf: false, isSocket: false, ends: [from, hub]};
     open.push(pair);
-    let name = '';
+    let socket = 0;
     let rest = '';
     from.on('data', bytes => {
       const head = pair.isSocket ? null : /^GET (\S+)[^]*upgrade: websocket/i.exec(bytes.toString('latin1'));
       if (head) {
         pair.isSocket = true;
-        name = `socket ${++sockets}`;
-        note(`${name} opened: ${head[1].split('?')[0]}`);
+        socket = ++sockets;
+        note(`socket ${socket} opened: ${head[1].split('?')[0]}`);
       }
       if (!pair.isSilent) hub.write(bytes);
     });
     hub.on('data', bytes => {
       if (pair.isSocket) {
         rest += bytes.toString('latin1');
-        for (const [answer] of rest.matchAll(ANSWERS)) note(`${name}${pair.isSilent ? ', silent, so not heard' : ''}: ${answer}`);
+        for (const [answer] of rest.matchAll(ANSWERS)) {
+          const {type, n} = JSON.parse(answer) as {type: string; n: number};
+          if (type === 'typed' && !pair.isDeaf) answered[socket] = n;
+          note(`socket ${socket}${pair.isDeaf ? ', silent, so not heard' : ''}: ${answer}`);
+        }
         // An answer may come in two parts.
         rest = rest.slice(Math.max(rest.lastIndexOf('}') + 1, rest.length - 500));
       }
-      if (!pair.isSilent) from.write(bytes);
+      if (!pair.isDeaf) from.write(bytes);
     });
     for (const [end, other] of [[from, hub], [hub, from]] as const) {
       end.on('error', () => {});
       end.on('close', () => {
-        if (pair.isSocket) note(`${name} closed by the ${end === hub ? 'hub' : 'page'}`);
-        if (!pair.isSilent) other.destroy();
+        if (pair.isSocket) note(`socket ${socket} closed by the ${end === hub ? 'hub' : 'page'}`);
+        if (!pair.isDeaf) other.destroy();
       });
     }
   });
@@ -265,7 +271,12 @@ async function silentProxy(to: number) {
     base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     note,
     story: () => story.join('\n'),
-    silence: () => open.filter(pair => pair.isSocket).forEach(pair => void (pair.isSilent = true)),
+    sockets: () => sockets,
+    /** Whether the page heard that all up to `n` is typed, on a socket opened after the first `after`. */
+    isAnswered: (n: number, after = 0) => answered.some((upTo, socket) => socket > after && upTo >= n),
+    /** What the page types still arrives, and it hears no word of it. */
+    deafen: () => open.filter(pair => pair.isSocket).forEach(pair => void (pair.isDeaf = true)),
+    silence: () => open.filter(pair => pair.isSocket).forEach(pair => void (pair.isSilent = pair.isDeaf = true)),
     /** Nothing gets through while it is. */
     down: (is: boolean) => void (isDown = is),
     cut: () => open.filter(pair => pair.isSocket).forEach(pair => pair.ends.forEach(end => end.destroy())),
@@ -294,6 +305,8 @@ async function behindProxy({port, read}: Pane, run: (page: Page, proxy: Awaited<
     await page.locator('[data-pane]').click();
     await page.keyboard.type('before');
     await until('it was typed', () => read().endsWith('before'));
+    // The pane has a letter before the page has its answer, and a cut between the two names it.
+    await until('it was answered', () => proxy.isAnswered('before'.length));
     try {
       await run(page, proxy);
     } catch (error) {
@@ -341,6 +354,25 @@ test('what is typed while the line is cut and the agent is replaced goes to nobo
     }),
   ));
 
+test('a hub that ends while the line is silent: what has no answer is named, arrived or not, and nothing is typed twice', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
+  withPane(it =>
+    behindProxy(it, async (page, proxy) => {
+      proxy.deafen();
+      await page.keyboard.type('arrived ');
+      await until('it was typed', () => it.read().endsWith('arrived '));
+      proxy.silence();
+      await page.keyboard.type('and not');
+      // No new socket until the next hub is there, however soon the page finds the line silent.
+      proxy.down(true);
+      await it.restart();
+      proxy.down(false);
+      await page.locator('[data-unsent]').getByText('Not confirmed as sent: arrived and not.').waitFor();
+      await page.keyboard.type('after');
+      await until('it was typed', () => it.read().endsWith('after'));
+      assert.equal(it.read().slice(it.answers.length), 'beforearrived after');
+    }),
+  ));
+
 test('600 keys typed while the line is cut, goes silent and the hub is restarted arrive whole, in order, once', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
   withPane(it =>
     behindProxy(it, async (page, proxy) => {
@@ -364,15 +396,15 @@ test('600 keys typed while the line is cut, goes silent and the hub is restarted
         const [name, doBreak] = breaks[broken++ % breaks.length];
         order.push(name);
         proxy.note(`${name} begins, ${it.read().length - startedAt} characters are in`);
+        const before = proxy.sockets();
         await doBreak();
         proxy.note(`${name} is done`);
-        // To where keys arrive again: a hub that ends while the line is silent cannot say its last
-        // word, and what has no answer is named then, not typed.
-        await new Promise(next => setTimeout(next, 100));
-        const arrived = it.read().length;
+        // To where the page hears of its keys on a new socket: a hub that ends while the line is
+        // silent cannot say its last word, and what has no answer is named then, not typed. A new
+        // key in the pane does not show it: one sent before the silence may land late.
         // Only while keys are still to come: once all are typed, nothing is waited for.
-        await until(async () => `keys arrive again: ${await status()}`, () => isTyped || it.read().length > arrived);
-        proxy.note(`keys arrive again, ${it.read().length - startedAt} characters are in`);
+        await until(async () => `keys are answered again: ${await status()}`, () => isTyped || proxy.isAnswered(1, before));
+        proxy.note(`keys are answered again, ${it.read().length - startedAt} characters are in`);
         await new Promise(next => setTimeout(next, 300));
       }
       await typing;
