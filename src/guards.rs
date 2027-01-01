@@ -16,7 +16,7 @@ use crate::starts::{Read, read};
 use crate::state::State;
 
 pub(crate) struct Seen {
-    /// The path its settings name; `None`: they look on the `PATH` alone.
+    /// The path its settings name, if they name one.
     named: Option<PathBuf>,
     /// `None`: not at its path, and the program's `PATH` cannot be read.
     pub(crate) found: Option<Found>,
