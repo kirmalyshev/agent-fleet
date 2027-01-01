@@ -88,17 +88,46 @@ fn base(path: &str) -> &str {
 /// is not that program.
 pub fn program_args<'a>(kind: &str, argv: &'a [String]) -> Option<&'a [String]> {
     let first = argv.first()?;
-    if base(first) == kind {
-        return Some(&argv[1..]);
+    let args = if base(first) == kind {
+        &argv[1..]
+    } else {
+        // An npm install runs as `node <path>/<kind>`.
+        (base(first) == "node" && base(argv.get(1)?) == kind).then(|| &argv[2..])?
+    };
+    // The line that named a spawn's brief is no argument of a later start (#3290).
+    match args {
+        [kept @ .., dashes, line]
+            if dashes == "--" && line.contains(crate::program::start::BRIEF_MARK) =>
+        {
+            Some(kept)
+        }
+        _ => Some(args),
     }
-    // An npm install runs as `node <path>/<kind>`.
-    (base(first) == "node" && base(argv.get(1)?) == kind).then(|| &argv[2..])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::program::start::resume_args;
+
+    /// #3290: a restart or a hand-off of a running agent copies its own arguments, and the
+    /// line that named its brief is not one of them.
+    #[test]
+    fn a_running_programs_brief_line_is_no_argument_of_its_next_start() {
+        let line =
+            crate::program::start::brief_line(std::path::Path::new("/s/brief/brief.md"), "w");
+        for kind in crate::program::all().iter().map(|p| p.kind) {
+            let Some(form) = crate::program::start::first_message(kind) else {
+                continue;
+            };
+            let mut argv = vec![kind.to_string(), "--model".into(), "m".into()];
+            argv.extend(form.iter().map(|a| a.replace("{line}", &line)));
+            let args = program_args(kind, &argv).unwrap();
+            assert_eq!(args, ["--model", "m"], "{kind}");
+            let again = resume_args(kind, "s1", args).unwrap();
+            assert!(!again.iter().any(|a| a.contains("brief")), "{again:?}");
+        }
+    }
 
     fn phases() -> Vec<Phase> {
         use Phase as P;

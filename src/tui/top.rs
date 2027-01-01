@@ -1,5 +1,6 @@
 //! The lines above and below the tabs.
 
+use super::question::takes_approval;
 use super::*;
 
 /// One instance in the strip `tui --all` draws under the title.
@@ -231,12 +232,16 @@ pub(super) fn footer(app: &App, host: &str, width: usize) -> Line<'static> {
                 let open = is_open(i);
                 let enter = if open { "open and answer" } else { "open" };
                 ([("Enter", enter)].into_iter())
-                    .chain(open.then_some(("A", "approve")))
+                    .chain((open && takes_approval(&i.ask)).then_some(("A", "approve")))
                     .chain(goal)
                     .chain(pane)
                     .collect()
             }
             Some(Entry::Goal(_)) => vec![("o", ON_THE_BOARD), ("g", "the goal")],
+            Some(Entry::Proposal(_)) => [("Enter", "read"), ("o", "on the board")]
+                .into_iter()
+                .chain(pane)
+                .collect(),
             // The goals stand below, and none of them can be chosen there.
             None if app.of.is_none() && !app.goals.rows.is_empty() => vec![("2", "goals")],
             None => vec![],

@@ -1830,6 +1830,20 @@ pub(crate) enum GoalCmd {
         #[arg(long)]
         left: Option<String>,
     },
+    /// End a goal on the person's word, quoted as they wrote it: the coordinator.
+    #[command(group = clap::ArgGroup::new("outcome").required(true))]
+    End {
+        goal: String,
+        /// The goal is reached.
+        #[arg(long, group = "outcome")]
+        reached: bool,
+        /// The goal is given up.
+        #[arg(long, group = "outcome")]
+        given_up: bool,
+        /// Their words; `-` reads them from the standard input.
+        #[arg(long)]
+        said: String,
+    },
     /// Take back your proposal to close: the goal is open again.
     Return {
         goal: String,

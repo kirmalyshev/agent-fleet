@@ -427,6 +427,7 @@ const PATHS: &[(&str, Option<&str>)] = &[
     ("/board/undo", None),
     ("/board/task", None),
     ("/board/dismiss", None),
+    ("/board/say", None),
     ("/board/retake", None),
     ("/board/goals", None),
     ("/board/goals/goal", None),
@@ -621,6 +622,11 @@ async fn a_paired_phone_takes_back_and_clears() {
     for (path, body, said) in [
         ("/board/retake", r#"{"ask":"x"}"#, "no answer from a chat"),
         ("/board/dismiss", r#"{"id":"x"}"#, "no sent task x"),
+        (
+            "/board/say",
+            r#"{"press":"p","text":"go on","task":"x"}"#,
+            "x is not on the board any more",
+        ),
     ] {
         let request = format!(
             "POST {path} HTTP/1.1\r\nHost: hub\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",

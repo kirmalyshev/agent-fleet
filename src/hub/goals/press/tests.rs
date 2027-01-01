@@ -822,6 +822,7 @@ fn the_book_has_what_was_written_before_it_was_read_and_after() {
             corrects: None,
             changes: None,
             standing: None,
+            quoted: None,
         })
     };
     let state = h.state.clone();
@@ -849,6 +850,7 @@ fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
             corrects: None,
             changes: None,
             standing: None,
+            quoted: None,
         }),
     );
     let strike = json!({"do": "strike", "note": note});
@@ -962,6 +964,7 @@ fn a_note_is_refused_with_the_reason_and_a_retry_gets_its_id() {
             corrects: None,
             changes: None,
             standing: None,
+            quoted: None,
         })
     };
     let envelope = |body| {
@@ -1006,6 +1009,7 @@ fn a_refusal_names_the_note_in_the_way_and_a_goals_lead_hears_of_a_chat_answer()
             corrects: None,
             changes,
             standing: None,
+            quoted: None,
         })
     };
     let first = lead_says(&mut h, note("one", None));
@@ -1076,6 +1080,7 @@ async fn the_second_of_two_strikes_or_marks_is_refused_while_the_first_waits() {
             corrects: None,
             changes: None,
             standing: None,
+            quoted: None,
         }),
     );
     bed.closed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1815,6 +1820,7 @@ fn an_answer_to_one_case_is_among_all_the_notes_and_does_not_stand_open() {
                 corrects: None,
                 changes: None,
                 standing,
+                quoted: None,
             }),
         );
     }
@@ -1866,6 +1872,7 @@ fn a_note_that_takes_a_standing_ones_place_holds_from_now_on_too() {
             corrects: corrects.map(Into::into),
             changes: changes.map(Into::into),
             standing: Some(standing),
+            quoted: None,
         });
         let actor = crate::event::Actor {
             kind: crate::event::ActorKind::Agent,
@@ -1907,6 +1914,7 @@ fn a_note_said_again_with_the_flag_corrects_the_first() {
                 corrects: corrects.map(Into::into),
                 changes: None,
                 standing,
+                quoted: None,
             });
             let actor = crate::event::Actor {
                 kind: crate::event::ActorKind::Agent,
@@ -1950,6 +1958,7 @@ fn a_note_said_again_with_the_flag_corrects_the_first() {
             corrects: corrects.map(Into::into),
             changes: None,
             standing,
+            quoted: None,
         });
         let actor = crate::event::Actor {
             kind: crate::event::ActorKind::Agent,
@@ -2018,6 +2027,7 @@ fn what_a_note_on_an_older_one_comes_to() {
                     corrects,
                     changes,
                     standing,
+                    quoted: None,
                 });
                 let actor = crate::event::Actor {
                     kind: crate::event::ActorKind::Agent,
@@ -2065,6 +2075,7 @@ fn a_struck_note_said_again_with_the_flag_stays_struck() {
             corrects: None,
             changes: None,
             standing,
+            quoted: None,
         })
     };
     let first = lead_says(&mut h, body(Some(false)));
@@ -2100,6 +2111,7 @@ fn a_flagged_retry_that_names_a_note_still_standing_is_refused() {
                 corrects: corrects.map(Into::into),
                 changes: None,
                 standing,
+                quoted: None,
             })
         };
         let a = lead_says(&mut h, body("spaces", Some(false), None));

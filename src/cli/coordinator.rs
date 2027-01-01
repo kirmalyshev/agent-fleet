@@ -2,7 +2,7 @@
 //! config, before any context), `coordinator rotate` (hand the role to a fresh session) and
 //! `coordinator tick` (wake the coordinator only on change).
 
-use crate::program::start::{Coordinator, Fit, coordinates, found, proved};
+use crate::program::start::{Coordinator, Fit, Guard, coordinates, found, proved};
 use crate::*;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -193,6 +193,10 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             // Where it will work: the folder of the machine's file, else this one.
             let here = || std::env::current_dir().unwrap_or_default();
             let works_in = folder.clone().unwrap_or_else(here);
+            // Before the prompt and the settings are written.
+            if of.is_some_and(|p| matches!(p.start.guard, Guard::OnStart(None))) {
+                crate::lean::guard::admitted(None).await?;
+            }
             let mut argv = setup::coordinator_argv(
                 program,
                 &dir,
@@ -1286,6 +1290,22 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
     }
     write_rings(&out, &host, rings).await;
+    // #1563: the marks of CI time. One that was not written is owed again by the next tick.
+    if !*dry_run && replica.is_none() {
+        let (owed, mut book) =
+            crate::ci_mark::look(&gh, &dir, &checkouts, &state, chrono::Utc::now()).await;
+        for owed in owed {
+            let what = format!("INFO {} to {}", owed.ring.reference, owed.ring.to);
+            println!("coordinator tick: {what}");
+            let body = Known::MsgSent(owed.ring.clone());
+            let e = Envelope::new(host.clone(), &ctx.cli.project, body);
+            match out.write(&what, e).await {
+                Ok(()) => book.said(&owed),
+                Err(e) => eprintln!("agent-fleet: tick: {what} not written: {e:#}"),
+            }
+        }
+        book.save(&dir);
+    }
     // A tick that failed above does not count; a quiet one does.
     let completed = tick::completed_path(&dir);
     let before = tick::read_completed(&completed).ok().flatten();
@@ -1475,7 +1495,10 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
             return Err(anyhow::Error::msg(reason));
         }
-        let (name, argv, folder) = match rotate::prepare(&dir, &me.id, pane, &handover) {
+        // The fresh session starts where the pane's shell stands, unless a folder is configured.
+        let stood = rotate::pane_shell(&sock, pane).await.ok().map(|(at, _)| at);
+        let prepared = rotate::prepare(&dir, &me.id, pane, &handover, stood.as_deref()).await;
+        let (name, argv, folder) = match prepared {
             Ok(p) => (p.name, p.argv, p.folder.map(|f| (f, p.prompt))),
             Err(e) => {
                 let reason = format!("{e:#}");
@@ -1550,7 +1573,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         // Where the fresh session starts, for its start record.
         let at = match &folder {
             Some((path, _)) => path.clone(),
-            None => std::env::current_dir().unwrap_or_default(),
+            None => stood.unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
         };
         let start_args = argv.clone();
         let data = ctx.paths.dir.clone();
@@ -2022,6 +2045,21 @@ mod tests {
             id: c.into(),
         };
         (ctx, me, seed, server, session)
+    }
+
+    #[tokio::test]
+    async fn a_rotation_without_the_guard_prepares_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let away = crate::tmpdir::base().unwrap().join("no-guard");
+        std::fs::create_dir_all(&away).unwrap();
+        let prepare = async || rotate::prepare(dir.path(), "agent:h/s/c", "w:1", "h", None).await;
+        let Err(e) = prepare().await else {
+            panic!("refused");
+        };
+        assert!(format!("{e:#}").contains("claude is not started"), "{e:#}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        std::fs::remove_dir(&away).unwrap();
+        prepare().await.unwrap();
     }
 
     #[tokio::test]

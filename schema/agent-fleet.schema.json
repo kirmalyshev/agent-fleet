@@ -772,6 +772,13 @@
                 "null"
               ]
             },
+            "quoted": {
+              "description": "Whether `answer` is the person's own words, not a summary of them (#2584); absent: not said.\nRead now, written once every host reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "reason": {
               "description": "Why the ask no longer needs an answer.",
               "type": "string"
@@ -1190,6 +1197,13 @@
               "description": "What it answers, if somebody asked it in the chat.",
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "quoted": {
+              "description": "Whether `words` are the person's own words, not a summary of them (#2584); absent: not said.\nRead now, written once every host reads it.",
+              "type": [
+                "boolean",
                 "null"
               ]
             },
@@ -4988,6 +5002,13 @@
               ]
             },
             "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "description": "The model the host started the agent with, as the start named it; of its profile, this\nalone is told. Read now, written once the hub and every host read it (#3258).",
               "type": [
                 "string",
                 "null"
@@ -10355,6 +10376,25 @@
           ],
           "type": "object"
         },
+        "EndedBy": {
+          "description": "Who ended a goal.",
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "words": {
+              "description": "The person's words the coordinator quoted.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "by"
+          ],
+          "type": "object"
+        },
         "Episode": {
           "description": "One incarnation of an agent: gone with `agent.down` or a new one.",
           "properties": {
@@ -10807,6 +10847,17 @@
               "$ref": "#/$defs/Course",
               "description": "Its stage (#3035). `None`: the goal works with none."
             },
+            "ended": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EndedBy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Who ended it, and on which words (#3306). `None` while it runs, and for one that ended\nbefore this was kept."
+            },
             "links": {
               "description": "`goal.linked` (#2823), the first added first.",
               "items": {
@@ -10835,6 +10886,14 @@
             },
             "project": {
               "type": "string"
+            },
+            "reopened": {
+              "description": "When the person last reopened it: words from before end it no more (#3306).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "resumed": {
               "description": "When its last pause ended: a queued spawn's time to wait counts from there.",
@@ -16675,6 +16734,13 @@
               ]
             },
             "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "description": "The model the host started the agent with, as the start named it; of its profile, this\nalone is told. Read now, written once the hub and every host read it (#3258).",
               "type": [
                 "string",
                 "null"

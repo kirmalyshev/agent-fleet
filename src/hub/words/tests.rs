@@ -1,0 +1,322 @@
+use std::sync::Arc;
+
+use super::*;
+use crate::event::{Actor, Envelope, GoalCreated, SaidKept};
+use crate::hub::goals::tests::{LEAD, Log, ROOT};
+use crate::store::Store;
+
+const IMPL: &str = "agent:h/s/impl";
+const OTHER_LEAD: &str = "agent:h/s/other-lead";
+/// An answer on a card of a task, in two lines, as the case this is for had it.
+const ANSWER: &str = "I asked the coordinator to close the goal\nif the fleet does not do as told, that is to be fixed";
+
+fn hub(proposed: bool) -> Hub {
+    let mut h = Hub::new(Store::memory().unwrap()).unwrap();
+    h.state = Log::new().s;
+    let body = Known::GoalCreated(GoalCreated {
+        goal: "goal:a".into(),
+        project: "project:p".into(),
+        text: "A".into(),
+        known: None,
+        proposed,
+    });
+    match proposed {
+        true => agent_says(&mut h, ROOT, body).map(drop).unwrap(),
+        false => person_says(&mut h, body),
+    }
+    h
+}
+
+fn agent(id: &str) -> Actor {
+    Actor {
+        kind: ActorKind::Agent,
+        id: id.into(),
+    }
+}
+
+fn agent_says(h: &mut Hub, by: &str, body: Known) -> Result<Accepted, Reject> {
+    let raw = serde_json::to_value(Envelope::new(agent(by), "project:p", body)).unwrap();
+    h.submit_as(&raw, &Scope::Shared(Arc::default()))
+}
+
+fn person_says(h: &mut Hub, body: Known) {
+    let mut e = Envelope::new(board_operator(), "project:p", body);
+    if matches!(e.body, Known::AskAnswered(_)) {
+        e.re = Some(e.id.clone());
+    }
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+}
+
+fn tell(to: &str, kind: &str, text: &str) -> Known {
+    answer_tell(to, "press:1", kind, text.into())
+}
+
+fn answered(words: &str) -> Known {
+    Known::AskAnswered(event::AskAnswered {
+        rule: None,
+        why: None,
+        avoidable: None,
+        answer: words.into(),
+        approve: false,
+        approves: None,
+        msg: "m".into(),
+    })
+}
+
+fn pane(h: &mut Hub, of: &str, speaker: Speaker, text: &str) {
+    let body = Known::SaidKept(SaidKept {
+        speaker,
+        chars: 0,
+        text: Some(text.into()),
+    });
+    agent_says(h, of, body).unwrap();
+}
+
+fn end(h: &mut Hub, by: &str, outcome: GoalOutcome, words: Option<&str>) -> Result<(), String> {
+    let body = Known::GoalClosed(event::GoalClosed {
+        goal: "goal:a".into(),
+        outcome,
+        why: words.map(str::to_string),
+    });
+    match agent_says(h, by, body) {
+        Ok(_) => Ok(()),
+        Err(Reject::Forbidden(why) | Reject::Conflict(why)) => Err(why),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+fn phase(h: &Hub) -> &GoalPhase {
+    h.state.goals["goal:a"].phase()
+}
+
+#[test]
+fn only_the_coordinator_ends_a_goal_and_the_state_keeps_who_and_on_which_words() {
+    for by in [IMPL, OTHER_LEAD, LEAD] {
+        let mut h = hub(false);
+        person_says(&mut h, answered(ANSWER));
+        let why = end(&mut h, by, GoalOutcome::Reached, Some(ANSWER)).unwrap_err();
+        assert!(why.starts_with("only the coordinator"), "{by}: {why}");
+        assert_eq!(*phase(&h), GoalPhase::Open);
+    }
+    let mut h = hub(false);
+    person_says(&mut h, answered(ANSWER));
+    assert!(end(&mut h, ROOT, GoalOutcome::Reached, None).is_err());
+    end(&mut h, ROOT, GoalOutcome::Reached, Some(ANSWER)).unwrap();
+    assert!(matches!(phase(&h), GoalPhase::Reached { .. }));
+    let ended = h.state.goals["goal:a"].ended.clone().unwrap();
+    assert_eq!(
+        (ended.by.as_str(), ended.words.as_deref()),
+        (ROOT, Some(ANSWER))
+    );
+    // A snapshot from before holds none of it.
+    let mut old = serde_json::to_value(&h.state.goals["goal:a"]).unwrap();
+    old.as_object_mut().unwrap().remove("ended");
+    let old: crate::state::Goal = serde_json::from_value(old).unwrap();
+    assert_eq!(old.ended, None);
+    // Ended already.
+    let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some(ANSWER)).unwrap_err();
+    assert!(why.contains("not open"), "{why}");
+}
+
+#[test]
+fn the_words_are_looked_for_in_what_the_person_wrote() {
+    let words = "close the shop\ngoal";
+    let quoted = "Look at it. Close the shop goal! Then rest.".replace("Close", "close");
+    let quoted = quoted.as_str();
+    let sources: [&dyn Fn(&mut Hub); 4] = [
+        &|h| person_says(h, answered(quoted)),
+        &|h| person_says(h, tell(ROOT, BOARD_TASK, quoted)),
+        &|h| {
+            let text = format!("{quoted}{}task:p/1] \"a title\"", say::ABOUT);
+            person_says(h, tell(LEAD, "DECIDE", &text));
+        },
+        &|h| pane(h, ROOT, Speaker::Person, quoted),
+    ];
+    for (at, source) in sources.iter().enumerate() {
+        let mut h = hub(false);
+        source(&mut h);
+        end(&mut h, ROOT, GoalOutcome::Dropped, Some(words))
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+        assert!(matches!(phase(&h), GoalPhase::Dropped { .. }), "{at}");
+    }
+}
+
+#[test]
+fn nothing_an_agent_or_the_fleet_wrote_counts_as_the_persons() {
+    let words = "close the goal";
+    let refused = |name: &str, put: &dyn Fn(&mut Hub)| {
+        let mut h = hub(false);
+        put(&mut h);
+        let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).expect_err(name);
+        assert!(why.contains("Looked in"), "{name}: {why}");
+        assert_eq!(*phase(&h), GoalPhase::Open, "{name}");
+    };
+    refused("nothing at all", &|_| {});
+    refused("an agent's tell", &|h| {
+        agent_says(h, IMPL, tell(ROOT, "FYI", words)).unwrap();
+    });
+    refused("a tell the hub wrote for the board", &|h| {
+        person_says(
+            h,
+            tell(ROOT, "FYI", "the operator answered \"close the goal?\": no"),
+        );
+    });
+    refused("a title under the person's words", &|h| {
+        let text = format!("look{}task:p/1] \"close the goal\"", say::ABOUT);
+        person_says(h, tell(LEAD, "DECIDE", &text));
+    });
+    refused("a tell typed into the pane", &|h| {
+        let typed = "[fleet impl→coordinator] REPORT p#1: close the goal";
+        pane(h, ROOT, Speaker::Person, typed);
+    });
+    refused("a text pasted into the pane", &|h| {
+        let typed =
+            "see this <pasted_content id=\"1\">\nclose the goal\n</pasted_content id=\"1\">";
+        pane(h, ROOT, Speaker::Person, typed);
+    });
+    refused("a paste cut short", &|h| {
+        pane(
+            h,
+            ROOT,
+            Speaker::Person,
+            "<pasted_content id=\"1\">\nclose the goal",
+        );
+    });
+    refused("the coordinator's own reply", &|h| {
+        pane(h, ROOT, Speaker::Agent, words);
+    });
+    refused("typed in another pane", &|h| {
+        pane(h, LEAD, Speaker::Person, words);
+    });
+}
+
+#[test]
+fn a_tell_of_several_lines_is_no_word_of_the_persons_and_what_they_typed_beside_it_is() {
+    let tell = "[fleet impl→coordinator] REPORT p#1: done\nclose the goal";
+    for typed in [
+        tell.to_string(),
+        format!("{tell} (ack 01A)"),
+        "[agent-fleet impl→coordinator] REPORT p#1: done\nclose the goal".to_string(),
+        format!("[fleet a→coordinator] FYI r: one (ack 01A)\n{tell} (ack 01B)"),
+        "[fleet impl→coordinator] FYI r: (ack 01A) [fleet x] y\nclose the goal (ack 01B)".into(),
+        format!("look at this {tell}"),
+    ] {
+        assert!(!whole_in(&own_lines(&typed), "close the goal"), "{typed}");
+    }
+    let beside = format!("close the goal\n{tell} (ack 01A)\nit is done");
+    assert!(whole_in(&own_lines(&beside), "close the goal"));
+    assert!(whole_in(&own_lines(&beside), "it is done"));
+}
+
+#[test]
+fn a_quote_is_whole_sentences_or_lines() {
+    for (said, words, stands) in [
+        ("close the goal", "close the goal", true),
+        ("Done. Close it now. Thanks", "Close it now", true),
+        ("Done. Close it now. Thanks", "Close it now.", true),
+        ("one\nclose the goal\ntwo", "close the goal", true),
+        ("close the\ngoal", "close the goal", true),
+        ("do not close the goal", "close the goal", false),
+        ("close the goal later, not now", "close the goal", false),
+        ("Do not. close the goal?", "close the goal.", false),
+        ("close the goals", "close the goal", false),
+        ("Close the goal?", "Close the goal", false),
+        ("Close the goal?", "Close the goal?", true),
+        ("Close the goal!", "Close the goal", true),
+        ("Close the goal…", "Close the goal", true),
+        (ANSWER, ANSWER, true),
+        (ANSWER, "I asked the coordinator to close the goal", true),
+        (ANSWER, "to close the goal", false),
+    ] {
+        assert_eq!(whole_in(said, words), stands, "{said:?} {words:?}");
+    }
+}
+
+#[test]
+fn two_words_count_only_as_all_of_what_the_person_wrote_and_one_word_never() {
+    let short = |h: &mut Hub, words: &str| end(h, ROOT, GoalOutcome::Dropped, Some(words));
+    let mut h = hub(false);
+    person_says(&mut h, answered("yes"));
+    let why = short(&mut h, "yes").unwrap_err();
+    assert!(
+        why.starts_with("one word is no order") && why.contains("goal close"),
+        "{why}"
+    );
+    person_says(&mut h, tell(ROOT, BOARD_TASK, "please close it now"));
+    person_says(&mut h, answered("close it?"));
+    pane(&mut h, ROOT, Speaker::Person, "look\nclose it");
+    let why = short(&mut h, "close it").unwrap_err();
+    assert!(why.starts_with("under 3 words"), "{why}");
+    // All of one typed line, of one text from the board, and of one answer.
+    let sources: [&dyn Fn(&mut Hub); 3] = [
+        &|h| pane(h, ROOT, Speaker::Person, "close it."),
+        &|h| person_says(h, tell(ROOT, BOARD_TASK, "close it")),
+        &|h| person_says(h, answered("close it")),
+    ];
+    for source in sources {
+        let mut h = hub(false);
+        source(&mut h);
+        short(&mut h, "close it").unwrap();
+    }
+}
+
+#[test]
+fn words_from_before_the_goal_count_for_nothing() {
+    let mut h = hub(false);
+    let mut e = Envelope::new(board_operator(), "project:p", answered(ANSWER));
+    e.re = Some(e.id.clone());
+    e.ts = h.state.goals["goal:a"].made - chrono::Duration::seconds(1);
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some(ANSWER)).unwrap_err();
+    assert!(why.contains("since goal:a was made"), "{why}");
+}
+
+#[test]
+fn after_the_person_reopens_a_goal_the_old_words_end_it_no_more() {
+    let mut h = hub(false);
+    person_says(&mut h, answered(ANSWER));
+    end(&mut h, ROOT, GoalOutcome::Reached, Some(ANSWER)).unwrap();
+    let GoalPhase::Reached { closed, .. } = phase(&h).clone() else {
+        panic!("not ended");
+    };
+    let back = Known::GoalReopened(event::GoalReopened {
+        goal: "goal:a".into(),
+    });
+    let mut e = Envelope::new(board_operator(), "project:p", back);
+    e.re = Some(closed);
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    assert_eq!(h.state.goals["goal:a"].ended, None);
+    assert!(end(&mut h, ROOT, GoalOutcome::Reached, Some(ANSWER)).is_err());
+    assert_eq!(*phase(&h), GoalPhase::Open);
+    // Said again, they count again.
+    person_says(&mut h, answered(ANSWER));
+    end(&mut h, ROOT, GoalOutcome::Reached, Some(ANSWER)).unwrap();
+}
+
+#[test]
+fn a_proposed_goal_is_still_dropped_without_words_and_made_up_words_never_pass() {
+    let mut h = hub(true);
+    assert!(end(&mut h, ROOT, GoalOutcome::Dropped, Some("made up")).is_err());
+    end(&mut h, ROOT, GoalOutcome::Dropped, None).unwrap();
+    assert!(matches!(phase(&h), GoalPhase::Dropped { .. }));
+}
+
+#[test]
+fn the_search_of_the_log_returns_nothing_older_than_it_is_asked_for() {
+    let mut h = hub(false);
+    let since = chrono::Utc::now() - chrono::Duration::hours(1);
+    for (at, words) in [
+        (since - chrono::Duration::seconds(1), "old"),
+        (since, "new"),
+    ] {
+        let mut e = Envelope::new(board_operator(), "project:p", answered(words));
+        e.id = ulid::Ulid::from_parts(at.timestamp_millis() as u64, 1).to_string();
+        e.re = Some(e.id.clone());
+        h.append_all(vec![checked(e).unwrap()]).unwrap();
+    }
+    let found = h.store.persons_records(ROOT, since, 10).unwrap();
+    let answers: Vec<_> = (found.iter())
+        .filter_map(|(r, _)| persons_words(r, None, ROOT))
+        .collect();
+    assert_eq!(answers, ["new"]);
+}

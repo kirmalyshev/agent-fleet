@@ -786,9 +786,12 @@ struct Card<'a> {
 
 /// The dialogs the fleet never answers, by the cause text the spawn or stuck check gives them.
 fn dialog(text: &str) -> Option<&'static str> {
-    use crate::program::screen::{CLAUDE_TRUST_CAUSE, HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
+    use crate::program::screen::{
+        CLAUDE_OFFER_CAUSE, CLAUDE_TRUST_CAUSE, HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE,
+    };
     [
         (CLAUDE_TRUST_CAUSE, "claude-trust"),
+        (CLAUDE_OFFER_CAUSE, "claude-renderer"),
         (HOOK_REVIEW_CAUSE, "codex-hooks"),
         (SWITCH_PICKER_CAUSE, "codex-picker"),
     ]
@@ -956,6 +959,10 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                 format!(
                     "on {host}, run `claude` once in the checkout of {each}{repos} and accept that you trust the folder"
                 ),
+            ),
+            "claude-renderer" => (
+                "Claude Code offers its fullscreen renderer".to_string(),
+                format!("on {host}, run `claude` once yourself and answer the offer"),
             ),
             "codex-hooks" => (
                 format!("codex wants a hook in {repos} reviewed"),
@@ -1281,6 +1288,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                         answer: None,
                         reason,
                         standing: None,
+                        quoted: None,
                     }))
                     .re(ask),
                 )
@@ -2816,6 +2824,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: Some(error.into()),
+                model: None,
             }),
         );
         e.re = Some(req.into());
@@ -3749,6 +3758,7 @@ mod tests {
                 answer: None,
                 reason: "cleared".into(),
                 standing: None,
+                quoted: None,
             }),
         );
         w.re = Some("esc1".into());
