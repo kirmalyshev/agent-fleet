@@ -3744,7 +3744,8 @@ listing of that server does not name it. One merely not named yet stays `unliste
 With `[comeback] start = true` in the machine's fleet.toml (off without it) the host also starts
 them, after the list is logged: one per look, in the list's order, and the next one only after
 the machine's load and memory have had their gap and hold room (the `[heavy]` rule; what it waits
-for is in the host log and `doctor`). Before a start, and again right before each time its line is typed,
+for is in the host log and `doctor`). A `[heavy]` section without a load ceiling
+(`max_load_per_core` 0, the default) sets the return none. Before a start, and again right before each time its line is typed,
 it searches every process of this user for the session's id and the agent's own
 `fleet-settings.json` path, each as a word of its own or after `=`, and for the program its last
 status line named: a hit outside the pane
