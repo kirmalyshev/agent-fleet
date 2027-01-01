@@ -104,6 +104,12 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 "already connected:"
             };
             println!("{what} {repo} {}", top.display());
+            // Said now, not when the first task fails to start (#3344).
+            if let Ok((cfg, _)) = crate::fleet_config::load_in(&top, Some(&dir))
+                && let Some(command) = crate::lean::every_claude_asks(&cfg, &top)
+            {
+                println!("{}", crate::lean::trust_sentence(repo, &top, &command));
+            }
             match crate::forge::to_ask(repo) {
                 crate::forge::Forge::GitHub => {
                     let path = std::env::var_os("PATH").unwrap_or_default();

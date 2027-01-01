@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::cmdline::sh_quote;
-use crate::fleet_config::{Profile, load_in, profile_env_value};
+use crate::fleet_config::{FleetConfig, Profile, load_in, profile_env_value};
 use crate::program::start::{Setup, claude_setup, setup_of};
 
 /// The lean-start flags for the root coordinator's claude (#1162), through the same
@@ -278,6 +278,40 @@ fn is_browser_server(name: &str, spec: &Value) -> bool {
     }
     hay.iter()
         .any(|h| BROWSER_MCP.iter().any(|b| h.contains(b)))
+}
+
+/// The command that has Claude Code ask about `checkout`, where `prof` is a claude profile whose
+/// agent would be refused there (#3344): the spawn's own question, of that profile's own config,
+/// and also where claude has not written that config yet.
+pub(crate) fn trust_asked(prof: &Profile, checkout: &Path) -> Option<String> {
+    if !claude_setup(&prof.kind) {
+        return None;
+    }
+    // A test never reads the operator's own configs.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        crate::tmpdir::home()
+    }?;
+    let config = pane_config(prof, &home)?;
+    let asks = !config.exists() || claude_trusts_tree(&config, checkout, checkout) == Some(false);
+    asks.then(|| trust_command(checkout, &config, &home, &prof.unset_env))
+}
+
+/// The command to type where every claude profile of the fleet would ask about `checkout`; `None`
+/// where one would not, or there is none.
+pub(crate) fn every_claude_asks(cfg: &FleetConfig, checkout: &Path) -> Option<String> {
+    let claude = cfg.profiles.values().filter(|p| claude_setup(&p.kind));
+    let asked: Option<Vec<String>> = claude.map(|p| trust_asked(p, checkout)).collect();
+    asked?.into_iter().next()
+}
+
+/// The sentence that says which trust is missing, for which folder, and the command.
+pub(crate) fn trust_sentence(repo: &str, checkout: &Path, command: &str) -> String {
+    format!(
+        "Claude Code does not trust {} yet, so no Claude agent can start in {repo}. Only you can allow it: in a terminal, run `{command}`, accept its question about the folder, then /exit.",
+        checkout.display()
+    )
 }
 
 /// The config file `kind` reads its MCP servers from, as the pane will see it: claude's

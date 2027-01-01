@@ -664,7 +664,7 @@ async fn run_spawn(
         && claude_trusts_tree(c, &checkout, &tree) == Some(false)
     {
         bail!(
-            "Claude Code would ask to trust {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder",
+            "{CLAUDE_WOULD_ASK} {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder; nothing retries this: spawn again once it is trusted",
             r.repo,
             host.cfg.host,
             crate::lean::trust_command(&checkout, c, h, &prof.unset_env)
