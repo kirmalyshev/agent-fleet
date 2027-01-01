@@ -447,6 +447,7 @@ mod tests {
                 pane: Some("w9:p1".into()),
                 worktree: Some(tree.to_str().unwrap().into()),
                 error: None,
+                model: None,
             }),
         );
         let answered = Event {

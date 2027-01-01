@@ -23,6 +23,7 @@ mod cache;
 mod chat_folder;
 mod checkpoint;
 mod chores;
+mod ci_mark;
 mod ci_time;
 mod cleanup_watch;
 mod cleared;
@@ -84,6 +85,7 @@ mod merge;
 mod mux;
 mod old_trees;
 mod orphanpr;
+mod ownerless;
 #[cfg(test)]
 mod page_source;
 mod pane;
@@ -130,6 +132,7 @@ mod saved;
 mod scan;
 mod scan_held;
 mod scorecard;
+mod scratch_files;
 mod scratch_host;
 mod seat;
 mod seat_move;
@@ -1918,6 +1921,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
             f.extend(doctor::ownerless_findings(&state, &host, &others));
             f.extend(connected::findings(&ctx.cli.instance, &ctx.paths.dir));
+            f.extend(leftovers::findings(&state, &host, &ctx.paths.dir));
             f.extend(leftovers::old::findings(&state, &host, &ctx.paths.dir));
             f.extend(time.finding());
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,

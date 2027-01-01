@@ -1290,6 +1290,22 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
     }
     write_rings(&out, &host, rings).await;
+    // #1563: the marks of CI time. One that was not written is owed again by the next tick.
+    if !*dry_run && replica.is_none() {
+        let (owed, mut book) =
+            crate::ci_mark::look(&gh, &dir, &checkouts, &state, chrono::Utc::now()).await;
+        for owed in owed {
+            let what = format!("INFO {} to {}", owed.ring.reference, owed.ring.to);
+            println!("coordinator tick: {what}");
+            let body = Known::MsgSent(owed.ring.clone());
+            let e = Envelope::new(host.clone(), &ctx.cli.project, body);
+            match out.write(&what, e).await {
+                Ok(()) => book.said(&owed),
+                Err(e) => eprintln!("agent-fleet: tick: {what} not written: {e:#}"),
+            }
+        }
+        book.save(&dir);
+    }
     // A tick that failed above does not count; a quiet one does.
     let completed = tick::completed_path(&dir);
     let before = tick::read_completed(&completed).ok().flatten();

@@ -249,7 +249,9 @@ async fn build(
     )
     .await?;
     let lock = PathBuf::from(common).join(GATE_LOCK);
-    let _held = super::line::take(&lock, a.pr, &a.place, GATE_MAX, say)
+    // A rebuild tells nobody its place.
+    let stands = std::sync::atomic::AtomicU32::new(0);
+    let _held = super::line::take(&lock, a.pr, &a.place, GATE_MAX, say, &stands)
         .await
         .map_err(|e| format!("{e:#}"))?;
     reap_scratch(&co).await.map_err(|e| format!("{e:#}"))?;

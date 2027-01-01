@@ -472,7 +472,7 @@ first machine, and that workers run without asking (`fleet.toml`).
 | `401 Unauthorized: missing or wrong bearer token` | The hub was not restarted after `mint-token`, or the `token` file here is not the copy. Check its size and rights with `ls -l`, never print it. To mint again, first delete the line that starts `host:NAME` from `hub-tokens` in the hub's data directory. |
 | `read token …: No such file` | The copy did not arrive: step D. |
 | `not a host of this instance` | The name in `--host` is wrong, or the host has not reported yet. `agent-fleet ps` shows the names. |
-| `no spawn.result … within 10 min` | The host is down, it serves another session than `SESSION`, or the agent has shown no turn yet and may still begin. Read the host's pane and the agent's; do not start the task again meanwhile. |
+| `no spawn.result … within 10 min` | The message says what is known of the host. It is down, busy, older than the request, or serves another session than `SESSION`, or the agent has shown no turn yet and may still begin. Read the host's pane and the agent's; do not start the task again meanwhile. |
 | `no checkout for OWNER/NAME on this host` | Step F, on the machine the spawn names. |
 | `would ask to trust`, or `never showed its input prompt` with a screen below | The program waits for the person: signed out, a first question, or the folder. Step G. |
 | `no profile "…" in fleet.toml` | Use a name from this machine's `fleet.toml`. |

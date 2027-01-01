@@ -6759,6 +6759,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&a2_spawn_id);
@@ -9244,6 +9245,7 @@ console.log("ok");
             answer: Some("do it".into()),
             reason: "answered in chat".into(),
             standing: None,
+            quoted: None,
         });
         post(&mut h, lead, chat, Some(&card)).unwrap();
         assert_eq!(
@@ -9300,6 +9302,7 @@ console.log("ok");
                 answer: answer.map(Into::into),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -9375,6 +9378,7 @@ console.log("ok");
                 answer: answer.map(Into::into),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(id);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -9489,6 +9493,7 @@ console.log("ok");
             answer: Some("yes".into()),
             reason: "r".into(),
             standing: None,
+            quoted: None,
         });
         let e = Envelope::new(agent(new), "p", body).re(&card);
         h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -9504,6 +9509,7 @@ console.log("ok");
                 answer: None,
                 reason: "stale".into(),
                 standing: None,
+                quoted: None,
             }),
         )
         .re(ask);
@@ -11165,6 +11171,7 @@ console.log("ok");
                 answer: answer.map(str::to_string),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(by), "p", body).re(ask);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -11417,6 +11424,7 @@ console.log("ok");
                 answer: Some("blue".into()),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(chat), "p", words).re(&card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();

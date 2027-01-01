@@ -225,7 +225,7 @@ impl Prover {
             Ok(m) if m.is_file() => return self.judge_worktree(&dir).await,
             _ => return Verdict::failing("its .git cannot be read"),
         }
-        if nothing_in_it(&dir).await {
+        if no_file_in_it(&dir, lent).await {
             return Verdict::default();
         }
         let Some(common) = repos::common_dir(&dir) else {
@@ -426,14 +426,49 @@ fn scratch_in_progress(dir: &Path) -> bool {
     own.is_none_or(|g| super::scratchpad::in_progress(&g))
 }
 
-/// A clone with no commit, no stash and no file: nothing to lose.
-async fn nothing_in_it(dir: &Path) -> bool {
-    let empty =
-        std::fs::read_dir(dir).is_ok_and(|list| list.flatten().all(|e| e.file_name() == ".git"));
-    empty
-        && say(dir, &["rev-list", "--all", "--reflog", "--max-count=1"])
-            .await
-            .is_ok_and(|out| out.is_empty())
+/// A clone with no file in it, in its index or in any commit it holds (refs, stash and reflogs),
+/// whatever its remote is: nothing to lose (#2797). The message of an empty commit is no work.
+/// What cannot be read is no proof, and the other proofs are asked then.
+async fn no_file_in_it(dir: &Path, lent: &BTreeSet<PathBuf>) -> bool {
+    let git = dir.join(".git");
+    let only = |at: &Path, is: fn(&str) -> bool| match std::fs::read_dir(at) {
+        Ok(mut list) => list.all(|e| e.is_ok_and(|e| e.file_name().to_str().is_some_and(is))),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !only(dir, |n| n == ".git")
+        || !only(&git.join("hooks"), |n| n.ends_with(".sample"))
+        // What a submodule left there has commits of its own.
+        || !only(&git.join("modules"), |_| false)
+        || !only(&git.join("worktrees"), |_| false)
+        || lent.contains(dir)
+        || scratch_in_progress(dir)
+    {
+        return false;
+    }
+    let trees = [
+        "--no-replace-objects",
+        "rev-list",
+        "--all",
+        "--reflog",
+        "--format=tformat:%T",
+    ];
+    // A ref can name a file or a folder itself, which no commit shows.
+    let kinds = ["for-each-ref", "--format=%(objecttype) %(*objecttype)"];
+    let (Ok(empty), Ok(trees), Ok(kinds)) = (
+        say(dir, &["hash-object", "-t", "tree", "/dev/null"]).await,
+        say(dir, &trees).await,
+        say(dir, &kinds).await,
+    ) else {
+        return false;
+    };
+    trees
+        .lines()
+        .filter(|l| !l.starts_with("commit "))
+        .all(|tree| tree == empty.trim())
+        && kinds
+            .lines()
+            .all(|k| matches!(k.trim(), "commit" | "tag commit"))
+        && clean(dir, false).await.is_ok()
 }
 
 /// Nothing uncommitted: what `status` shows, and the files git was told not to look at.
@@ -1102,7 +1137,15 @@ pub(crate) async fn left(
     for folder in &folders {
         // The temp dir is emptied at the pane's close; a scratchpad elsewhere by the sweep.
         let goes = match Some(folder) == temp.as_ref() {
-            true => "goes",
+            // A folder with a `keep` stays whole (#3235).
+            true => {
+                let at = folder.clone();
+                let keep = tokio::task::spawn_blocking(move || crate::scratch_files::keep_of(&at));
+                match keep.await {
+                    Ok(crate::scratch_files::Keeping::No) => "goes",
+                    _ => "stays",
+                }
+            }
             false => "goes with the sweep",
         };
         lines.push(stays(folder, checkouts, pr_head, until, goes).await);
@@ -1406,6 +1449,110 @@ mod tests {
         let nested = f.clone_of("nested");
         git(&nested, &["init", "-q", "out/inner"]);
         assert!(why(&nested).await.contains("holds another repository"));
+    }
+
+    /// A trial's stand-in repository: one empty commit, and a remote that never was there.
+    fn stand_in(f: &Fixture, name: &str) -> PathBuf {
+        let at = f.scratch.join(name);
+        std::fs::create_dir(&at).unwrap();
+        git(&at, &["init", "-q", "-b", "main"]);
+        git(
+            &at,
+            &["remote", "add", "origin", "https://example.invalid/o/r"],
+        );
+        git(&at, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        at
+    }
+
+    /// #2797: no lead is asked about a repository with no file in any commit.
+    #[tokio::test]
+    async fn a_repository_of_empty_commits_alone_is_no_work_and_its_scratch_goes() {
+        let f = Fixture::new();
+        let repo = stand_in(&f, "trial");
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        git(&repo, &["tag", "-a", "v1", "-m", "v1"]);
+        git(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        assert_eq!(f.judge(&repo).await.fails, None);
+        put(&f.scratch.join("target/o"), "built");
+        let held = repos::set_aside(&f.scratch, &repos::temp_roots(&f.base))
+            .unwrap()
+            .unwrap();
+        let got = f.settle(&held, no_pr).await;
+        assert!(got.gone && got.kept.is_empty(), "{got:?}");
+    }
+
+    /// #2797: one file anywhere in it, or something that needs it, and the other proofs decide.
+    #[tokio::test]
+    async fn a_file_anywhere_in_a_repository_of_empty_commits_keeps_it() {
+        type Make = fn(&Path);
+        let cases: [(&str, Make); 12] = [
+            ("untracked", |r| put(&r.join("new"), "x")),
+            ("ignored", |r| {
+                put(&r.join(".git/info/exclude"), "new\n");
+                put(&r.join("new"), "x");
+            }),
+            ("staged", |r| {
+                put(&r.join("new"), "x");
+                git(r, &["add", "new"]);
+                std::fs::remove_file(r.join("new")).unwrap();
+            }),
+            ("deleted_later", |r| {
+                put(&r.join("new"), "x");
+                git(r, &["add", "new"]);
+                git(r, &["commit", "-q", "-m", "a file"]);
+                git(r, &["rm", "-q", "new"]);
+                git(r, &["commit", "-q", "-m", "gone again"]);
+            }),
+            ("reflog", |r| {
+                put(&r.join("new"), "x");
+                git(r, &["add", "new"]);
+                git(r, &["commit", "-q", "-m", "a file"]);
+                git(r, &["reset", "-q", "--hard", "HEAD~1"]);
+            }),
+            ("branch", |r| {
+                git(r, &["checkout", "-q", "-b", "side"]);
+                put(&r.join("new"), "x");
+                git(r, &["add", "new"]);
+                git(r, &["commit", "-q", "-m", "a file"]);
+                git(r, &["checkout", "-q", "main"]);
+            }),
+            ("stash", |r| {
+                put(&r.join("new"), "x");
+                git(r, &["stash", "-q", "-u"]);
+            }),
+            ("tagged_file", |r| {
+                put(&r.join("new"), "x");
+                git(r, &["hash-object", "-w", "new"]);
+                git(
+                    r,
+                    &["tag", "file", "c1b0730e0133447badcfd47fd144e254807b06e1"],
+                );
+                std::fs::remove_file(r.join("new")).unwrap();
+            }),
+            ("hook", |r| put(&r.join(".git/hooks/pre-push"), "mine")),
+            ("module", |r| put(&r.join(".git/modules/s/HEAD"), "x")),
+            ("worktree", |r| {
+                git(r, &["worktree", "add", "-q", "--detach", "../beside"]);
+            }),
+            ("merge", |r| put(&r.join(".git/MERGE_HEAD"), "x")),
+        ];
+        for (name, make) in cases {
+            // One each: a worktree of one lies beside it.
+            let f = Fixture::new();
+            let repo = stand_in(&f, name);
+            assert_eq!(f.judge(&repo).await.fails, None, "{name}: before");
+            make(&repo);
+            assert_eq!(
+                f.judge(&repo).await.fails.as_deref(),
+                Some("no connected checkout on this host has its remote"),
+                "{name}"
+            );
+        }
+        let f = Fixture::new();
+        let repo = stand_in(&f, "lent");
+        let lent = BTreeSet::from([real(&repo)]);
+        let mut prover = Prover::new(std::slice::from_ref(&f.checkout), no_pr);
+        assert!(prover.judge(&repo, &lent).await.fails.is_some());
     }
 
     #[tokio::test]
@@ -1740,6 +1887,34 @@ mod tests {
         for f in ["", ".git", ".git/HEAD", ".git/index", ".git/logs/HEAD"] {
             run("touch", &["-c", "-t", "202001010000"], &clone.join(f));
         }
+    }
+
+    /// #3235: of a scratch folder with a `keep` the retire does not say that it goes.
+    #[tokio::test]
+    async fn a_scratch_folder_with_a_keep_is_said_to_stay() {
+        let f = Fixture::new();
+        put(&f.clone_of("proven").join(".env"), "K=1");
+        let said = async || {
+            let checkouts = std::slice::from_ref(&f.checkout);
+            let temp = Some(f.scratch.clone());
+            let data = f.base.join("data");
+            left(
+                "agent:h/s/dv-1",
+                None,
+                &data,
+                temp,
+                BTreeSet::new(),
+                checkouts,
+                no_pr,
+            )
+            .await
+            .unwrap()
+        };
+        let before = said().await;
+        assert!(before.contains("proven goes:"), "{before}");
+        put(&f.scratch.join("keep"), "");
+        let after = said().await;
+        assert!(after.contains("proven stays:"), "{after}");
     }
 
     #[tokio::test]
