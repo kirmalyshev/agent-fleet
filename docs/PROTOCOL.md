@@ -5627,7 +5627,8 @@ than the start. Once a prompt was reported the program is not started a second t
 none of these after 20 s, whose program runs and shows no blocking screen, is left open: the
 request stays unanswered, and the host looks again on each pass, its other starts going on. It
 keeps at most 4 open and begins none meanwhile. At 150 s from the start the requester (else the
-agent's lead) is told `not known yet`. The request is answered ok on a proof; failed when the pane
+agent's lead) is told `not known yet`, by the process that made the start only: a restarted host
+answers the request without that word. The request is answered ok on a proof; failed when the pane
 is back at a shell or gone (`the program ended and no turn of it was seen`), on a blocking screen
 (its cause), or after 15 min, the proof asked once more and the pane closed; where the pane cannot
 be asked about then, failed with nothing closed. Nothing is typed in the line's place. A restarted
