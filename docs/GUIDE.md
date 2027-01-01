@@ -3228,7 +3228,8 @@ any profile, and then needs `--reason` too.
    their first message names; every other program (and T3 Code) has it typed or sent to it once
    it waits at its prompt. Where no turn of that first message is seen within 150 s the spawn
    fails and its pane closes, also when the program was only slow to start one or wrote its
-   session file elsewhere: look at the worktree before you give the task out again.
+   session file elsewhere: look at the worktree before you give the task out again. After a
+   compaction the agent has only its program's own summary of the brief; the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
 4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead
