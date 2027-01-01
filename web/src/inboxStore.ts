@@ -119,7 +119,7 @@ export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: 
 
 /** The place of words typed beside a goal or a note among the drafts (#2724): `draft`, and for a
  *  goal's reword `known`, `why` and the version they were written on. */
-export const wordsPlace = (field: 'reword' | 'no' | 'missing' | 'note', ...ids: string[]) => ['words', field, ...ids].join(':');
+export const wordsPlace = (field: 'reword' | 'no' | 'missing' | 'note' | 'say', ...ids: string[]) => ['words', field, ...ids].join(':');
 /** The oldest go: a proposal somebody else answered leaves its words with nothing to show them. */
 const MOST_WORDS = 20;
 

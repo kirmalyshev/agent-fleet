@@ -19,7 +19,7 @@ use crate::hub::{
     MAX_IMAGE_BYTES, Scope, Shared, app::app_file, board_page, chats, differs, error, files, fonts,
     get_board, get_did, get_disk, get_field, get_flow, get_image, get_kept, get_names,
     get_sent_back, get_stats, get_tokens, goals, operator_only, panes, post_answer, post_dismiss,
-    post_image, post_task, post_undo, reject,
+    post_image, post_task, post_undo, reject, say,
 };
 
 /// The routes a paired phone has: the board's, and no other. The hub gives them the operator's
@@ -35,6 +35,7 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
         .route("/board/dismiss", post(post_dismiss))
+        .route("/board/say", get(say::get_say).post(say::post_say))
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))

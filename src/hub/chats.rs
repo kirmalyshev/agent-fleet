@@ -69,7 +69,7 @@ impl Hub {
                     GivenPhase::Answered { words, .. } => Some(words),
                     GivenPhase::Open => None,
                 };
-                json!({
+                let mut row = json!({
                     "id": id,
                     "words": words,
                     "repo": repo,
@@ -78,7 +78,11 @@ impl Hub {
                     "outcome": outcome,
                     "report": report,
                     "agents": self.started_for(w),
-                })
+                });
+                if let Some(card) = self.report_card(id, w) {
+                    row["card"] = card;
+                }
+                row
             })
             .collect();
         let mut answered: Vec<(&String, &Withdrawn, &String)> = self
