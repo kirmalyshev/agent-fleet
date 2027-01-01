@@ -376,8 +376,11 @@ impl Host {
         if let Err(why) = self.shell_ready(pane, &start.cwd).await {
             return Outcome::NotTyped(why);
         }
-        if let Err(e) = crate::lean::refresh_status_line(&start.settings) {
-            eprintln!("agent-fleet host: start of {agent}: status line: {e:#}");
+        if let Err(e) = crate::lean::guard::admitted(None).await {
+            return Outcome::NotTyped(format!("{e:#}"));
+        }
+        if let Err(e) = crate::lean::refresh_settings(&start.settings) {
+            return Outcome::NotTyped(format!("the guard's entry: {e:#}"));
         }
         if let Err(Stop::Fail(why) | Stop::Refuse(why)) = self.right_shell(agent, pane, start).await
         {
@@ -609,6 +612,7 @@ impl Host {
             if resting(&self.restart_agent(pane).await?) {
                 let plan = self.right_proof(agent, pane).await?.plan();
                 let more = self.restart_asked(agent, &plan).await?;
+                guard_found().await?;
                 // Before the typing lock, never while holding it.
                 let Ok(permit) = permits.clone().acquire_owned().await else {
                     return refuse("no turn to start it");
@@ -627,9 +631,7 @@ impl Host {
                     let Some(shell) = self.shell_pid(pane).await else {
                         return refuse("herdr does not say which shell its pane has");
                     };
-                    if let Err(e) = crate::lean::refresh_status_line(&start.settings) {
-                        eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
-                    }
+                    settings_afresh(&start.settings)?;
                     let mut plan = start.plan();
                     plan.args.extend(more);
                     self.restart_exit(id, agent, pane, &plan).await?;

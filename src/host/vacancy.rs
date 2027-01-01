@@ -715,7 +715,7 @@ impl Host {
             None => self.vacancy_folder(v).await?,
         };
         let handover = aged(handover, v.since, Utc::now());
-        let ready = rotate::prepare(dir, &v.agent, &v.pane, &handover, Some(&folder))?;
+        let ready = rotate::prepare(dir, &v.agent, &v.pane, &handover, Some(&folder)).await?;
         let (pane, workspace) = self
             .fresh_workspace(&ready.name, &folder.to_string_lossy())
             .await
@@ -1274,6 +1274,22 @@ pub(super) mod tests {
         rig.host.pretend_hub(true);
         rig.pass().await;
         assert_eq!(rig.starts(), 1, "at the first pass after it");
+    }
+
+    #[tokio::test]
+    async fn no_guard_no_start_and_the_next_try_once_it_is_back() {
+        let rig = Rig::vacant(false).await;
+        let away = crate::tmpdir::base().unwrap().join("no-guard");
+        std::fs::create_dir_all(&away).unwrap();
+        rig.pass().await;
+        let v = rig.vacancy().await;
+        assert!(v.reason.contains("claude is not started"), "{}", v.reason);
+        assert_eq!((rig.starts(), rig.rooms(), v.made), (0, 0, None));
+        rig.old_pane_untouched();
+        std::fs::remove_dir(&away).unwrap();
+        rig.hurry();
+        rig.pass().await;
+        assert_eq!(rig.starts(), 1);
     }
 
     #[tokio::test]
