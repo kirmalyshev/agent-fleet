@@ -345,6 +345,10 @@ mod interrupt_tests {
             // SAFETY: only async-signal-safe calls between fork and exec; 0 is the terminal.
             unsafe {
                 cmd.pre_exec(|| {
+                    // A test run in the background of a script ignores both, and the shell would
+                    // hand that on: ctrl-c would end nothing it runs.
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                     libc::setsid();
                     match libc::ioctl(0, libc::TIOCSCTTY as _, 0) {
                         -1 => Err(std::io::Error::last_os_error()),
@@ -456,7 +460,8 @@ mod interrupt_tests {
             }
         };
         assert!(bare(true).await, "the shell at its prompt");
-        run("/bin/sh -c 'sleep 600; true'");
+        run("/bin/sh -c 'echo $((1+60000)); sleep 600; true'");
+        assert!(Shell::says(&said, "60001", Duration::from_secs(60)).await);
         assert!(bare(false).await, "a script that stays");
         shell.lock().unwrap().pty.type_in("\u{3}");
         assert!(bare(true).await, "and gone again");
