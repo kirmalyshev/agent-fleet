@@ -613,10 +613,10 @@ mod tests {
             })
         };
         let other = |text: &str| waits(MergeWait::Other { text: text.into() });
-        let second = other("gate of #8, 2nd in line (since 07:20Z)");
+        let second = other("the merge gate of #8 runs first; 2nd in line (since 07:20Z)");
         assert_eq!(at(placed(8, 2), 41), second);
         assert_eq!(at(placed(8, 2), 41), None, "time passing is no change");
-        let first = other("gate of #8, 1st in line (since 07:20Z)");
+        let first = other("the merge gate of #8 runs first; next in line (since 07:20Z)");
         assert_eq!(at(placed(8, 1), 41), first);
         let update = update_wait(Some("abc".into()));
         let said = at(GateStep::Waits(update.clone()), 42);

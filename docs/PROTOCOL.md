@@ -2027,7 +2027,7 @@ live one tries the lock.
   before.
 
 A wait behind the gate of a named PR says its place (1 is the next) and when its merge was asked for:
-`gate of #6, 2nd in line (since 07:20Z)`. The host writes it as `merge.waiting` of kind `other`, which
+`the merge gate of #6 runs first; 2nd in line (since 07:20Z)`, `next in line` for the first. The host writes it as `merge.waiting` of kind `other`, which
 every reader knows, and again only when those words change. The typed `place` and `since` of kind
 `gate` are read by every reader since #2980 and written by no host: that waits for every hub and host.
 

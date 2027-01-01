@@ -3616,7 +3616,7 @@ impl MergeWait {
     }
 }
 
-/// "1st", "2nd", "3rd", "4th" ... "11th" ... "21st".
+/// "2nd", "3rd", "4th" ... "11th" ... "21st".
 fn ordinal(n: u32) -> String {
     let suffix = match (n % 10, n % 100) {
         (_, 11..=13) => "th",
@@ -3641,7 +3641,11 @@ impl std::fmt::Display for MergeWait {
                 place: Some(place),
                 since,
             } => {
-                write!(f, "gate of #{pr}, {} in line", ordinal(*place))?;
+                write!(f, "the merge gate of #{pr} runs first; ")?;
+                match place {
+                    1 => f.write_str("next in line")?,
+                    n => write!(f, "{} in line", ordinal(*n))?,
+                }
                 since.map_or(Ok(()), |t| write!(f, " (since {})", t.format("%H:%MZ")))
             }
             Self::Gate { pr, .. } => write!(f, "the merge gate of #{pr} runs first"),
@@ -5076,7 +5080,7 @@ mod tests {
         ));
         assert_eq!(
             read.why.to_string(),
-            "gate of #6, 2nd in line (since 07:20Z)"
+            "the merge gate of #6 runs first; 2nd in line (since 07:20Z)"
         );
         assert_eq!(serde_json::to_value(&read).unwrap(), new);
         let odd = serde_json::json!({"why": {"kind": "gate", "pr": 6, "places": 2}});
@@ -5093,7 +5097,7 @@ mod tests {
             since: Some("2026-01-01T07:20:59Z".parse().unwrap()),
         };
         let json = |why: MergeWait| serde_json::to_value(why.written()).unwrap();
-        let text = "gate of #6, 2nd in line (since 07:20Z)";
+        let text = "the merge gate of #6 runs first; 2nd in line (since 07:20Z)";
         assert_eq!(
             json(placed(2)),
             serde_json::json!({"kind": "other", "text": text})
@@ -5102,15 +5106,16 @@ mod tests {
         assert_eq!(json(MergeWait::gate(6)), old);
         let said = |n| placed(n).to_string();
         for (n, word) in [
-            (1, "1st"),
+            (1, "next"),
             (3, "3rd"),
             (4, "4th"),
             (11, "11th"),
             (12, "12th"),
+            (21, "21st"),
         ] {
-            assert!(said(n).contains(&format!(" {word} in line")), "{}", said(n));
+            let want = format!("; {word} in line (since 07:20Z)");
+            assert!(said(n).ends_with(&want), "{}", said(n));
         }
-        assert!(said(21).contains(" 21st "), "{}", said(21));
     }
 
     #[test]

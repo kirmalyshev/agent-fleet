@@ -2143,7 +2143,8 @@ mod tests {
                 .into_event(),
         );
         let out = ps(&s, Utc::now(), &Default::default());
-        let line = "merge o/r#9 on box waits: gate of #6, 2nd in line (since 07:20Z)";
+        let line = "merge o/r#9 on box waits: the merge gate of #6 runs first; \
+                    2nd in line (since 07:20Z)";
         assert!(out.lines().any(|l| l == line), "{out}");
     }
 
