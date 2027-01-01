@@ -226,6 +226,9 @@ fn queue_said(
     let Some((typed, at)) = read(&paths.dir, transcript, from) else {
         return;
     };
+    // Sent already, by a command of this turn (`keep_typed_now`).
+    let early = early_file(&cursor);
+    let sent = std::fs::read_to_string(&early).unwrap_or_default();
     if !typed.is_empty() {
         // A forced handover asks this (#2506).
         let heard = heard_file(&cursor);
@@ -236,7 +239,9 @@ fn queue_said(
         let client =
             crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
         let reply = input["last_assistant_message"].as_str().unwrap_or_default();
-        let typed = typed.iter().map(|t| (Speaker::Person, t.as_str()));
+        let typed = (typed.iter())
+            .filter(|t| !sent.lines().any(|m| m == crate::typed::mark(t)))
+            .map(|t| (Speaker::Person, t.as_str()));
         let reply = (!reply.trim().is_empty()).then_some((Speaker::Agent, reply));
         for (speaker, text) in typed.chain(reply) {
             let most = match speaker {
@@ -259,6 +264,69 @@ fn queue_said(
         }
     }
     crate::typed::save_read(&cursor, transcript, at);
+    let _ = std::fs::remove_file(early);
+}
+
+/// Where the hooks of `agent` say its session's transcript is.
+fn transcript_file(paths: &Paths, agent: &str) -> std::path::PathBuf {
+    let mut name = paths
+        .dir
+        .join("said")
+        .join(file_part(agent))
+        .into_os_string();
+    name.push(".transcript");
+    name.into()
+}
+
+fn early_file(cursor: &Path) -> std::path::PathBuf {
+    let mut name = cursor.as_os_str().to_owned();
+    name.push(".early");
+    name.into()
+}
+
+/// Sends the hub what a person typed in `agent`'s pane and no turn's end has sent yet, before a
+/// command that quotes them (#3306). The turn's end leaves out what went from here.
+pub(crate) async fn keep_typed_now(
+    paths: &Paths,
+    project: &str,
+    agent: &str,
+    program: &str,
+    client: &crate::client::Client,
+) -> anyhow::Result<()> {
+    let read = crate::program::Program::of(program).and_then(|p| p.typed);
+    let named = std::fs::read_to_string(transcript_file(paths, agent));
+    let (Some(read), Ok(transcript)) = (read, named) else {
+        return Ok(());
+    };
+    let transcript = Path::new(&transcript);
+    let cursor = paths.dir.join("said").join(file_part(agent));
+    let from = crate::typed::read_up_to(&cursor, transcript);
+    let Some((typed, _)) = read(&paths.dir, transcript, from) else {
+        return Ok(());
+    };
+    let early = early_file(&cursor);
+    let mut sent = std::fs::read_to_string(&early).unwrap_or_default();
+    for line in typed {
+        let mark = crate::typed::mark(&line);
+        if sent.lines().any(|m| m == mark) {
+            continue;
+        }
+        let text = kept(&line, PROMPT_KEPT);
+        let body = Known::SaidKept(SaidKept {
+            speaker: Speaker::Person,
+            chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+            text: Some(text),
+        });
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: agent.to_string(),
+        };
+        client.write(&Envelope::new(actor, project, body)).await?;
+        sent.push_str(&mark);
+        sent.push('\n');
+        std::fs::write(&early, &sent)?;
+    }
+    Ok(())
 }
 
 /// Spools the `msg.read` of each tell `hook unread` handed `agent` that the transcript now shows.
@@ -289,6 +357,16 @@ pub(crate) fn before_send(
     // Only queued here; the signal's own flush sends them.
     queue_shown(paths, project, agent);
     note_still(&paths.dir, agent, signal, input);
+    // For a command of this turn that quotes what was typed (`keep_typed_now`).
+    if let Some(transcript) = input["transcript_path"].as_str()
+        && input.get("agent_id").is_none()
+    {
+        let file = transcript_file(paths, agent);
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, transcript);
+    }
     if signal == "turn_end" {
         let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
         queue_turn_read(paths, project, agent, program, transcript);

@@ -1838,6 +1838,19 @@ If you wire the hooks in both files, keep each command byte-identical: Claude Co
 identical command once, but a differently spelled one (a full path) twice, and two `hook unread`s
 show each tell twice.
 
+These lines are for a claude that you start. One that the fleet starts has its hooks from the fleet,
+a worker, a lead and the coordinator, also in its T3 Code chat, but no other agent in T3 Code. Its `hook bash`
+names agent-fleet by its full path and, where that is gone, takes the one on the PATH. With neither
+there, or when the guard ends badly or takes over 20 seconds, the command is refused with words that
+say why. So:
+
+- Such a claude is not started, restarted or handed a task while agent-fleet is at neither place.
+- While you update agent-fleet, a command waits up to 5 seconds for it. `self-update` does not take
+  a build whose guard fails on a harmless command.
+- When it stays away, the host tells the agent's lead once, or you by a card, and `doctor` says it as
+  `guard`. Install agent-fleet again. An agent whose path changed gets the new one with
+  `agent-fleet restart <agent>`.
+
 - `hook bash` refuses a raw `kill`, `pkill` or `killall` (use `agent-fleet kill`, which will not
   kill another agent's work), an agent started outside herdr (use `agent-fleet spawn`), a
   `herdr pane send-text|send-keys|run` or `herdr agent prompt|send-keys` into another agent's
@@ -1955,6 +1968,18 @@ show each tell twice.
   Without one, or when it fails or takes over 5 s, they show context used and the 5 hour and
   week limits with their reset times. It is read when the agent starts; for one already running,
   `agent-fleet restart` reads it again.
+- A Claude Code the fleet starts, the coordinator too, draws in the
+  [classic renderer](https://code.claude.com/docs/en/fullscreen) (`tui` in the fleet's own
+  settings file), so that the multiplexer keeps its text and Panes can read it back. The price, in
+  those panes only: you give up what the fullscreen renderer adds, such as mouse clicks, an input
+  box that stays at the bottom, and its flat memory in long conversations. A fullscreen choice
+  you saved (`/tui fullscreen`) reaches the agents too: their History then shows one screen. To keep
+  yours and have the agents alone classic, set `env = { CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN = "1" }`
+  in their profile in `fleet.toml`. The coordinator has no profile: for it, put `"tui": "default"` in
+  `.claude/settings.local.json` of the folder it starts in. A Claude Code below 2.1.110 gets no
+  setting. An agent that runs keeps what it has until its next fresh start.
+- Claude Code may offer its fullscreen renderer when it starts. The fleet never answers: the spawn
+  fails and says so. Answer it once in a `claude` of your own.
 
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)
@@ -2561,9 +2586,11 @@ herdr says only that no row is above, which is also so for a pane that has print
 screen. Scroll such a program in its own terminal.
 
 Which renderer a Claude Code uses follows its own rules: its environment variables, its `tui`
-setting, and else its own default, which depends on your setup. A spawned claude and the
-coordinator do not read your user settings, so your `tui` setting there does not reach them; it
-reaches one you started yourself and then adopted.
+setting, and else its own default, which depends on your setup. For a claude it starts, the
+coordinator too, the fleet names the renderer itself: the one you saved, and the classic one when
+you saved none. So a saved fullscreen choice reaches the agents, and History then shows one screen.
+How to have the agents alone classic is said where the guide tells what a spawned claude is given.
+A claude you started yourself and then adopted keeps its own rules.
 
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
@@ -3246,7 +3273,12 @@ any profile, and then needs `--reason` too.
 
 1. **Issue.** One issue, one branch, one pull request.
 2. **Spawn.** The host makes a worktree and a branch for the agent, runs the `ready` hook,
-   starts the program in a herdr pane and types the brief into it.
+   starts the program in a herdr pane with its brief: claude and codex get it in a file that
+   their first message names; every other program (and T3 Code) has it typed or sent to it once
+   it waits at its prompt. Where no turn of that first message is seen within 150 s the spawn
+   fails and its pane closes, also when the program was only slow to start one or wrote its
+   session file elsewhere: look at the worktree before you give the task out again. After a
+   compaction the agent has only its program's own summary of the brief; the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
 4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead
@@ -3470,6 +3502,15 @@ yes does not wait for it.
 
 Agents write links: a goal and a task can carry up to 20, with `agent-fleet goal link <goal> <url>`
 and `task link <task> <url>`; `--source` marks where the work came from, `--remove` takes one away.
+
+### Ending a goal by telling the coordinator
+
+Tell the coordinator clearly that a goal is reached, or to give it up: in its pane, from the board,
+or in an answer on a card. It ends the goal with `agent-fleet goal end <goal> --reached|--given-up
+--said "<your words>"`. The hub takes only whole sentences or lines that you wrote in the last 7
+days, since the goal was made or last reopened; one word, such as "yes", is no order, and two words
+count only when they are all you wrote at once. A question keeps its question mark. Only you open it again,
+with **Reopen** on the goal's page.
 
 ### The order of projects
 

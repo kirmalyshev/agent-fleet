@@ -635,7 +635,20 @@ The phase. A new version keeps a goal `proposed` or `open`, and puts a `closing`
 | closing | `goal.closed` naming this proposal | the person | reached or dropped |
 | closing | `goal.returned` naming this proposal | the person, its writer | open |
 | open, closing | `goal.closed` naming none | the person | reached or dropped |
+| open, closing | `goal.closed` with `why`, naming the proposal or none | the coordinator | reached or dropped |
 | reached, dropped | `goal.reopened` naming that close | the person | open |
+
+**The coordinator ends a goal on the person's words** (#3306, `goal end`). `why` is the words. The
+hub takes an agent's `goal.closed` from the coordinator alone, and only where the words are whole
+sentences or lines, spacing aside, of what the person wrote: a line they typed in the
+coordinator's pane (`said.kept`, without what they pasted and without a fleet tell), a text of
+theirs from the board, or their answer on a card; among the newest 2000 such records, written after
+the goal was made and last reopened, and in the last 7 days. A `.`, `!` or `…` at the quote's end
+may be left out, a `?` may not. A quote of one word is refused; one of two words counts only as all
+of one such record. The command sends
+the typed lines the turn's end has not sent yet before it writes. The goal keeps who ended it and
+the words; only the person reopens it. This guards against a mistake and against other agents'
+text, not against a coordinator that writes its own `said.kept`.
 
 Who answers: nobody, unconfirmed, or confirmed at a version. `goal.given` to another leaves it
 unconfirmed (a lead that writes its own goal is confirmed at 1), `goal.confirmed` with the current
@@ -2341,6 +2354,7 @@ how many worktrees may hold any of a set of resources at once.
 | `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU (the machine `[doctor]` limits); an agent's finding names the top three resident-memory holders on its host |
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles, and files that 10 or more worked worktrees change, aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
+| `guard` | a claude here with the fleet's settings whose guard is neither at the path they name nor on its `PATH`; found on the `PATH` alone, or a `PATH` that cannot be read, is said as such. Each names what mends it |
 | `missing` | a connected checkout whose `.agent-fleet/rebuild.sh` at the default branch has a line `# needs-bun: <file>` (#1989), and neither this shell's `PATH` nor `$BUN_INSTALL` (else `~/.bun`) holds the Bun that `packageManager` in that file names: `agent-fleet merge` here cannot rebuild the built files. The script is read, never run. A host service that merges has a `PATH` of its own, which this does not see. Reported only |
 | `ownerless` | a linked worktree on this host that no agent is in, no spawn record names and no mark gives an owner (#1830): its size, the unpushed commits, uncommitted files and running processes that hold it, and the likely maker when its name fits one agent — a hint, not a proof. The host follows them up (below) |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
@@ -4323,8 +4337,18 @@ hook does not see runs unqueued, unless the script queues it itself.
     "command": "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash" } ] } ] } }
 ```
 
-The guard passes everything when the binary is absent, and an exit 2 refusal still
-blocks the tool call when it is there.
+This line, for a claude a person starts, does nothing where agent-fleet is not installed, and an exit 2
+refusal still blocks the tool call when it is there.
+
+The settings the fleet gives its own claude (`src/lean/guard.rs`) name the program by its full path,
+the one that stays across an install, with `AGENT_FLEET_HOOK_SECS=20`. Where that file is gone the
+line takes `agent-fleet` from the `PATH`; while neither is there it looks again each second, five
+times, and then refuses. It hands on the guard's 0 and 2, and every other end is a refusal. Only
+"neither" refuses a start, before a tree, a pane or `/exit`; a return after a crash is then held and
+tried again. A restart writes the line anew. The host looks at each scan (`src/host/guards.rs`): gone
+at two in a row is one `BLOCKED` tell to the lead (reference `guard`), or one card where nobody is
+above, withdrawn once it is found. The coordinator's chat in T3 Code has the same line from its
+folder's settings, and a move there ends nobody while the guard cannot be found.
 
 **A claude widened to no questions** (#2894; nothing marks one yet). Where the hook's environment
 holds `AGENT_FLEET_WIDE` (not empty) and the payload's `permission_mode` is `bypassPermissions`
@@ -4346,8 +4370,7 @@ does not set them); a line nested more than 4 deep; and a call it cannot read. `
 known. A clear beginning of a refused long option of git counts as that option. A line with a `#`
 is judged in each of the three readings, each with its own folder and branch. It reads
 `Monitor`'s `command` too. The hook of such an agent is matched on `Bash|exec|Monitor` and is
-`agent-fleet hook bash || exit 2`, so a missing or failing program refuses. Every other agent's
-hook and answers are unchanged. It guards against a slip; docs/GUIDE.md lists what it does not
+`agent-fleet hook bash || exit 2`, so a missing or failing program refuses. It guards against a slip; docs/GUIDE.md lists what it does not
 see.
 
 ## Every agent runs in herdr
@@ -5275,7 +5298,7 @@ which the check takes only when a folder above the worktree is trusted too. When
 holds, the spawn fails at once with `Claude Code would ask to trust <repo> …` and the command to
 run there once, before any tree or pane is made (#489). A fresh tree goes by its checkout's trust
 (or the path a handoff plans, trusted itself). A config it cannot read decides nothing.
-For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
+Where the brief is typed to a codex or claude agent, the host reads the pane once it is idle or done, before it, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
 (`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
@@ -5587,7 +5610,27 @@ objects). With `packed` the count stays flat; a rebuild after a one-line edit to
 of 3 s. A final
 checked ctrl-c immediately precedes `agent.start`; before it, a profile with
 `browser = false` drops the program's browser tools (Browser tools below). `agent.start` retries `agent_pane_busy` for 10 tries
-2 s apart. The brief goes out the way that
+2 s apart.
+
+A claude or codex agent is given its brief with the start (#3290). Before `agent.start` the host
+writes it to `brief/brief.md` in the agent's scratch (file 0600, folder 0700), and the program's
+arguments end with `--` and one line: that the file is the brief the fleet gives this agent, to be
+read and followed, and read again after a compaction. Nothing of the brief is typed. Claude Code
+may read that folder without asking. The file lives and goes with the scratch. The line is in no
+start record, and a restart or a hand-off that copies a running agent's arguments leaves it out.
+The brief counts as taken when the program reports the prompt, its session file holds that line
+as a user's message written since the start (`projects/<tree>/` under the Claude config dir,
+`sessions/<day>/` under `CODEX_HOME`; the first 1 MiB of a file), or the agent is seen `working`,
+within 150 s; `done` and `idle` prove nothing, and a screen that cannot be read is read again
+until the time is up. A report made before the multiplexer could name the program (`?`) counts
+here, and no report older than the start. Once a prompt was reported the program is not started
+a second time. Else the spawn fails (`the agent was started with
+its brief as its first message and no turn of it was seen`, a blocking screen's cause, or `the
+program ended and no turn of it was seen`, which asks for a look at the worktree before the task
+is given out again), and nothing is typed in its place. A profile whose
+arguments hold `--` of its own, T3 Code and every other program are given the brief as below.
+
+To a program that takes none, the brief goes out the way that
 works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as
 `done`, never `idle`), `agent.prompt` waiting for working|blocked|done (30 s), one Enter and a wait
 for working|blocked (15 s; `done` is where the agent rested before the brief) on a stall — the
@@ -6372,7 +6415,7 @@ take a program made on GitHub instead of building, and need no seat in the heavy
 | Linux x86_64 or Apple Silicon Mac following releases | the newest release's own | `release-build.yml` on `refs/heads/release-candidate/<version>` |
 
 Both name the commit as signer and source and refuse a self-hosted runner, and the program's
-`--version` must name the commit. A release is taken only when its commit is on `main`, checked
+`--version` must name the commit, and its guard is asked as below. A release is taken only when its commit is on `main`, checked
 before anything is fetched: the release's ref is a branch, so this is what makes its workflow
 `main`'s. A Mac following `main` builds.
 
@@ -6423,7 +6466,9 @@ binary's own commit, not merely at the clone's `HEAD`, because a failed or skipp
 already have moved `HEAD`; a source change pulled once is never forgotten. Otherwise it runs
 `cargo install --locked --path <clone> --root <tmp>` (the `cargo` beside its own binary, else the
 one on `PATH`) with `<tmp>` in its binary's directory, runs the build's `--version` and refuses
-one that does not name the pulled head (the old binary stays, the answer is not ok), and renames
+one that does not name the pulled head (the old binary stays, the answer is not ok), asks its
+`hook bash` about a harmless `ls` and refuses a build that does not pass it in 10 seconds, in an
+empty home and with no word of hub, token or pane, and renames
 the build over its binary — never overwriting it in place, which kills a running binary on
 macOS. Otherwise the host answers
 `update.result` (`replaced` with the commit it will run, or `failed` with the commit it still
