@@ -1696,7 +1696,7 @@ async fn swap(
     }
     // The turn's end may be an hour after the first check.
     if let Some(folder) = folder {
-        folder_reachable(sock, pane, folder.path)
+        folder_reachable(sock, pane, folder.path, crate::setup::ROTATES_TO)
             .await
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
@@ -2031,11 +2031,11 @@ pub const CD_WAIT: Duration = Duration::from_secs(30);
 
 /// Everything that can be proved while the old session still holds `pane`: it is refused here,
 /// before the session is told to exit, so no coordinator is lost.
-pub async fn folder_reachable(sock: &Mux, pane: &str, folder: &Path) -> Result<()> {
+pub async fn folder_reachable(sock: &Mux, pane: &str, folder: &Path, program: &str) -> Result<()> {
     if !folder.is_dir() {
         bail!("coordinator.cwd {} is no folder any more", folder.display());
     }
-    if crate::lean::root_would_ask_trust(folder) {
+    if crate::program::start::claude_setup(program) && crate::lean::root_would_ask_trust(folder) {
         bail!(
             "claude does not trust {}: run `{}` once and accept, then try again",
             folder.display(),

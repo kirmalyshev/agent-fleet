@@ -257,12 +257,13 @@ const RULES: [Rule; 14] = [
 const SETUP_TEST: &str = "setup's test";
 
 /// The names of the cards the program writes itself. `ask` offers none of them.
-const PROGRAMS: [&str; 7] = [
+const PROGRAMS: [&str; 8] = [
     SETUP_TEST,
     "only a person can clear it",
     "only a person decides on work nobody owns",
     "only a person decides to add a cleanup",
     "only a person may touch what stands in a terminal",
+    "only a person may add money or raise a key's limit",
     "only a person runs setup",
     "a chat joins the fleet only on your yes",
 ];

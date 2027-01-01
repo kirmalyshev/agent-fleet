@@ -118,6 +118,9 @@ pub(super) struct Plan {
     settings: Option<PathBuf>,
     args: Vec<String>,
     cwd: String,
+    /// What the program is asked with before its start (`Start::proof`).
+    env: BTreeMap<String, String>,
+    unset: Vec<String>,
 }
 
 /// Why a restart stopped short.
@@ -468,7 +471,32 @@ impl Host {
             settings,
             args,
             cwd,
+            // The pane's shell keeps its environment, so the resumed one has the running one's.
+            // A test's process is no program's: its PATH would name the machine's own.
+            env: (proc["pid"].as_u64().filter(|_| !cfg!(test)))
+                .and_then(|p| crate::platform::environ(u32::try_from(p).ok()?))
+                .map(|e| variables(&e))
+                .unwrap_or_default(),
+            unset: Vec::new(),
         })
+    }
+
+    /// What the program must say before it is started again, since it may be another version by now,
+    /// and the arguments that version needs beside the plan's.
+    async fn restart_asked(&self, agent: &str, plan: &Plan) -> Result<Vec<String>, Stop> {
+        let Plan {
+            kind, args, cwd, ..
+        } = plan;
+        let bin = crate::tmpdir::bin(agent);
+        let program = crate::program::start::found(kind, &plan.env, bin.as_deref());
+        let proof = crate::program::Program::of(kind).and_then(|p| p.start.proof);
+        let told = match cfg!(test) {
+            true => Some(Default::default()),
+            false => told_by(&plan.env, proof.map_or(&[], |p| p.env)),
+        };
+        crate::program::start::proved(kind, program, told, args, cwd, &plan.env, &plan.unset)
+            .await
+            .map_err(|e| Stop::Refuse(format!("{e:#}. Nothing was closed")))
     }
 
     /// Why the prompt line or the screen forbids `/exit` now.
@@ -516,11 +544,14 @@ impl Host {
             return refuse("this host does not widen a permission level; nothing was done");
         }
         // What can never work is said at once, not after the wait.
-        self.restart_plan(agent, pane, &mcp).await?;
+        let plan = self.restart_plan(agent, pane, &mcp).await?;
+        self.restart_asked(agent, &plan).await?;
         let deadline = tokio::time::Instant::now() + WAITS.idle;
         let (plan, _busy) = loop {
             let got = self.restart_agent(pane).await?;
             if resting(&got) {
+                // Again: the wait may have been long. Before the typing lock, never under it.
+                let more = self.restart_asked(agent, &plan).await?;
                 let Some(_typing) = self.typing_lock().await else {
                     return refuse("another program is typing into a pane; nothing was sent");
                 };
@@ -529,7 +560,8 @@ impl Host {
                     let Some(busy) = self.busy_guard(format!("restart of {agent}")) else {
                         return Err(Stop::Later);
                     };
-                    let plan = self.restart_plan(agent, pane, &mcp).await?;
+                    let mut plan = self.restart_plan(agent, pane, &mcp).await?;
+                    plan.args.extend(more);
                     self.restart_screen(pane, &plan.kind).await?;
                     // Before `/exit`, so a failed write leaves the agent as it is; claude reads
                     // the file only as it starts.
@@ -764,6 +796,22 @@ pub(super) fn procs_of(info: &Value, kind: &str) -> Vec<(Value, Vec<String>)> {
         .collect();
     procs.sort_by_key(|(p, _)| p["pid"] != info["foreground_process_group_id"]);
     procs
+}
+
+/// A process's variables, as `platform::environ` reads them.
+fn variables(environ: &[u8]) -> BTreeMap<String, String> {
+    let text = String::from_utf8_lossy(environ);
+    let pairs = text.split('\0').filter_map(|v| v.split_once('='));
+    pairs.map(|(k, v)| (k.into(), v.into())).collect()
+}
+
+/// What a program started where `env` is read from gets of `vars`, and none of this process's own.
+/// `None`: it could not be read. A Mac leaves a protected program's out and says nothing, so one
+/// with neither `HOME` nor `PATH` is no answer.
+fn told_by(env: &BTreeMap<String, String>, vars: &[&str]) -> Option<crate::program::start::Told> {
+    let read = ["HOME", "PATH"].iter().any(|v| env.contains_key(*v));
+    let told = vars.iter().map(|v| (v.to_string(), env.get(*v).cloned()));
+    read.then(|| told.collect())
 }
 
 /// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
@@ -1010,6 +1058,9 @@ mod tests {
             if !self.running {
                 return "$ \n".into();
             }
+            if self.kind == "codex" {
+                return "› \n\n".into();
+            }
             let rule = "─".repeat(20);
             format!("{rule}\n❯ {}\n{rule}\n{}\n", self.typed, self.below)
         }
@@ -1041,7 +1092,7 @@ mod tests {
                 }
                 "agent.read" => json!({ "read": { "text": self.screen() } }),
                 "pane.process_info" => {
-                    let mut argv = vec!["claude".to_string()];
+                    let mut argv = vec![self.kind.clone()];
                     match self.starts.last() {
                         _ if p["pane_id"] != "w:1" => argv.extend(self.other_args.clone()),
                         Some(s) => argv.extend(args_of(s)),
@@ -2988,6 +3039,80 @@ mod tests {
         let view = f.host.view().unwrap();
         assert_eq!(view.state.agents.get(AGENT).unwrap().session, session);
         assert!(!f.host.restart_holds("w:1"));
+    }
+
+    /// The codex it runs as may be another version by now, which would skip the guard: it is
+    /// asked before `/exit`. One from before the guard has none to ask about.
+    #[tokio::test]
+    async fn a_codex_that_would_skip_its_guard_is_not_restarted() {
+        let guard = crate::program::codex_guard_args();
+        let none = json!({ "id": 2, "result": { "data": [] } });
+        for (args, said, done) in [
+            (guard.clone(), None, true),
+            (
+                guard
+                    .iter()
+                    .cloned()
+                    .chain(["--no-daemon".into()])
+                    .collect(),
+                None,
+                true,
+            ),
+            (guard, Some(none.clone()), false),
+            (
+                vec!["--model".to_string(), "x".to_string()],
+                Some(none),
+                true,
+            ),
+        ] {
+            crate::program::codex_stand_in(said);
+            let f = fx(|f| {
+                f.kind = "codex".into();
+                f.args = args.clone();
+            })
+            .await;
+            let r = f.restart().await;
+            let fake = f.fake.lock().unwrap();
+            if done {
+                assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+                // One from before the switch gets it now; one with no guard stays as it was.
+                let started = args_of(&fake.starts[0])[2..].to_vec();
+                let mut want = args.clone();
+                if args.len() == 4 {
+                    want.push("--no-daemon".into());
+                }
+                assert_eq!(started, want);
+            } else {
+                assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+                assert!(
+                    r.text.contains("does not run the fleet's guard"),
+                    "{}",
+                    r.text
+                );
+                assert!(fake.prompts.is_empty() && fake.starts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_environment_that_is_empty_was_not_read() {
+        let vars = ["CODEX_HOME", "HOME"];
+        for none in [&b""[..], b"\0\0", b"CODEX_HOME=/x\0"] {
+            assert_eq!(told_by(&variables(none), &vars), None);
+        }
+        let told = told_by(&variables(b"HOME=/h\0PATH=/a\0"), &vars).unwrap();
+        assert_eq!(told["HOME"].as_deref(), Some("/h"));
+        assert_eq!(
+            told["CODEX_HOME"], None,
+            "taken out, not left to the host's own"
+        );
+    }
+
+    #[test]
+    fn a_process_s_variables_are_read_whole() {
+        let got = variables(b"PATH=/a:/b\0CODEX_HOME=/x=y\0odd\0");
+        let want = [("PATH", "/a:/b"), ("CODEX_HOME", "/x=y")];
+        assert_eq!(got, want.map(|(k, v)| (k.into(), v.into())).into());
     }
 
     /// #1271: a lean claude runs without herdr's session hook, so herdr never names its session;

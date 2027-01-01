@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::account::{Account, Floor, Floors, Gate, Quota, QuotaProbe, Run, Sessions, ts, ts_str};
 use super::screen::{ProgramScreen, StateReader, USUAL, plain};
-use super::start::{At, BeforeBrief, Coordinator, SCRATCH, Setup, Start, TREE, WIDE};
+use super::start::{At, BeforeBrief, Coordinator, Guard, SCRATCH, Setup, Start, TREE, WIDE};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
@@ -44,11 +44,13 @@ pub(super) const AGY: Program = Program {
         home: None,
         before_brief: BeforeBrief::Nothing,
         args: Some(args),
+        proof: None,
         log_flag: Some("--log-file"),
         resume: None,
         resume_word: "--resume",
         command_env: None,
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::USUAL,
+        guard: Guard::InTree,
         strongest: &[],
         t3code: None,
     },
@@ -100,6 +102,7 @@ pub(super) const AGY: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking {
         levels: &[
             &["--mode", "accept-edits"],

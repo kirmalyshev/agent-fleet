@@ -421,6 +421,7 @@ impl Own {
             ["-c", v] => {
                 v.starts_with("projects={")
                     || *v == "check_for_update_on_startup=false"
+                    || crate::program::CODEX_GUARD.iter().any(|g| v.starts_with(g))
                     || (v.starts_with("mcp_servers.") && v.ends_with(".enabled=false"))
             }
             // The log file the host gives a program that writes its failures there.

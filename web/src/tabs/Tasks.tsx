@@ -4,26 +4,27 @@ import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
 import {MultiSelector} from '@astryxdesign/core/MultiSelector';
 import {proportional, Table, useTableSortable, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {readAddress} from '../address.ts';
-import {AgentLink} from '../agentLink.tsx';
+import {AgentLink, useRunsOn} from '../agentLink.tsx';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
 import {ForGoal} from '../ForGoal.tsx';
 import type {KTask} from '../kanban.ts';
 import {Cell, State, Tag} from '../Cells.tsx';
-import {ExtLink} from '../ExtLink.tsx';
 import {shortId} from '../findings.ts';
-import {webUrl} from '../inbox.ts';
+import {waitWords} from '../waits.ts';
 import {opened} from '../opened.ts';
 import {Page} from '../Page.tsx';
 import {count, offWords, partialWords, priceNote, type Sum} from '../tokens.ts';
 import {gateRows, taskChoices, taskRows, type GateRow, type TaskRow} from '../tables.ts';
-import {FACETS, NO_OWNER, NO_VIEW, readView, stateWord, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
+import {FACETS, NO_OWNER, NO_VIEW, readView, stateWord, taskAddress, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Gone, Members} from './marks.tsx';
+import {Members} from './marks.tsx';
 import type {TabProps} from './tab.ts';
+import {TaskPage} from './TaskPage.tsx';
 
 type Row = TaskRow & Record<string, unknown>;
 type Run = GateRow & Record<string, unknown>;
@@ -66,17 +67,12 @@ function withTokens(columns: TableColumn<Row>[], tasks: Record<string, Sum> | un
 
 const code = (t: Row) => t.id.replace(/^task:/, '');
 
-// An address from data is a link only when it is a web address.
-const titleLink = (t: Row) =>
-  webUrl(t.url) ? (
-    <Text display="block" wordBreak="break-word">
-      <ExtLink href={t.url!}>
-        {t.title}
-      </ExtLink>
-    </Text>
-  ) : (
-    <Cell>{t.title}</Cell>
-  );
+/** Every task opens on its own page (#3251), which has the web address of one that has it. */
+const titleLink = (t: Row) => (
+  <Text display="block" wordBreak="break-word">
+    <Link href={taskAddress(t.id)} hasUnderline>{t.title}</Link>
+  </Text>
+);
 
 /** The board, for the goal of a row's task: a cell is passed no more than its row. */
 const Shown = createContext<Board | null>(null);
@@ -89,6 +85,7 @@ function Goal({id}: {id: string}) {
 const titleOf = (t: Row) => (
   <VStack gap={0.5}>
     {titleLink(t)}
+    {t.wait && <Text type="supporting" display="block" wordBreak="break-word">{waitWords(t.wait)}</Text>}
     <Goal id={t.id} />
   </VStack>
 );
@@ -104,12 +101,18 @@ const blockersOf = (t: Row) =>
     '0'
   );
 
-const owner = (t: Row, more?: string) => (
-  <VStack gap={0.5}>
-    {t.head ? <Text display="block"><AgentLink agent={t.head} /></Text> : <Cell isCode>–</Cell>}
-    <Members id={t.id} agents={t.owner && t.owner !== t.head ? [t.owner] : []} more={more} />
-  </VStack>
-);
+/** Details names the one who works, with its program and model (#3258): also an owner the cell already names, where there is something to say of it. */
+function Owner({t, more}: {t: Row; more?: string}) {
+  const runs = useRunsOn(t.owner);
+  return (
+    <VStack gap={0.5}>
+      {t.head ? <Text display="block"><AgentLink agent={t.head} /></Text> : <Cell isCode>–</Cell>}
+      <Members id={t.id} agents={t.owner && (t.owner !== t.head || runs) ? [t.owner] : []} more={more} withRuns />
+    </VStack>
+  );
+}
+
+const owner = (t: Row, more?: string) => <Owner t={t} more={more} />;
 
 const COLUMNS: TableColumn<Row>[] = [
   {key: 'id', header: 'Task', sortable: true, width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},
@@ -234,14 +237,20 @@ const GATE_COLUMNS: TableColumn<Run>[] = [
   {key: 'since', header: 'Age', align: 'end', width: proportional(1, {minWidth: 70}), renderCell: g => age(Date.now() - Date.parse(g.since))},
 ];
 
-export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
+/** The list, or the one task the address names. */
+export function Tasks(props: TabProps) {
+  const {task} = readView(props.card);
+  return task ? <TaskPage key={task} id={task} board={props.board} token={props.token} skew={props.skew} /> : <TaskList {...props} />;
+}
+
+function TaskList({title, board, filter, onFilter, all, card}: TabProps) {
   const {isMobile} = useAppShellMobile();
   const view = useMemo(() => readView(card), [card]);
   useFilterInAddress(card, filter, onFilter);
   // The same rows across the draws of a growing table, so only the new ones are built.
   // Ended ones are behind a press, and shown where the address or the filters ask for them.
   const [isPressed, setPressed] = useState(() => opened.get('tasks:ended') ?? false);
-  const isAskedFor = all.isAsked || !!view.task || view.state.some(state => TERMINAL.includes(state));
+  const isAskedFor = all.isAsked || view.state.some(state => TERMINAL.includes(state));
   const hasEnded = isPressed || isAskedFor;
   const {rows, matched, unfiltered} = useMemo(() => taskRows(board, filter, all.isShown, Date.now(), view, hasEnded), [board, filter, all.isShown, view, hasEnded]);
   // The column is there only when a task shown has a number to put in it.
@@ -254,7 +263,7 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
     // A second press turns the order round; Clear goes back to the tab's own.
     allowUnsortedState: false,
   });
-  const isFiltered = !!view.task || !!filter.trim() || FACETS.some(facet => view[facet].length);
+  const isFiltered = !!filter.trim() || FACETS.some(facet => view[facet].length);
   const clear = () => {
     onFilter('');
     show(NO_VIEW);
@@ -298,7 +307,6 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
           {(isFiltered || view.sort) && <Button size="sm" variant="ghost" label="Clear" tooltip="Clear the filters and the order" onClick={clear} />}
         </HStack>
       )}
-      {view.task && !board.state.tasks[view.task] && <Gone says="This task is not on the board any more." />}
       {rows.length > 0 ? (
         <VStack gap={2} paddingBlockStart={gates.length > 0 ? 4 : 0}>
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}

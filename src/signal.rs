@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::client::Paths;
 use crate::event::*;
-use crate::mask::{PROMPT_KEPT, REPLY_KEPT, kept};
+use crate::mask::{PROMPT_KEPT, REPLY_KEPT, kept, mask};
 use crate::mux::herdr_call;
 use crate::state::State;
 
@@ -26,6 +26,36 @@ const HOOK_BUDGET: Duration = Duration::from_secs(1);
 const CONTEXT_ADVICE_PCT: f64 = 75.0;
 /// The Claude Code statusline's context fullness that names `context_full`.
 pub const CONTEXT_FULL_PCT: f64 = 90.0;
+
+/// The most kept of an error's message and of its details, in bytes.
+pub(crate) const ERROR_KEPT: usize = 600;
+const DETAILS_KEPT: usize = 300;
+
+/// An error's words as they are kept: masked and cut. An address whose last part would be masked
+/// is shortened to what stands before it, so that no dead link is shown.
+pub(crate) fn error_line(text: &str, most: usize) -> String {
+    let words: Vec<&str> = text.split(' ').map(short_of_secrets).collect();
+    kept(&words.join(" "), most)
+}
+
+fn short_of_secrets(word: &str) -> &str {
+    if !word.starts_with("http") || mask(word) == word {
+        return word;
+    }
+    let mut url = word;
+    while let Some((head, _)) = url.rsplit_once('/') {
+        url = head;
+        // Past the scheme's `//` there is a host.
+        if url
+            .split_once("://")
+            .is_some_and(|(_, host)| !host.is_empty())
+            && mask(url) == url
+        {
+            return url;
+        }
+    }
+    word
+}
 
 /// Map a harness hook's stdin JSON to `(signal, detail)`; `None` reports nothing.
 /// Claude Code names the event `hook_event_name`; Devin CLI and Codex match where their
@@ -41,12 +71,20 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
                 | "oauth_org_not_allowed" => "account",
                 _ => "error",
             };
+            // Another program's words, and they may quote a key: masked and cut before they
+            // leave the hook. Each part on its own, so a long first one cannot cut the second.
             let detail = [
-                v["error_details"].as_str().unwrap_or_default(),
-                v["last_assistant_message"]
-                    .as_str()
-                    .and_then(|m| m.lines().next())
-                    .unwrap_or_default(),
+                error_line(
+                    v["error_details"].as_str().unwrap_or_default(),
+                    DETAILS_KEPT,
+                ),
+                error_line(
+                    v["last_assistant_message"]
+                        .as_str()
+                        .and_then(|m| m.lines().next())
+                        .unwrap_or_default(),
+                    ERROR_KEPT,
+                ),
             ]
             .into_iter()
             .filter(|s| !s.trim().is_empty())
@@ -943,6 +981,29 @@ pub fn questions(s: &State) -> Vec<(&str, chrono::DateTime<chrono::Utc>, &str)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_errors_words_are_masked_and_cut_and_keep_what_is_read_of_them() {
+        let key = format!("sk-or-v1-{}", "0a1b2c3d".repeat(8));
+        let id = "9f8e7d6c".repeat(8);
+        let message = format!(
+            "API Error: 402 This request requires more credits, or fewer max_tokens. You requested up to 128000 tokens, but can only afford 101787. The key {key} is short. To increase, visit https://openrouter.ai/workspaces/default/keys/{id} and adjust the key's weekly limit"
+        );
+        let failure = json!({ "hook_event_name": "StopFailure", "error": "unknown",
+            "error_details": "x ".repeat(2000), "last_assistant_message": message });
+        let got = map(&failure).unwrap().1.unwrap();
+        for kept in [
+            "API Error: 402",
+            "up to 128000 tokens, but can only afford 101787",
+            "visit https://openrouter.ai/workspaces/default/keys and adjust the key's weekly limit",
+        ] {
+            assert!(got.contains(kept), "{kept}: {got}");
+        }
+        assert!(!got.contains(&key) && !got.contains(&id), "{got}");
+        assert!(got.len() < 1000, "{}", got.len());
+        let mixed = "https://example.test/keys/Ab3dEf6hIj9kLm2nOp5q";
+        assert_eq!(error_line(mixed, 100), "https://example.test/keys");
+    }
 
     #[test]
     fn a_permission_request_names_its_tool() {

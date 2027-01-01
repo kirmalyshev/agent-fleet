@@ -19,7 +19,7 @@ const Name = ({address}: {address: string}) => (
 
 function Ref({value}: {value: string}) {
   const href = refLink(value);
-  return href ? <ExtLink href={href} hasUnderline>{value}</ExtLink> : <Words>{value}</Words>;
+  return href ? <ExtLink href={href}>{value}</ExtLink> : <Words>{value}</Words>;
 }
 
 /** A question says whether it was answered; another message how far it got. */

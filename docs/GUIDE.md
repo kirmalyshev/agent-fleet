@@ -1799,6 +1799,13 @@ Know before the first spawn:
   lead is told. The screen names no reset, so no `on_quota` handoff runs on a guess, and the fleet
   reads the screen again after 30 minutes. `Try Again` there is yours to press.
 - It needs herdr for its state; a tmux host does not read its screen.
+- The guard is asked before Grok's web search and before its page tool, and refuses both today.
+  What x.ai itself opens for a search the guard would not see. Whether x.ai searches inside an
+  answer without asking, for a signed-in account, is not known.
+- To take the search tool away, set `GROK_BACKEND_SEARCH = "0"` in the profile's `env` in
+  `fleet.toml`: Grok's own models are then not offered it. Whether that also stops a search inside
+  an answer is not known. Where Grok's settings name a search model with an endpoint of its own,
+  the tool stays, and the guard is asked there.
 - The guard was proven on Grok Build 2.0.25, on Linux, in both modes with a stand-in model
   (`scripts/grok-live-proof.sh`), not yet with a real account's model. On another major version
   `doctor` says so.
@@ -1897,6 +1904,23 @@ show each tell twice.
   holes hold there, and with no question asked they weigh more: a hook over its 30 s lets the call
   pass (#2941), the agent can edit the plugin (#2948), and `agy`'s own tools that write or delete
   files are not asked about.
+- Codex gets `hook bash` from the fleet at each spawn, in a worktree and in place, on its command
+  line and for that run only: nothing is written into the checkout or into `~/.codex`. The
+  fleet confirms exactly this one hook in your place, and no other: a hook of anybody else still
+  waits for your review, and the ones you trusted run beside it. While one waits, a spawn stops at
+  codex's question about it: review it once in codex, or remove it. The guard sees what codex runs in
+  its shell tool, not its other tools. The host asks codex
+  before each start whether it runs the guard, and starts it only on a yes. Codex says no when its
+  config, or the repository's, switches hooks off. An agent also needs a codex that knows
+  `--no-daemon`, 0.156 or newer: an older one may work in a server in the background that has no
+  guard, so it is refused (`codex update`; one before 0.126 has no such command, install it anew).
+  A codex agent that runs while you update the fleet goes on, and meets this at its next start. A
+  restart asks again before it closes anything. The codex that is asked is the one that starts, with
+  the `CODEX_HOME` and `HOME` of the agent's own shell: if a
+  start-up file of the host's shell makes `codex` an alias, a function or another program, the
+  spawn is refused and says which of them it is, never what an alias or a function holds. In the
+  `args` of a codex profile use `-c key=value` in place of `--profile`, which cannot be asked about. On
+  [T3 Code](#run-on-t3-code) the fleet hands codex no arguments, so it runs without the guard there.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived
   while it worked, at its next tool call.
   The same `hooks` block works in Devin's user config, `~/.config/devin/config.json`, for every
@@ -1958,6 +1982,7 @@ with that prompt:
 
 ```sh
 agent-fleet coordinator claude              # in this terminal
+agent-fleet coordinator codex               # Codex, in this terminal
 agent-fleet coordinator omp                 # Oh My Pi, in this terminal
 agent-fleet coordinator cursor              # Cursor, in this terminal
 agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
@@ -1965,12 +1990,58 @@ agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
 
 Its first message has it run `agent-fleet role me root-coordinator`. A host's scoped token may not
 declare a root: the hub refuses it with a 403, so run that command once with the shared token (or
-spawn with `--level root-coordinator` from the root). With no connected repository
-it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
+spawn with `--level root-coordinator` from the root). With no connected repository it still starts
+and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
 `--append-system-prompt` and uses its own model settings. The prompt is visible in the process
-arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets
-the same text as its first message, under its own model and permission settings. Only Claude
-supports `--pane` and `coordinator rotate`.
+arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets the
+same text as its first message, under its own model and permission settings. Codex is told in its
+first message to read the prompt's file, `coordinator-prompt.md` in the config folder. Only Claude
+and Codex support `--pane`, and only Claude `coordinator rotate`.
+
+**Codex needs full access for it.** Trust of the folder and what codex may do stay your own codex
+settings here. The coordinator runs `agent-fleet` commands that reach herdr and the hub. With codex's
+default rights (no `sandbox_mode` set: read-only) it started and did not get the role. Full access is
+what it says: that codex asks you about nothing, and the fleet's guard is what is left.
+
+Give it to the coordinator alone, by a profile of its own in `fleet.toml`:
+
+```toml
+[profiles.codex-coordinator]
+kind = "codex"
+prefix = "cc-"
+args = ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
+```
+
+Then spawn it: `agent-fleet spawn owner/repo --title coordinator --name coordinator --level
+root-coordinator --profile codex-coordinator`.
+
+`agent-fleet coordinator codex` takes its rights from codex's own `config.toml`. It had the role with
+this there, which opens every codex you start, not only the coordinator:
+
+```toml
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+```
+
+Without the rights its first message has it stop and tell you so.
+
+**Which program may be it.** Every program the fleet knows, by `agent-fleet spawn … --level
+root-coordinator` and by a handoff of the role. A coordinator works in your own folder, and the
+fleet's guard (see [Wire the agents](#wire-the-agents)) reaches only `claude` and `codex` there.
+Grok Build never works in your folder: with `--branch <name>` it works in a worktree of its own, and
+there it has the guard. Any other starts with one warning: nothing checks whether a command of its
+ends processes that are not its own or starts agents outside the fleet. For Devin that holds unless
+you added its hook yourself. On T3 Code, where the fleet gives a program no arguments, that goes for
+`claude` and `codex` too. A lead without the guard gets the same warning. It is in the output of
+`spawn` and `handoff`; of a handoff the host makes itself the agent's lead is told, or the
+coordinator. A codex that should have the guard and would not run it is refused, as in every spawn.
+
+`agent-fleet coordinator <program>` is narrower: it starts `claude` and `codex`, `omp` and `cursor`
+with that warning, and refuses the others until the guard reaches them. Codex is asked about the
+guard before, as in every spawn, and what was asked is what starts: in this terminal by its full
+path, with `--pane` by the pane's own shell and with its settings. To choose the profile and its
+model, spawn it: `--level root-coordinator --profile <name>`.
+
 Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.
 
@@ -1982,7 +2053,7 @@ in the machine's `fleet.toml` names its folder, the one above the checkouts say:
 cwd = "/path/to/repos"   # absolute
 ```
 
-`coordinator claude` and `coordinator rotate` both use it (so do `coordinator omp` and `cursor`);
+`coordinator <program>` and `coordinator rotate` both use it;
 unset, the program starts where the shell stands. With `--pane` and in a rotation the pane's shell
 is moved there first, and the program starts only when the OS says the shell stands there. A folder
 that is missing or no folder, one claude does not trust (run `claude` there once and accept) and a
@@ -2487,6 +2558,22 @@ phone the pane opens as **Read**, the last 200 lines brought up to date about ev
 page is in sight; **Screen** is the exact terminal, and dragging up there reads back all 2000. An
 Orca pane has no read-back.
 
+**A pane with nothing to read back.** A program that draws on the terminal's alternate screen keeps
+its earlier text to itself, so the multiplexer holds only the screen and History cannot show more.
+Claude Code's [fullscreen renderer](https://code.claude.com/docs/en/fullscreen) draws so; its
+classic renderer does not. This holds for every pane, spawned, adopted or the coordinator's. History
+says that nothing is kept above the screen where the multiplexer tells: tmux says when a program is
+on the alternate screen, and History then leaves out the lines from before the program took it;
+herdr says only that no row is above, which is also so for a pane that has printed no more than a
+screen. Scroll such a program in its own terminal.
+
+Which renderer a Claude Code uses follows its own rules: its environment variables, its `tui`
+setting, and else its own default, which depends on your setup. For a claude it starts, the
+coordinator too, the fleet names the renderer itself: the one you saved, and the classic one when
+you saved none. So a saved fullscreen choice reaches the agents, and History then shows one screen.
+How to have the agents alone classic is said where the guide tells what a spawned claude is given.
+A claude you started yourself and then adopted keeps its own rules.
+
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
 
@@ -2552,10 +2639,22 @@ shapes as in Panes and in the Agents and Tree tables: a spinner while it works, 
 waits for a person, a check when done, a ring when idle, a triangle when stuck. A name whose agent
 has a terminal in Panes is a link to it; Alt+O on the card in focus goes to the lead's when the card
 names one and else the asker's. A Kanban card has **Open pane** for its agent.
+Under an agent's name on the Agents tab a line says what it runs on, and so do a task's
+**Details** on Tasks and its Kanban card, of the agent that works on it: `Claude Code · Opus 5.6`.
+The model is the one it wrote most with on the newest day its host counted [tokens](#tokens) for
+it, so an agent whose helpers wrote more than it did shows theirs. With no count, the profile stands
+in its place: `Cursor · profile fast`.
 On the board's other tabs, and on the Goals tab, an agent's name opens its pane in Panes; an agent
 with no terminal there opens its row in Agents (`#agents/<agent id>`), and the name of one that is
 not up is plain text. On Tasks and Kanban, "For: <goal>" under a task opens its goal; on Tasks the
-number of a task's blockers opens their words. On Findings a finding's subject opens that agent,
+number of a task's blockers opens their words. A task's name on either opens the task's own page
+(`#tasks/task=<id>`), also for one with no web address; an issue's or a PR's address is the link
+under the title there. The page shows the task's state, owner and lead, what was asked about it with
+the answers, and a field to write about it. What you write goes to the owner while it is up and the task has not ended, else to the lead,
+else to the coordinator: the line beside **Send** says to whom and where an answer comes, and above
+the field stands how far your words got, for about a day after they were read. An owner or a lead
+answers with a card or in its pane, the coordinator with a report in the Inbox.
+On Findings a finding's subject opens that agent,
 task (`#tasks/task=<id>`), worktree (`#worktrees/<key>`) or resource (`#resources/<key>`). An
 address that names something no longer there says so.
 Tasks calls a task nobody started "Not started" and shows the open ones and the last week's failures;
@@ -2659,7 +2758,10 @@ asks "What should the fleet do?": what you send reaches the root coordinator as 
 A press on one of the three examples puts its text in the field and sends nothing. The window closes
 once the hub has the task. When the Inbox has no questions the same prompt is the page, and `C` goes
 to its field. The Inbox lists the last three tasks sent, each with a mark and a word for delivered
-and read. Under it stand the agents started for it, each with its machine and state, linked to the
+and read. Under a report stands the card it speaks of, a link while it waits and with your answer
+after, where the report names the card's id, or the card is of a task of that work and was raised
+before the report; **Reply** opens a field that sends your words on it to the coordinator.
+Under a line stand the agents started for it, each with its machine and state, linked to the
 Tree; with all their tasks done it says so, and 10 minutes later it leaves the list. When the work has ended the coordinator reports once (`agent-fleet tell human:board DONE press:<press> "…"`), also for a task it found done already or needless: the words stand under the line, two lines of them until **Whole report**, and the line reads `Done` or `Failed` as the tasks ended, `Answered` where no task was made or one is still open. It then stays a day unless cleared, also if it had left the list; a report is taken for up to 7 days after that. One with no
 work seen for it leaves a day after it was read. The × on a line clears it at once, in every
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
@@ -2869,10 +2971,17 @@ the key file, `key@<path>`, shared by every profile that names it. For an OpenRo
 host that has the file asks OpenRouter every 5 minutes what the key may still spend; the quota
 list and the board say `$12.34 left`, or `no limit set` for a key without a cap. With nothing
 left, or when claude reports `API Error: 402`, the profile takes no spawn and a stopped agent
-moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. The
+moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. An
+agent refused like this with nobody above it and no `on_quota` to move to, as a coordinator, is a card in your Inbox with the
+refusal's own words; it goes once a turn of the agent ends. The
 balance of the OpenRouter account itself is not readable with an ordinary key: a capped key on
 an empty account shows money left until a request is refused. For another provider the account
 is separate, and no balance is read.
+
+A key with money left can still be refused, when what is left is less than a request may cost
+(`you requested up to N tokens, but can only afford M`). The fleet sees that at the refusal, not
+before it. The key of a coordinator started by `agent-fleet coordinator claude` is read by no
+host: only a profile's `env_file` names a key to the fleet.
 
 ### Run on Orca
 
@@ -3232,6 +3341,28 @@ tasks that nobody holds, or a person does, go to their lead, all in one message 
 each whether anybody has begun or who holds it. A yes on a card makes no task yet: the lead that asked makes it in the same turn, with
 `agent-fleet task add <task> --queued --due <time>`.
 
+**When a task waits** (#3241), `task ls`, `ps`, `agent-fleet tui`, the board's Tasks and Kanban
+say for whom, and `task show` says it in a whole sentence. The state reads `waits` in place of plain
+`working`, but for an open question while its agent works: a question stops no agent. It is read
+from what holds the task: an open question, a blocker, or a task before it. Name the party of a
+blocker with `--owner`:
+
+```sh
+agent-fleet block 7-release "a key for the test payments" --owner "Acme support" --until "they send it"
+```
+
+| `--owner` | The task says |
+|---|---|
+| an agent, by its id or short name, or a task | `Waits for <it>` |
+| `human:<name>` or `operator` | `Waits for the operator` (on the board: `Waits for you`) |
+| anything else, in your words | `Waits for <that>, outside the fleet`, with the time of the next look or `no next look set`, and `no agent works on it` when its owner does not work |
+| none | `Waits, for whom is not said` |
+
+A mistyped name of an agent therefore reads as outside the fleet. Of several waits the task says
+one: the operator, else outside, else not said, else inside. `ps` lists the ones an agent holds;
+queued ones are in `task ls`. The task's state and every ring stay
+as they are.
+
 ## When an agent stops
 
 The host classifies every stop and records it as `agent.stuck` with a cause. A question, a
@@ -3290,6 +3421,12 @@ It then resumes them one after the other, the coordinator first, then leads, the
 work, in the folder and with the arguments they had. It waits while the machine is short of memory
 or too loaded, and it does not start an agent whose session may still run somewhere. Those it
 does not bring back are named to their leads, and on a card if no lead is up.
+
+Only Claude Code is brought back today. A Codex is held and named like that: start a fresh one in its
+place with `agent-fleet handoff <agent>`, which takes its issue, branch and worktree. When the
+coordinator was a Codex, nobody takes the seat by itself. After 5 minutes a card says that there is no
+coordinator. The command on it is `agent-fleet coordinator claude`; `agent-fleet coordinator codex`
+works as well.
 
 Before a rollback to a build older than the one that reads `[comeback]`, remove the section: an
 older build refuses a fleet.toml with a key it does not know.
@@ -3551,7 +3688,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md, coordinator.md and rules.md (yours, for your own rules) into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
 | `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--guide` prints the steps for the agent that does this for a person; `--check` only looks; `--remove` takes away what it started |
-| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each connected repository with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
+| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each connected repository with the project rules to read for it. With `claude`, `codex`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` and `codex` support `--pane`, only `claude` `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `rules` | The rules of this fleet's agents: which copies in the settings folder were edited. `--show` prints the finished text a role starts with. Only `--take` and `--undo` change anything, for a person or the coordinator |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rules` shows what reading fleet.toml per key changes, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |

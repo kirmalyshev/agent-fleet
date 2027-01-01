@@ -2,6 +2,7 @@
 //! config, before any context), `coordinator rotate` (hand the role to a fresh session) and
 //! `coordinator tick` (wake the coordinator only on change).
 
+use crate::program::start::{Coordinator, Fit, coordinates, found, proved};
 use crate::*;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -157,11 +158,47 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             // Resolved before the start, and absolute: the program starts in another folder.
             let folder = rotate::coordinator_folder(&dir)?;
             let dir = std::path::absolute(&dir)?;
-            let argv = setup::coordinator_argv(
+            let of = crate::program::Program::of(program);
+            let asks = of.is_some_and(|p| p.start.proof.is_some());
+            if let (Some(pane), true) = (pane, asks) {
+                if let Fit::Refused(why) = coordinates(program) {
+                    bail!("{why}");
+                }
+                let line = super::onboard::typed_command(instance, &["coordinator", program])?;
+                let sock = mux::Mux::herdr(herdr_socket()?);
+                let wait = &super::coordinator_pane::WAIT;
+                let session = crate::agent_id::session_here(|k| std::env::var(k).ok());
+                let session = session.context("no herdr session here")?;
+                let id = format!("agent:{}/{session}/{COORDINATOR}", host_name(cli));
+                let file = found(program, &Default::default(), None);
+                let checked = crate::pane_setup::Checked {
+                    word: of.map_or("", |p| p.process),
+                    file: file.with_context(|| format!("{program} is not on this PATH"))?,
+                    bin: crate::tmpdir::bin(&id).context("no scratch folder for the agent")?,
+                    // The command asks in that shell, with its own.
+                    vars: &[],
+                };
+                return super::coordinator_pane::start(
+                    &sock,
+                    pane,
+                    program,
+                    &line,
+                    COORDINATOR,
+                    folder.as_deref(),
+                    &checked,
+                    wait,
+                )
+                .await;
+            }
+            // Where it will work: the folder of the machine's file, else this one.
+            let here = || std::env::current_dir().unwrap_or_default();
+            let works_in = folder.clone().unwrap_or_else(here);
+            let mut argv = setup::coordinator_argv(
                 program,
                 &dir,
                 prompt,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
+                &works_in,
             )?;
             if program == "cursor"
                 && let Some(why) =
@@ -169,6 +206,24 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             {
                 bail!("coordinator cursor: {why}");
             }
+            if let Fit::Warned(why) = coordinates(program) {
+                eprintln!("warning: {why}");
+            }
+            if let Some(proof) = of.and_then(|p| p.start.proof) {
+                // It becomes this process, so it gets what this one has.
+                let told = own_variables(proof.env, |v| std::env::var_os(v))?;
+                // What was asked is what starts: the same file, by its full path.
+                let file = found(program, &Default::default(), None);
+                let own = before_prompt(own_args(&argv, false));
+                let (at, env) = (works_in.to_string_lossy(), Default::default());
+                let more = proved(program, file.clone(), Some(told), own, &at, &env, &[]).await?;
+                let end = own.len() + 1;
+                argv.splice(end..end, more);
+                if let Some(file) = file {
+                    argv[0] = file.to_string_lossy().into_owned();
+                }
+            }
+            let own = own_args(&argv, pane.is_some());
             if crate::fleet_config::registered(&dir)?.is_empty() {
                 eprintln!(
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
@@ -180,19 +235,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 && let Some(session) = crate::agent_id::session_here(|k| std::env::var(k).ok())
             {
                 let id = format!("agent:{}/{session}/{COORDINATOR}", host_name(cli));
-                let how = crate::program::Program::of(program).map(|p| p.start.coordinator);
-                let args = match how {
-                    Some(crate::program::start::Coordinator::PromptFile) => {
-                        // Past the program's name, or herdr's `agent start … --`.
-                        let skip = match pane {
-                            Some(_) => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
-                            None => 1,
-                        };
-                        &argv[skip..]
-                    }
-                    // Its arguments are the prompt itself: built from the config again.
-                    _ => &[],
-                };
+                let args = of.map_or(&[][..], |p| recorded(p.start.coordinator, own));
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let at = folder.as_deref().unwrap_or(&cwd);
                 match crate::client::Paths::resolve(instance) {
@@ -215,7 +258,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             };
             if let Some(folder) = &folder {
                 let sock = mux::Mux::herdr(herdr_socket()?);
-                rotate::folder_reachable(&sock, pane, folder).await?;
+                rotate::folder_reachable(&sock, pane, folder, program).await?;
                 rotate::enter_folder(&sock, pane, folder, rotate::CD_WAIT).await?;
             }
             let st = std::process::Command::new(&argv[0])
@@ -1712,7 +1755,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // A bad fleet.toml refuses here, before the old session is told to end its turn.
     crate::fleet_config::coordinator_model(&dir)?;
     if let Some(folder) = rotate::coordinator_folder(&dir)? {
-        rotate::folder_reachable(&sock, &pane, &folder).await?;
+        rotate::folder_reachable(&sock, &pane, &folder, setup::ROTATES_TO).await?;
     }
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -1740,6 +1783,43 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// What a program that takes this process's place gets of `vars`. One that is no text cannot be
+/// put into the question as it is, so nothing is asked and nothing starts.
+fn own_variables(
+    vars: &[&str],
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<crate::program::start::Told> {
+    let has = |v: &&str| {
+        let value = var(v).map(std::ffi::OsString::into_string).transpose();
+        let value = value.map_err(|_| anyhow::anyhow!("{v} is not valid UTF-8: not started"))?;
+        Ok((v.to_string(), value))
+    };
+    vars.iter().map(has).collect()
+}
+
+/// The program's own arguments in `argv`: past its name, or herdr's `agent start … --`.
+fn own_args(argv: &[String], in_pane: bool) -> &[String] {
+    let skip = match in_pane {
+        true => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
+        false => 1,
+    };
+    &argv[skip..]
+}
+
+fn before_prompt(own: &[String]) -> &[String] {
+    own.split(|a| a == "--").next().unwrap_or_default()
+}
+
+/// What the record of a start by hand keeps of its arguments.
+fn recorded(how: Coordinator, own: &[String]) -> &[String] {
+    match how {
+        Coordinator::PromptFile => own,
+        // Its arguments are the prompt itself: built from the config again.
+        Coordinator::Args(_) => &[],
+        Coordinator::ByPath(_) => before_prompt(own),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// #2227: a coordinator in a chat is not rotated, and the words say how to a fresh chat.
@@ -1762,6 +1842,46 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_variable_that_is_no_text_starts_nothing() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = |v: &str| (v == "CODEX_HOME").then(|| std::ffi::OsString::from_vec(vec![0xff]));
+        let why = own_variables(&["HOME", "CODEX_HOME"], odd).unwrap_err();
+        assert!(why.to_string().contains("CODEX_HOME is not valid"), "{why}");
+        let none = own_variables(&["HOME", "CODEX_HOME"], |v| {
+            (v == "HOME").then(|| "".into())
+        });
+        let none = none.unwrap();
+        assert_eq!(
+            (none["HOME"].as_deref(), &none["CODEX_HOME"]),
+            (Some(""), &None)
+        );
+    }
+
+    /// Claude's record is what it was before there was a general start: all but the program.
+    #[test]
+    fn a_start_by_hand_is_recorded_with_what_a_restart_needs() {
+        let d = tempfile::tempdir().unwrap();
+        for pane in [None, Some(("p1", COORDINATOR))] {
+            let start = |kind: &str| {
+                let argv = setup::coordinator_argv(kind, d.path(), "P".into(), pane, d.path());
+                let how = crate::program::Program::of(kind).unwrap().start.coordinator;
+                let argv = argv.unwrap();
+                let own = own_args(&argv, pane.is_some());
+                (own.to_vec(), recorded(how, own).to_vec())
+            };
+            let (own, kept) = start("claude");
+            assert_eq!(own[..2], ["--name", COORDINATOR]);
+            assert_eq!(kept, own);
+            if pane.is_none() {
+                assert!(start("omp").1.is_empty());
+                let (own, kept) = start("codex");
+                assert_eq!(kept, crate::program::codex_guard_args());
+                assert_eq!(kept[..], own[..own.len() - 2]);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn doctor_names_a_coordinator_resumed_without_its_folder_and_lean_start() {

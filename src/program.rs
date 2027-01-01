@@ -7,6 +7,9 @@
 //! there and has no `Program`: the caller says what holds for it.
 
 use crate::event::StuckCause;
+pub(crate) use codex::guard::GUARD as CODEX_GUARD;
+#[cfg(test)]
+pub(crate) use codex::guard::{stand_in as codex_stand_in, test_args as codex_guard_args};
 
 pub(crate) mod account;
 mod agy;
@@ -191,6 +194,9 @@ pub(crate) struct Program {
     /// The version of the program whose executable is `path`, for an installation that keeps one
     /// per version side by side; `None` when its path does not tell.
     pub version_of: Option<fn(&std::path::Path) -> Option<String>>,
+    /// A model id of its token counts in the words the board shows (#3258), `None` for one it
+    /// has no words for; `None`: its ids are shown as they are written.
+    pub model_words: Option<fn(&str) -> Option<String>>,
     /// How it asks for permissions, and how far it can be let go without (#2894).
     pub asking: Asking,
     /// How a session of it can go on apart from its pane (#2409); `None`: it cannot, and a pane

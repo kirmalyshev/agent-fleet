@@ -232,13 +232,19 @@ test('rows and cards of the other lists are marked, and a changed board keeps th
     assert.equal(await marked(page), agent);
   }));
 
-test('Enter opens what the marked row links to', () =>
+test('Enter opens what the marked row links to, and the web address inside opens by key', () =>
   open(async page => {
     await page.keyboard.press('g');
     await page.keyboard.press('t');
     await heading(page, 'Tasks');
-    await page.context().route('https://github.com/**', route => route.fulfill({body: 'opened'}));
     for (let i = 0; i < 6 && !(await page.evaluate(() => !!document.activeElement?.closest('tbody tr')?.querySelector('a[href]'))); i++) await page.keyboard.press('j');
+    await page.keyboard.press('Enter');
+    await page.waitForURL(/#tasks\/task=/);
+    await page.getByRole('link', {name: /^Open acme\//}).waitFor();
+    // Its web address is a few Tabs on, and opens by Enter too.
+    await page.context().route('https://github.com/**', route => route.fulfill({body: 'opened'}));
+    const isOut = () => page.evaluate(() => (document.activeElement as HTMLAnchorElement | null)?.href?.startsWith('https://github.com/acme/') ?? false);
+    for (let i = 0; i < 30 && !(await isOut()); i++) await page.keyboard.press('Tab');
     const [tab] = await Promise.all([page.context().waitForEvent('page'), page.keyboard.press('Enter')]);
     assert.match(tab.url(), /^https:\/\/github\.com\/acme\//);
   }));

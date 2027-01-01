@@ -9,8 +9,8 @@ import {usePanes} from './OpenPane.tsx';
 
 export const agentAddress = (id: string) => `#agents/${encodeURIComponent(id)}`;
 
-type To = {pane: (agent: string) => string | null; row: (agent: string) => string | null; want: () => void};
-const Where = createContext<To>({pane: () => null, row: () => null, want: () => {}});
+type To = {pane: (agent: string) => string | null; row: (agent: string) => string | null; want: () => void; runsOn: (agent: string) => string | undefined};
+const Where = createContext<To>({pane: () => null, row: () => null, want: () => {}, runsOn: () => undefined});
 
 export function AgentLinks({board, token, children}: {board: Board | null; token: string; children: ReactNode}) {
   const agents = board?.state.agents;
@@ -19,7 +19,9 @@ export function AgentLinks({board, token, children}: {board: Board | null; token
   const want = useCallback(() => setWanted(true), []);
   const pane = usePanes(token, isWanted);
   const row = useCallback((agent: string) => (agents && agent in agents ? agentAddress(agent) : null), [agents]);
-  const to = useMemo(() => ({pane, row, want}), [pane, row, want]);
+  const lines = board?.running_on;
+  const runsOn = useCallback((agent: string) => lines?.[agent], [lines]);
+  const to = useMemo(() => ({pane, row, want, runsOn}), [pane, row, want, runsOn]);
   return <Where value={to}>{children}</Where>;
 }
 
@@ -36,11 +38,26 @@ export function AgentLink({agent, name, isHere, type = 'code', color, weight, st
   return to ? <Link href={to} hasUnderline style={style} onClick={event => event.stopPropagation()}>{text}</Link> : text;
 }
 
+export const useRunsOn = (agent: string) => useContext(Where).runsOn(agent);
+
+/** The same line in a sentence that names the agent. */
+function RunsAfter({agent}: {agent: string}) {
+  const line = useRunsOn(agent);
+  return line ? ` (${line})` : null;
+}
+
+/** Under an agent's name: its program and model (#3258). */
+export function RunsOn({agent}: {agent: string}) {
+  const line = useRunsOn(agent);
+  return line ? <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{line}</Text> : null;
+}
+
 /** Names beside each other, with commas. */
-export const AgentLinksList = ({agents, type, color}: {agents: string[]; type?: 'code' | 'supporting'; color?: 'primary' | 'secondary'}) =>
+export const AgentLinksList = ({agents, type, color, withRuns}: {agents: string[]; type?: 'code' | 'supporting'; color?: 'primary' | 'secondary'; withRuns?: boolean}) =>
   agents.map((agent, i) => (
     <span key={agent}>
       {i > 0 && ', '}
       <AgentLink agent={agent} type={type} color={color} />
+      {withRuns && <RunsAfter agent={agent} />}
     </span>
   ));

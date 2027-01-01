@@ -117,22 +117,28 @@ agent program there yourself.
 | Program | Installs the fleet for you | The fleet starts it as a worker | Can be the coordinator | Hooks and kill guard | Usage limits seen |
 |---|---|---|---|---|---|
 | Claude Code (`claude`) | yes | yes | yes | yes, the fleet sets them | yes |
-| Codex (`codex`) | not tried to the end | yes | by `spawn`, not tried | no | yes |
-| Devin (`devin`) | not tried | yes | by `spawn`, not tried | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
-| Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
+| Codex (`codex`) | not tried to the end | yes | yes, with [full access](GUIDE.md#wire-the-agents); tried with a stand-in model | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
+| Devin (`devin`) | not tried | yes | by `spawn`: not tried, has the guard only where you added it | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
+| Antigravity (`agy`) | not tried | yes | by `spawn`: not tried, runs without the guard | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
 | Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
 | Cursor (`cursor`) | not tried | yes by the code, no full live run | yes by the code, no full live run | not seen to work | no |
-| Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | no | yes, the fleet sets them | yes, once reached |
+| Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | by `spawn --branch`: not tried; in a worktree of its own, with the guard | yes, the fleet sets them | yes, once reached |
 | Gemini CLI | not tried | no | no | no | no |
 | Copilot | not tried | no | no | no | no |
-| OpenCode | not tried | no | no | no | no |
+| OpenCode | not tried | no | by `spawn`: not tried, runs without the guard | no | no |
 | Amp | not tried | no | no | no | no |
-| Any other | not tried | no | no | no | no |
+| Any other, by a [file](EXTENDING.md) of its own | not tried | no | by `spawn`: not tried, runs without the guard | no | no |
 
 - **Worker**: an agent that the fleet starts on a task. On [tmux](GUIDE.md#run-on-tmux) the fleet
   starts only `claude`, `codex`, `devin` and `agy`, on [T3 Code](GUIDE.md#run-on-t3-code) only
   `claude` and `codex`.
-- **Coordinator**: the agent you talk to. Only `claude` can hand the role to a fresh session when
+- **Coordinator**: the agent you talk to. Every program the fleet knows may be it, by
+  `agent-fleet spawn … --level root-coordinator`. It works in your own folder, and the fleet brings
+  the kill guard only to `claude` and `codex` there: each start of another warns that it runs without
+  the guard. Devin has it where you added its hook yourself. Grok Build never works in
+  your folder: with `--branch <name>` it works in a worktree of its own and has the guard. `agent-fleet coordinator <program>` starts `claude`, `codex`, `omp` and `cursor`, and the
+  others once the guard reaches them. Codex takes the role only with full access: with its default
+  rights its commands do not reach the fleet. Only `claude` can hand the role to a fresh session when
   its context is full.
 - **Kill guard**: a hook that stops an agent from killing processes that are not its own. Without
   it, only the agent's instructions say so.
