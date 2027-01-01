@@ -104,6 +104,7 @@ installers goes there.
 | `src/cli.rs` | The command line's clap definitions (`Cli`, `Cmd` and every subcommand enum) and the parsers of argument values (`--expect`, `--until`, `--repo`, …). |
 | `src/cli/coordinator.rs` | The coordinator's commands: the machine config that `init`, the bare `coordinator`, `repo add` and `repo ls` read or write (`machine_config`); `coordinator rotate`, which hands the role to a fresh session, with its start, recovery and failure reports; `coordinator tick`. |
 | `src/cli/coordinator_move.rs` | `coordinator move` into a T3 Code chat and back, the person's command (#2227), and `coordinator claim`, which the new chat runs. |
+| `src/cli/coordinator_pane.rs` | `coordinator <program> --pane` for a program asked about its guard: the pane's own shell runs the command, which is waited for. |
 | `src/cli/chat.rs` | `hand-in` and `follow` (#2192): a task from a chat outside the fleet, and waiting for its questions and report. |
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl, and `screen`, which runs the terminal app with stderr off its screen; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |

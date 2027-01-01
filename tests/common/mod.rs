@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::process::CommandExt as _;
+use std::path::Path;
 use std::process::{Child, Command};
 
 mod watch;
@@ -22,6 +23,28 @@ impl ClosedHome for Command {
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
     }
+}
+
+/// A `PATH` of `bin`, where a test keeps its stand-ins, and links to the few tools of the system
+/// named here: an agent program may be installed beside them, and no test may start a real one.
+#[allow(dead_code)] // Not every test binary starts an agent.
+pub fn path_without_agents(bin: &Path) -> std::ffi::OsString {
+    const TOOLS: [&str; 16] = [
+        "basename", "cat", "dirname", "env", "git", "grep", "head", "hostname", "ls", "mkdir",
+        "ps", "rm", "sed", "sh", "sleep", "uname",
+    ];
+    let tools = bin.join("tools");
+    if !tools.is_dir() {
+        std::fs::create_dir_all(&tools).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        for tool in TOOLS {
+            let found = std::env::split_paths(&path).map(|d| d.join(tool));
+            if let Some(file) = found.into_iter().find(|f| f.is_file()) {
+                std::os::unix::fs::symlink(file, tools.join(tool)).unwrap();
+            }
+        }
+    }
+    std::env::join_paths([bin, &tools]).unwrap()
 }
 
 /// The listening socket of a hub a test starts, bound here and handed over as a restarting hub
