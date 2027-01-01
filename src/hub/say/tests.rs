@@ -354,6 +354,9 @@ fn words_on_a_goal_go_to_its_lead_else_the_coordinator() {
         mail.msg.text
     );
     assert_eq!(words_of(&mail.msg.text), "How far is it?");
+    // The same press again: nothing more is written, and it still names the lead.
+    let (again, duplicate) = say(&mut h, &goal(), "How far is it?", "p1").unwrap();
+    assert_eq!((again.role, duplicate), ("lead", true));
     down(&mut h, LEAD);
     let (to, _) = say(&mut h, &goal(), "Anyone?", "p2").unwrap();
     assert_eq!((to.agent.as_str(), to.role), (ROOT, "coordinator"));

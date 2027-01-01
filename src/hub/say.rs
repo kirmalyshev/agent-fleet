@@ -294,7 +294,11 @@ impl Hub {
                 true => self.state.coordinator().unwrap_or(&m.msg.to),
                 false => &m.msg.to,
             };
-            let role = if is_root { "coordinator" } else { "owner" };
+            let role = match (is_root, about) {
+                (true, _) => "coordinator",
+                (false, About::Goal(_)) => "lead",
+                (false, _) => "owner",
+            };
             let agent = to.to_string();
             return Ok((To { agent, role }, true));
         }
