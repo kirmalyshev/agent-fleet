@@ -7,6 +7,7 @@
 
 use crate::cleared::Cleared;
 use crate::platform::{Apple, Held};
+use crate::scratch_files::Keeping;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -3412,7 +3413,8 @@ fn held_build_output(base: &Path) -> Vec<PathBuf> {
 /// The floor pass's candidates (#577): build output under `cache` (a cargo target, a
 /// `*-target` dir), cargo targets anywhere under the agents' scratch `base`, every child of
 /// each of `build` (ccache, DerivedData; files there stay), and the `retired` agents'
-/// scratch dirs. A dot-name only when it is a removal that failed half way.
+/// scratch dirs. A dot-name only when it is a removal that failed half way. No cargo target of
+/// an agent's folder with a `keep` seen in it (#3235).
 pub fn floor_candidates(
     cache: Option<&Path>,
     base: Option<&Path>,
@@ -3460,8 +3462,15 @@ pub fn floor_candidates(
     // under `SCRATCH_MIN_DEPTH`, so a scratchpad itself is never taken.
     for agent in base.into_iter().flat_map(dirs).flat_map(|s| dirs(&s)) {
         if !retired.contains(&agent) {
+            let mut targets = Vec::new();
             for c in dirs(&agent) {
-                cargo_targets(&c, 0, &mut out);
+                cargo_targets(&c, 0, &mut targets);
+            }
+            // A `keep` keeps the whole folder. The agent may be alive: no rights are given back,
+            // and only a `keep` that is seen holds, or the locked folders that test runs leave
+            // would keep build output from the floor.
+            if !targets.is_empty() && crate::scratch_files::keep_of(&agent) != Keeping::There {
+                out.append(&mut targets);
             }
         }
     }
@@ -3750,10 +3759,15 @@ pub async fn relieve<F: Future<Output = ()>>(
                 crate::tmpdir::repos::open_all(&at);
                 crate::scratch_files::keep_of(&at)
             });
-            if !matches!(keep.await, Ok(None)) {
-                let why =
-                    Keep::plain("it holds a `keep`, or not all of it can be looked into for one");
-                rep.keep(path, measured_size(&c.path).await, why);
+            let why = match keep.await {
+                Ok(Keeping::No) => None,
+                Ok(Keeping::There) => Some("a person keeps it: it holds a `keep`"),
+                Ok(Keeping::NotKnown) | Err(_) => {
+                    Some("not all of it can be looked into for a `keep`")
+                }
+            };
+            if let Some(why) = why {
+                rep.keep(path, measured_size(&c.path).await, Keep::plain(why));
                 continue;
             }
             match aside_first(&c.path, probe, &stop, since).await {
@@ -8203,6 +8217,39 @@ mod tests {
             .collect();
         assert_eq!(moved.len(), 1, "{moved:?}");
         assert!(moved[0].join("repo/.git/config").is_file(), "{rep:?}");
+    }
+
+    /// #3235: the floor takes no cargo target of an agent's folder with a `keep`; a folder that
+    /// is only locked somewhere holds none back.
+    #[test]
+    fn the_floor_takes_no_target_of_a_folder_with_a_keep() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tmp("t3235t");
+        let agents = [
+            ("top", Some("keep")),
+            ("pad", Some("claude-1/s/x/scratchpad/keep")),
+            ("above", Some("claude-1/keep")),
+            ("locked", None),
+        ];
+        let mut targets = Vec::new();
+        for (name, keep) in agents {
+            let agent = base.join("sess").join(name);
+            let target = agent.join("claude-1/s/x/scratchpad/target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+            std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+            if let Some(keep) = keep {
+                std::fs::write(agent.join(keep), "").unwrap();
+            }
+            targets.push(target);
+        }
+        let shut = base.join("sess/locked/shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0)).unwrap();
+        let got = floor_candidates(None, Some(&base), &[], &[]);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let got: Vec<_> = got.into_iter().map(|c| c.path).collect();
+        assert_eq!(got, [targets[3].clone()]);
     }
 
     /// #3235: a `keep` holds a retired agent's folder against the floor, also one below a

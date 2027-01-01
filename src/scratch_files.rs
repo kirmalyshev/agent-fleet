@@ -1,35 +1,42 @@
 //! What in an agent's scratch folder keeps it (#3235). It reads names, deletes nothing, follows
 //! no link and knows no caller. std only, so that every caller lies above it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A file of this name where `keep_of` looks: a person keeps the whole folder.
 pub const KEEP: &str = "keep";
 
-/// The `keep` that holds the scratch folder `dir`: at its top, in a scratchpad in it, or in a
-/// folder above one. One that cannot be said not to be there holds too, and so does a folder or
-/// an entry that cannot be read: what lies in it is not known.
-pub fn keep_of(dir: &Path) -> Option<PathBuf> {
-    let there = |at: &Path| {
-        let keep = at.join(KEEP);
-        (!matches!(keep.try_exists(), Ok(false))).then_some(keep)
-    };
+/// Whether a `keep` holds a scratch folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keeping {
+    /// There is one.
+    There,
+    /// A folder or an entry cannot be read, or a `keep` not looked up: it may hold one.
+    NotKnown,
+    No,
+}
+
+/// Looks for a `keep` at the top of `dir`, in a scratchpad in it and in a folder above one.
+pub fn keep_of(dir: &Path) -> Keeping {
+    /// What is gone since it was listed holds nothing.
+    fn unread(e: &std::io::Error, found: &mut Keeping) {
+        if e.kind() != std::io::ErrorKind::NotFound && *found == Keeping::No {
+            *found = Keeping::NotKnown;
+        }
+    }
+    fn there(at: &Path, found: &mut Keeping) {
+        match at.join(KEEP).try_exists() {
+            Ok(true) => *found = Keeping::There,
+            Ok(false) => {}
+            Err(e) => unread(&e, found),
+        }
+    }
     /// Looks below `at`; true when a scratchpad is there.
-    fn below(
-        at: &Path,
-        there: &impl Fn(&Path) -> Option<PathBuf>,
-        found: &mut Option<PathBuf>,
-    ) -> bool {
-        // What is gone since it was listed holds nothing.
-        let unread = |e: std::io::Error, found: &mut Option<PathBuf>| {
-            if e.kind() != std::io::ErrorKind::NotFound && found.is_none() {
-                *found = Some(at.join(KEEP));
-            }
-        };
+    fn below(at: &Path, found: &mut Keeping) -> bool {
         let list = match std::fs::read_dir(at) {
             Ok(list) => list,
             Err(e) => {
-                unread(e, found);
+                unread(&e, found);
                 return false;
             }
         };
@@ -38,7 +45,7 @@ pub fn keep_of(dir: &Path) -> Option<PathBuf> {
             let (entry, kind) = match entry.and_then(|e| Ok((e.file_type()?, e))) {
                 Ok((kind, entry)) => (entry, kind),
                 Err(e) => {
-                    unread(e, found);
+                    unread(&e, found);
                     continue;
                 }
             };
@@ -47,17 +54,18 @@ pub fn keep_of(dir: &Path) -> Option<PathBuf> {
             }
             let path = entry.path();
             let pad = entry.file_name() == "scratchpad";
-            let holds = below(&path, there, found);
-            if (pad || holds) && found.is_none() {
-                *found = there(&path);
+            let holds = below(&path, found);
+            if pad || holds {
+                there(&path, found);
             }
             pads |= pad || holds;
         }
         pads
     }
-    let mut found = there(dir);
-    if found.is_none() {
-        below(dir, &there, &mut found);
+    let mut found = Keeping::No;
+    there(dir, &mut found);
+    if found != Keeping::There {
+        below(dir, &mut found);
     }
     found
 }
@@ -83,7 +91,7 @@ mod tests {
             let d = tempfile::tempdir().unwrap();
             put(d.path(), "claude-1001/s/h/x/scratchpad/f");
             put(d.path(), at);
-            assert_eq!(keep_of(d.path()), Some(d.path().join(at)));
+            assert_eq!(keep_of(d.path()), Keeping::There, "{at}");
         }
     }
 
@@ -93,8 +101,8 @@ mod tests {
         put(d.path(), "one/keep");
         put(d.path(), "claude-1001/s/scratchpad/sub/keep");
         put(d.path(), "claude-1001/s/scratchpad/keep.txt");
-        assert_eq!(keep_of(d.path()), None);
-        assert_eq!(keep_of(&d.path().join("gone")), None);
+        assert_eq!(keep_of(d.path()), Keeping::No);
+        assert_eq!(keep_of(&d.path().join("gone")), Keeping::No);
     }
 
     #[test]
@@ -108,8 +116,8 @@ mod tests {
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Root reads it all the same.
         if !read {
-            assert!(below.is_some(), "not listed");
-            assert!(itself.is_some(), "not looked up");
+            assert_eq!(below, Keeping::NotKnown, "not listed");
+            assert_eq!(itself, Keeping::NotKnown, "not looked up");
         }
     }
 }
