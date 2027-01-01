@@ -3836,6 +3836,7 @@ fn board_json(
             .as_ref()
             .and_then(|h| crate::doctor::hub_finding(h, now)),
     );
+    findings.extend(crate::doctor::untaken_findings(s, &hub.untaken(now)));
     put(&mut body, b"{\"findings\":", &findings)?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
@@ -8204,7 +8205,7 @@ mod tests {
     }
 
     /// #1388: the hub counts from when its log took the request, whatever the asker's clock says,
-    /// and the state it answers with names the merge nobody took up.
+    /// and both the state and the board it answers with name the merge nobody took up.
     #[tokio::test]
     async fn a_merge_no_host_takes_up_is_said_by_the_hubs_clock() {
         let dir = tempfile::tempdir().unwrap();
@@ -8245,6 +8246,10 @@ mod tests {
             untaken["heard_s"].is_null(),
             "no host of that name: {untaken}"
         );
+        let board = get("/board").await;
+        let named = (board["findings"].as_array().unwrap().iter())
+            .any(|f| f["kind"] == "untaken-merge" && f["subject"] == "o/r#7");
+        assert!(named, "{}", board["findings"]);
     }
 
     /// #1664: `/state` compresses for a client that asks, and is the same state.
