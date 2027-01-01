@@ -2914,6 +2914,24 @@ repository of that host, and `doctor` names the key (`watch`). Lead rings and th
 `review.recorded` retire are unaffected. `[idle.repos]` in a repository's own file is ignored,
 though a bad one there keeps that file from loading.
 
+## Marks of CI time
+
+A slow creep passes under the comparison of `pr.state`'s `ci` with its own past, so a repository
+may set fixed marks in `.agent-fleet/ci.toml` (#1563). Without the file it is not watched; an
+older build does not read it, and a key it does not know is ignored.
+
+| Key | What it is |
+|---|---|
+| `pr_checks_min` | minutes of a PR's checks: the median of the last 10 counted heads, of at least 5 |
+| `workflow`, `[main_min]` | the workflow of the default branch (its file name) and the minutes of each job of it: the median of the last 5 runs of its pushes in which the job succeeded |
+| `lead`, `last` | names told where no domain lead of CI is up: `lead` before the repository's lead, `last` after it |
+
+A job of those runs that warned "Rust cache over its limit" is told the same way. The coordinator
+tick writes one `INFO` to who is up, reference `<owner/repo>@ci-mark`; with nobody up it is owed to
+a later tick. Each is told once, and again only after it was back at or under the mark. What was
+told is kept on the coordinator's host (`ci-mark.json`), so a coordinator that moves tells it once
+more. No event type or field is new.
+
 ## Slow tasks
 
 A project's fleet.toml `[slow]` sets `k` (positive and increasing; default `[1, 1.5, 2]`) and
