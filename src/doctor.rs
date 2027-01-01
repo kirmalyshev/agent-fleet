@@ -5062,6 +5062,19 @@ mod tests {
                 .any(|f| f.detail.ends_with("no process; locked: mine")),
             "{f:#?}"
         );
+        // #3100: what its cleanup put back before the removal refused.
+        let record = d.path().join("free.git/agent-fleet-put-back.json");
+        let (tip, held) = ("a".repeat(40), "b".repeat(40));
+        let put = serde_json::json!({"tip": tip, "files": {"src/a": held}});
+        std::fs::write(&record, put.to_string()).unwrap();
+        let f = ownerless_findings(&s, "h", &Ok(Vec::new()));
+        let said = format!("last commit {}", &tip[..12]);
+        let file = format!("src/a (in {})", &held[..12]);
+        assert!(
+            (f.iter()).any(|f| f.detail.contains(&said) && f.detail.contains(&file)),
+            "{f:#?}"
+        );
+        std::fs::remove_file(&record).unwrap();
         let reason = crate::treelock::reason("agent:h/two/a");
         std::fs::write(d.path().join("free.git/locked"), reason).unwrap();
         for (others, said) in [

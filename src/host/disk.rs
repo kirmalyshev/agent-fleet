@@ -3803,4 +3803,43 @@ mod tests {
             assert!(protected.contains(&std::env::temp_dir()));
         }
     }
+
+    /// #3100: no card is raised for a tree the default branch has. One that its removal refuses
+    /// each time is named with the reason in each report.
+    #[tokio::test]
+    async fn a_tree_the_default_branch_has_that_cannot_go_is_named_in_every_report() {
+        use crate::sweep::deletions::tests::{ago, many, tree_at};
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let (_d, co, tree) = tree_at("t", ago(7200));
+        many(&co, &tree, 3);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        let script = co.join(crate::retire::REPO_RETIRE);
+        crate::write_script(&script, "#!/bin/sh\nexit 0\n");
+        let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
+        std::fs::write(gitdir.join("logs/HEAD"), "").unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(10 * 86400);
+        for file in [gitdir.join("commondir"), gitdir.join("HEAD"), tree.clone()] {
+            let file = std::fs::File::open(file).unwrap();
+            file.set_modified(then).unwrap();
+        }
+        let made = vec![(tree.clone(), co.display().to_string())];
+        for pass in 0..2 {
+            let mut rep = crate::sweep::Report::default();
+            host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
+                .await;
+            let [(path, _, why)] = &rep.kept[..] else {
+                panic!("{pass}: {rep:?}");
+            };
+            assert_eq!(path, &tree.display().to_string());
+            assert!(why.contains("retire.sh"), "{pass}: {why}");
+            assert!(why.class() != crate::sweep::Class::Quiet, "{pass}: {why}");
+        }
+        std::fs::remove_file(&script).unwrap();
+        let mut rep = crate::sweep::Report::default();
+        host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
+            .await;
+        assert!(!tree.exists(), "{rep:?}");
+        assert!(rep.removed[0].contains("3 changed files"), "{rep:?}");
+    }
 }

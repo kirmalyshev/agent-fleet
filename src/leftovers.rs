@@ -2395,7 +2395,7 @@ mod tests {
     #[test]
     fn the_card_read_back_is_this_hosts_latest_with_the_trees_it_was_written_with() {
         let paths: Vec<String> = ["/w/a b", "/w/c"].map(String::from).into();
-        let text = question(&State::default(), "h", &paths, &walked);
+        let text = question(&State::default(), "h", &paths, &[]);
         assert_eq!(listed(&text), paths, "{text}");
 
         let mut s = State::default();
@@ -2645,5 +2645,165 @@ mod tests {
         assert!(may(Some(&Stage::Card { asked: false }), &lead));
         assert!(!may(Some(&Stage::Kept), &Stage::Card { asked: true }));
         assert!(!may(None, &Stage::Kept));
+    }
+
+    /// #3100: with every file on the default branch the maker and the lead are still asked, and no
+    /// card comes: it may be somebody's, and is nothing for a person to decide.
+    #[test]
+    fn a_tree_the_default_branch_has_asks_its_maker_and_lead_and_raises_no_card() {
+        let t0 = Utc::now();
+        let landed = |maker, lead| Tree {
+            look: Look::Landed,
+            ..tree("/w/a", maker, lead)
+        };
+        let both = [landed(Some("m"), Some("l"))];
+        let (steps, l) = plan(&both, Ledger::default(), None, t0);
+        assert_eq!(steps, [ask("m", "/w/a", false)]);
+        let (steps, l) = plan(&both, l, None, t0 + ANSWER_IN);
+        assert_eq!(steps, [ask("l", "/w/a", true)]);
+        let late = t0 + Duration::days(2);
+        let (steps, l) = plan(&both, l, None, late);
+        assert!(steps.is_empty(), "{steps:?}");
+        assert!(matches!(l.trees["/w/a"], Stage::Lead { .. }));
+        // One file differs since: the card is due at once.
+        let (steps, _) = plan(&[tree("/w/a", Some("m"), Some("l"))], l, None, late);
+        assert_eq!(steps, [raise(&["/w/a"])]);
+
+        // Nobody to ask: no card, and no entry an answer could be read from.
+        let (steps, l) = plan(&[landed(None, None)], Ledger::default(), None, t0);
+        assert!(steps.is_empty() && l.trees.is_empty(), "{steps:?}");
+
+        // On the card already, it leaves it.
+        let (_, l) = plan(&[tree("/w/a", None, None)], Ledger::default(), None, t0);
+        let open = card("c1", &["/w/a"], None);
+        let (steps, _) = plan(&[landed(None, None)], l, Some(&open), late);
+        assert_eq!(steps, [Step::Withdraw("c1".into())]);
+    }
+
+    /// #3100: what the question takes for the default branch's, and that it asks anew once that
+    /// branch is another one.
+    #[tokio::test]
+    async fn a_look_finds_a_tree_the_default_branch_has_and_forgets_it_once_that_moves() {
+        use crate::sweep::deletions::tests::{ago, git_at, many, tree_at};
+        let look = async |co: &Path, tree: &Path, landed: bool| {
+            let path = tree.display().to_string();
+            let body = serde_json::json!({
+                "host": "h", "path": path, "repo": co, "head": "a", "unpushed": 0, "dirty": 0,
+                "files": [], "last_commit": "2026-01-01T00:00:00Z",
+            });
+            let body = Known::WorktreeState(serde_json::from_value(body).unwrap());
+            let mut s = State::default();
+            s.apply(&event("t", 0, ActorKind::Host, body, None));
+            let late = tokio::time::Instant::now() + Wait::from_secs(60);
+            settles(&s, "h", &[(&path, "a")], late, landed).await
+        };
+        for (n, want) in [(0, Look::Landed), (3, Look::Landed)] {
+            let (_d, co, tree) = tree_at("t", ago(7200));
+            many(&co, &tree, n);
+            assert_eq!(
+                look(&co, &tree, false).await,
+                [Look::Unsettled],
+                "not asked"
+            );
+            assert_eq!(look(&co, &tree, true).await, [want], "{n} files");
+        }
+        let (_d, co, tree) = tree_at("t", ago(7200));
+        many(&co, &tree, 3);
+        assert_eq!(look(&co, &tree, true).await, [Look::Landed]);
+        // Rewritten within the hour the answer is remembered.
+        let back = ["update-ref", "refs/remotes/origin/main", "HEAD~1"];
+        git_at(&co, ago(0), &back);
+        assert_eq!(look(&co, &tree, true).await, [Look::Unsettled]);
+
+        type Make = fn(&Path, &Path);
+        let cases: [(&str, Make); 3] = [
+            ("a file that differs", |_, t| {
+                std::fs::write(t.join("many/0"), "mine\n").unwrap();
+            }),
+            ("a commit on no remote", |_, t| {
+                let args = ["commit", "-q", "--allow-empty", "-m", "mine"];
+                git_at(t, ago(7200), &args);
+            }),
+            // The cleanup never takes it: it must be seen on the card.
+            ("a lock that does not say whose it is", |_, t| {
+                let gitdir = crate::scan::worktree_gitdir(&t.to_string_lossy()).unwrap();
+                std::fs::write(gitdir.join("locked"), "mine").unwrap();
+            }),
+        ];
+        for (what, make) in cases {
+            let (_d, co, tree) = tree_at("t", ago(7200));
+            many(&co, &tree, 3);
+            make(&co, &tree);
+            assert_eq!(look(&co, &tree, true).await, [Look::Unsettled], "{what}");
+        }
+    }
+
+    /// #3100: the card names the file that keeps a tree, on its tree's one line.
+    #[tokio::test]
+    async fn the_card_names_the_files_the_default_branch_lacks() {
+        use crate::sweep::deletions::tests::{ago, many, tree_at};
+        let (_d, co, tree) = tree_at("t", ago(7200));
+        many(&co, &tree, 3);
+        std::fs::write(tree.join("many/1"), "mine\n").unwrap();
+        std::fs::write(tree.join("x\n9. y | z"), "mine\n").unwrap();
+        let paths = vec![tree.display().to_string()];
+        let text = question(&State::default(), "h", &paths, &walk(paths.clone()).await);
+        assert!(text.contains("; not on the default branch: "), "{text}");
+        assert!(text.contains("x?9. y | z"), "{text}");
+        assert_eq!(listed(&text), paths, "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    /// #3301: a "keep" counts from the record of any fleet here, and from the answer before a pass
+    /// wrote it down. A record that is missing keeps nothing; a torn one is an error.
+    #[test]
+    fn what_a_person_kept_is_read_from_every_record_and_the_latest_answer() {
+        let d = tempfile::tempdir().unwrap();
+        let dirs: Vec<PathBuf> = ["one", "two", "none"].map(|n| d.path().join(n)).into();
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let save = |dir: &Path, ledger: &Ledger| {
+            std::fs::write(dir.join(LEDGER), serde_json::to_string(ledger).unwrap()).unwrap();
+        };
+        let mut two = Ledger::default();
+        two.trees.insert("/w/two".into(), Stage::Kept);
+        two.trees
+            .insert("/w/asked".into(), Stage::Card { asked: true });
+        save(&dirs[1], &two);
+
+        let mut s = State::default();
+        let raised = Known::AskRaised(
+            serde_json::from_value(serde_json::json!({
+                "question": "Whose?\n1. /w/a | 1 MB\n2. /w/b | 1 MB", "cause": cause("h"),
+                "options": options(2),
+            }))
+            .unwrap(),
+        );
+        s.apply(&event("c1", 1, ActorKind::Host, raised, None));
+        let set = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect::<BTreeSet<_>>();
+        let kept = |s: &State| kept_in(&dirs, &[s], "h").unwrap();
+        assert_eq!(kept(&s), set(&["/w/two"]), "not answered yet");
+        let answer = serde_json::json!({"answer": "keep 1; give up 2"});
+        let answer = Known::AskAnswered(serde_json::from_value(answer).unwrap());
+        s.apply(&event("c2", 2, ActorKind::Human, answer, Some("c1")));
+        assert_eq!(kept(&s), set(&["/w/a", "/w/two"]));
+        // Once it is on a record that alone counts: the tree may be gone and made again.
+        let one = Ledger {
+            applied: Some("c1".into()),
+            ..Ledger::default()
+        };
+        save(&dirs[0], &one);
+        assert_eq!(kept(&s), set(&["/w/two"]));
+
+        assert!(findings(&s, "h", &dirs[1]).is_empty());
+        assert!(
+            findings(&State::default(), "h", &dirs[2]).is_empty(),
+            "it never asked"
+        );
+        assert_eq!(findings(&s, "h", &dirs[2]).len(), 1, "its record is gone");
+
+        std::fs::write(dirs[0].join(LEDGER), "{").unwrap();
+        assert!(kept_in(&dirs, &[&s], "h").is_err());
     }
 }

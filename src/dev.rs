@@ -107,7 +107,8 @@ pub enum Cmd {
     /// your merged or closed PRs, is in the default branch, or is in `origin/<branch>`; one with
     /// an open PR or local-only commits never is. Else only a finished PR retires a worktree, and
     /// never the main checkout, a locked one, the one you are in, one an agent works in, or one
-    /// with uncommitted files. The processes left in a worktree it retires are stopped first;
+    /// with uncommitted files. Of the trees nobody owns also one whose uncommitted files the
+    /// default branch all has goes, and none a person answered "keep" for. The processes left in a worktree it retires are stopped first;
     /// a herdr pane, an agent's processes and your own keep the worktree.
     Clean {
         /// Only this `owner/repo`.

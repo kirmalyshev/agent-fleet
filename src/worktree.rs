@@ -3772,4 +3772,202 @@ mod tests {
             assert_eq!(idle, !stays, "the rule `dev clean` asks");
         }
     }
+
+    /// A tree nobody owns with `n` changed files the default branch has, pushed, its last commit
+    /// two hours old: (dir, checkout, tree).
+    fn landed_tree(n: usize) -> (tempfile::TempDir, PathBuf, String) {
+        use crate::sweep::deletions::tests::{ago, many, tree_at};
+        let (dir, repo, tree) = tree_at("t", ago(7200));
+        many(&repo, &tree, n);
+        let tree = tree.to_str().unwrap().to_string();
+        (dir, repo, tree)
+    }
+
+    fn changed(tree: &str) -> usize {
+        let args = ["status", "--porcelain", "--untracked-files=all"];
+        git(Path::new(tree), &args).unwrap().lines().count()
+    }
+
+    /// #3100: the files of a tree are all on the default branch: it goes like a clean one, after
+    /// the same 3 days, and the log says what it held.
+    #[tokio::test]
+    async fn an_idle_tree_whose_files_the_default_branch_has_goes_without_a_word() {
+        let (_dir, repo, tree) = landed_tree(199);
+        assert!(matches!(
+            ruled(&repo, &tree, &no_owner(), 2).await,
+            Idle::Waits { .. }
+        ));
+        assert_eq!(changed(&tree), 199, "judged, and nothing written");
+        let tip = git(Path::new(&tree), &["rev-parse", "HEAD"]).unwrap();
+        let (_, note) = reaped(&repo, &tree).await.unwrap();
+        assert!(!Path::new(&tree).exists());
+        let note = note.unwrap();
+        for part in [
+            "199 changed files",
+            "0 of them only in an earlier",
+            tip.trim(),
+        ] {
+            assert!(note.contains(part), "{note}");
+        }
+    }
+
+    /// #3100: each of these keeps the tree, and every file in it as it was.
+    #[tokio::test]
+    async fn what_keeps_a_clean_idle_tree_keeps_one_the_default_branch_has() {
+        use crate::sweep::deletions::tests::{ago, git_at};
+        type Make = fn(&Path, &str);
+        let cases: [(&str, Make); 8] = [
+            ("many/0", |_, t| {
+                std::fs::write(Path::new(t).join("many/0"), "mine\n").unwrap();
+            }),
+            ("locked: mine", |co, t| {
+                git(co, &["worktree", "lock", "--reason", "mine", t]).unwrap();
+            }),
+            // An agent of another host may have made it.
+            ("marked for dv-1", |_, t| {
+                let gitdir = crate::scan::worktree_gitdir(t).unwrap();
+                std::fs::write(gitdir.join(crate::scan::SPAWN_MARK), "agent:far/s/dv-1").unwrap();
+            }),
+            ("unpushed", |_, t| {
+                let at = ["commit", "-q", "--allow-empty", "-m", "mine"];
+                git_at(Path::new(t), ago(7200), &at);
+            }),
+            ("dirty", |_, t| {
+                let t = Path::new(t);
+                std::fs::write(t.join("src/a"), "stashed\n").unwrap();
+                git_at(t, ago(0), &["stash", "push", "-q", "--", "src/a"]);
+            }),
+            ("rebase", |_, t| {
+                let gitdir = crate::scan::worktree_gitdir(t).unwrap();
+                std::fs::create_dir(gitdir.join("rebase-merge")).unwrap();
+            }),
+            ("dirty", |_, t| {
+                let t = Path::new(t);
+                git(t, &["update-index", "--assume-unchanged", "src/a"]).unwrap();
+                std::fs::write(t.join("src/a"), "hidden\n").unwrap();
+            }),
+            ("dirty", |_, t| {
+                let back = ["update-ref", "refs/remotes/origin/main", "HEAD"];
+                git(Path::new(t), &back).unwrap();
+            }),
+        ];
+        for (n, (why, make)) in cases.into_iter().enumerate() {
+            let (_dir, repo, tree) = landed_tree(3);
+            make(&repo, &tree);
+            let before = changed(&tree);
+            match reaped(&repo, &tree).await {
+                Err(got) => keeps(got, why),
+                Ok(_) => panic!("{n}, {why}: it went"),
+            }
+            assert_eq!(changed(&tree), before, "{n}, {why}");
+        }
+        let (_dir, repo, tree) = landed_tree(3);
+        let now = Utc::now() + chrono::Duration::days(4);
+        let own = no_owner();
+        let got = reap_idle(&repo, &tree, &own, "h", now, held, no_pr, None).await;
+        keeps(got.unwrap_err(), "in use by pid");
+        assert_eq!(changed(&tree), 3);
+    }
+
+    thread_local! {
+        static LOOKS_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Somebody comes in after the first look.
+    fn comes_in(
+        _: &Path,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<crate::scan::Probe, String>> + Send + '_>>
+    {
+        let n = LOOKS_IN.replace(LOOKS_IN.get() + 1);
+        Box::pin(async move {
+            Ok(crate::scan::Probe {
+                holders: if n == 0 { vec![] } else { vec![4_000_000] },
+                unseen: vec![],
+            })
+        })
+    }
+
+    /// #3100: a tree is written in last, so what can refuse its removal does so before.
+    #[tokio::test]
+    async fn a_removal_that_would_refuse_puts_nothing_back() {
+        let (_dir, repo, tree) = landed_tree(3);
+        let (own, now) = (no_owner(), Utc::now() + chrono::Duration::days(4));
+        LOOKS_IN.set(0);
+        let got = reap_idle(&repo, &tree, &own, "h", now, comes_in, no_pr, None).await;
+        keeps(got.unwrap_err(), "in use by pid");
+        assert_eq!(changed(&tree), 3, "somebody came in");
+        // A script that is not the default branch's may not run.
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        crate::write_script(
+            &repo.join(crate::retire::REPO_RETIRE),
+            "#!/bin/sh\nexit 0\n",
+        );
+        assert!(reaped(&repo, &tree).await.is_err());
+        assert_eq!(changed(&tree), 3, "a script that may not run");
+    }
+
+    /// #3100: the project's own script meets a clean tree, and removes it or refuses. Refused,
+    /// the tree says what was put back, and goes as a clean one 3 days later.
+    #[tokio::test]
+    async fn the_projects_script_runs_on_the_clean_tree_and_its_refusal_leaves_a_record() {
+        use crate::sweep::deletions::PutBack;
+        let clean =
+            "[ -z \"$(git -C \"$2\" status --porcelain)\" ] || { echo not clean >&2; exit 1; }";
+        let (_dir, repo, tree) = landed_tree(3);
+        stand_in(&repo, &format!("{clean}\ngit worktree remove \"$2\""));
+        let got = reaped(&repo, &tree).await;
+        assert!(got.is_ok() && !Path::new(&tree).exists(), "{got:?}");
+
+        let (_dir, repo, tree) = landed_tree(3);
+        stand_in(
+            &repo,
+            &format!("{clean}\necho the database is up >&2; exit 1"),
+        );
+        assert_eq!(PutBack::said(&tree), None);
+        keeps(
+            reaped(&repo, &tree).await.unwrap_err(),
+            "the database is up",
+        );
+        assert_eq!(changed(&tree), 0, "it is clean now");
+        let said = PutBack::said(&tree).unwrap();
+        assert!(said.contains("many/0 (in "), "{said}");
+        stand_in(&repo, "git worktree remove \"$2\"");
+        reaped(&repo, &tree).await.unwrap();
+        assert!(!Path::new(&tree).exists());
+    }
+
+    /// #3301: a person's "keep" holds a clean tree, and one the default branch has; a record of it
+    /// that cannot be read holds every one.
+    #[tokio::test]
+    async fn a_tree_a_person_kept_stays_until_they_say_otherwise() {
+        let now = Utc::now() + chrono::Duration::days(4);
+        for files in [0, 3] {
+            let (_dir, repo, tree) = landed_tree(files);
+            let own = |kept| {
+                let none = Ok(Default::default());
+                Ownership::new(State::default(), Ok(vec![]), none, Ok(vec![]), kept)
+            };
+            let reap = async |kept| {
+                let own = own(kept);
+                reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await
+            };
+            let got = reap(Ok(BTreeSet::from([crate::scan::real(&tree)]))).await;
+            keeps(got.unwrap_err(), "a person keeps it");
+            let got = reap(Err(anyhow::anyhow!("torn"))).await;
+            keeps(got.unwrap_err(), "unreadable: torn");
+            assert_eq!(changed(&tree), files);
+            reap(Ok(BTreeSet::from(["/w/other".into()]))).await.unwrap();
+            assert!(!Path::new(&tree).exists());
+        }
+    }
+
+    /// #3100: the card about the trees from before the fleet says that all of a tree is committed.
+    #[tokio::test]
+    async fn a_tree_from_before_the_fleet_is_not_judged_by_what_the_default_branch_has() {
+        let (_dir, repo, tree) = landed_tree(3);
+        let _line = crate::since::tests::fleet_comes_later();
+        let (own, now) = (no_owner(), Utc::now() + chrono::Duration::days(4));
+        let got = idle_by(&repo, &tree, &own, "h", now, nobody, no_pr, true).await;
+        keeps(got, "dirty");
+    }
 }

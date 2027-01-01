@@ -658,7 +658,8 @@ finished only when its work is in the default branch: `origin`'s, or with no `or
 `main` or `master`. A finished PR retires a worktree at once; any other goes by the idle rule below.
 Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
 an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
-`forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
+`forgotten`), or one with uncommitted files (but for a tree nobody owns whose files the default
+branch all has, below). Processes left in a worktree it retires are stopped
 first (TERM, then KILL after 5 s); `ls` lists them, pid and command. A process an
 agent program runs, a herdr pane and your own shell are never stopped: one of those in a worktree
 keeps it; when the working directories of processes cannot be read (no `/proc`, no `lsof`), every
@@ -767,14 +768,19 @@ same proofs of its work. All of these must hold, and one that fails or cannot be
 - it is not locked (the fleet's own lock of an agent that is gone does not count), and is not the main checkout, a connected repository's checkout or the clone
   `agent-fleet` updates itself from, even when that is a linked worktree;
 - no other worktree of the repository lies below it (the inner one goes first, by this rule);
+- nobody answered "keep" for it on the [card about it](PROTOCOL.md), to any instance on this machine;
 - it is clean, every commit is on a remote (or heads a closed PR), and so is every commit of a
-  repository nested in it;
+  repository nested in it. Changed and new files do no harm when the remote's default branch, as
+  last fetched, has each of them as it is here, in its newest commit or in one of its own since the
+  tree's base (at most 200 back), and lacks each file deleted here. A link or a submodule that
+  differs keeps the tree, and so does a file that only the newer `.gitignore` ignores. The files are
+  put back to the last commit right before the removal, and the host's log says how many there were;
 - nobody worked in it for 3 days, by the latest of its creation, its root directory's mtime, its
   `HEAD`'s and its last reflog entry. A `git status`, a fetch or `git gc` changes none of these.
 
 The whole directory goes, ignored files such as `.env` included; the branch stays (`dev clean`
 deletes it when it is finished). `dev ls` says `keep: goes in <time>` for a tree only the idle time
-keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
+keeps. A tree with any other uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
 with its size and the reason. So is one with a change `git status` does not show, as git was told
 not to look at the file (`git update-index --assume-unchanged` or `--skip-worktree`); a file a
 sparse checkout left out is no change. A process whose files cannot be read (the fleet's own daemons,
@@ -1010,8 +1016,10 @@ inside the tree keep it as before. Nothing removes a bundle; `doctor` says their
 
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
-then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. One from [before the fleet](#what-was-there-before-the-fleet) is not on it: it has a
+then that agent's lead to look inside, and lists what neither answered for on one card, among the
+questions that are not urgent: keep or give up each. A tree all of whose files the default branch
+has is on no card: the cleanup takes it after 3 days, and the sweep's report says what holds it if
+something does. On the card stands which files the default branch lacks. One from [before the fleet](#what-was-there-before-the-fleet) is not on it: it has a
 card of its own. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
 locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
@@ -1050,8 +1058,8 @@ roots; each reports the count and bytes freed.
   there the 3 days hold for every worktree, and `agent-fleet doctor` says "no record of when the
   fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
-  3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
-  program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
+  3 days without a commit or a checkout in it, if everything in it is committed and pushed, or is on
+  the remote's default branch already, and no program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
   with the files git ignores, such as `.env`. The branch stays. To keep one:
   `git -C <its folder> worktree lock .`
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
