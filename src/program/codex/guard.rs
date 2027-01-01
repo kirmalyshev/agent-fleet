@@ -249,7 +249,9 @@ fn ask(start: &Final, limit: Duration) -> Result<Value> {
         std::thread::sleep(Duration::from_millis(10));
     }
     if matches!(child.try_wait(), Ok(None)) {
-        // SAFETY: kill(2) on the process group made for this child, which is not reaped yet.
+        // SAFETY: kill(2) only sends a signal, to the group this child was started as the leader of.
+        // lint-allow(proof): that group alone: just above the child was neither over nor reaped,
+        // so its number is still its own.
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
         let _ = child.wait();
     }
