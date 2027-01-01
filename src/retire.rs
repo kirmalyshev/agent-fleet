@@ -10950,6 +10950,23 @@ profile = "p"
         }
     }
 
+    /// #3235: a retire that removes the tree leaves a scratch folder with a `keep`.
+    #[tokio::test]
+    async fn a_retire_leaves_a_scratch_folder_with_a_keep() {
+        let id = "agent:h/s/t-1";
+        let f = fx();
+        let (s, sp) = no_hook_spawn(&f);
+        let scratch = crate::tmpdir::dir(id).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("data"), "measured\n").unwrap();
+        std::fs::write(scratch.join("keep"), "").unwrap();
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(scratch.join("data").is_file(), "{}", d.text);
+        crate::tmpdir::remove(&scratch).unwrap();
+    }
+
     /// #1482: a scratch that cannot be held closes no pane, so nothing deletes it. A directory
     /// in the hold's place is the write that fails.
     #[tokio::test]

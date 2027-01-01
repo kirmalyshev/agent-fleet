@@ -1205,6 +1205,10 @@ A running agent that is done with build output in its own scratch folder hands i
 it (`agent-fleet hand-over --help` names the proofs), else the folder stays and the answer says
 why.
 
+When an agent is retired, its pane closes or its spawn fails, its scratch folder goes, but one
+with such a `keep`, or with something in it that cannot be read, stays whole, and the host's log
+says where.
+
 A closed agent's scratch folder that the host's sweep may remove (`[sweep]
 remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
 in its root or in the root of a `scratchpad` in it; one with files of its own goes 30 days after
