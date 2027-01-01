@@ -2937,18 +2937,20 @@ where
     Ok(())
 }
 
+/// Whether `p` is a program as the shell sees it: a file with an execute bit.
+pub(crate) fn runs(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// Every `agent-fleet` file on `path`, in PATH order, each once (a directory listed twice, or a
 /// link to a file already seen, is one).
 pub fn on_path(path: &std::ffi::OsStr) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     std::env::split_paths(path)
         .map(|d| d.join("agent-fleet"))
-        // As the shell sees it: a file without an execute bit is passed over.
-        .filter(|p| {
-            use std::os::unix::fs::PermissionsExt;
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .filter(|p| runs(p))
         .filter(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
         .collect()
 }

@@ -175,6 +175,7 @@ installers goes there.
 | `src/scan_held.rs` | #2399: the worktrees that hold this host's scan time still, kept by its scan (`scan-held.json` in the data dir) and named by `doctor` there. |
 | `src/update_restart.rs`, `src/host/behind_restart.rs` | #1968: whether an agent that is behind would be restarted, and why not: idle and untyped an hour, the version installed 4 h, what `restart` itself refuses, one at a time. A dry line so far, in the host log and `doctor` (`restart-dry.json` in the data dir). |
 | `src/behind.rs` | Whether an agent's program runs an older version than the one installed for it (#1968): which paths tell a version is `Program::version_of`, the process's executable and `PATH` are asked of the platform, the agent is found by its herdr pane. The host's scan puts it on each `agent.usage`; `doctor` asks it for its own machine. |
+| `src/guards.rs` | Whether the guard of each claude running here can be found, asked by the host's scan and `doctor`. |
 | `src/state/ci.rs` | How long each repository's checks take, from the `ci` of its `pr.state`s, and whether they got slower (#2012): the last 10 heads against the 100 before, a baseline that stands while it is slow. `doctor` says it (`slow-ci`). |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
@@ -230,6 +231,7 @@ installers goes there.
 | `src/host/vacancy.rs` | #3163: while no coordinator runs, the look each minute whether one may start, and the start in a workspace of its own. |
 | `src/host/vacancy/card.rs` | #3163: the operator's one card while this host's coordinator is gone, in whatever way. |
 | `src/host/starts.rs` | The host's side of the start record: kept right on each scan, its session proved as soon as it is seen (#2215), and made for an agent already up that is proved the fleet's. |
+| `src/host/guards.rs` | The host's word about a claude whose guard is gone: one tell per lead, or a card. |
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
 | `src/host/tokens.rs` | The host's token counts loop (#1721): once a minute it reads what is new in this machine's claude transcripts and Codex rollout files and writes the `tokens.used` totals that changed. |
@@ -372,6 +374,7 @@ installers goes there.
 | `src/rejects.rs` | The failed spawn answers a host process still owes: one state per request and its table of moves. |
 | `src/spawn/programs.rs` | Two steps of a spawn that a program may ask for in `src/program/<kind>.rs`: the wait for its input box, and a log file of its own. |
 | `src/lean.rs` | The lean start: the settings, hooks, MCP servers and flags an agent program starts with in place of the operator's own, and which folders claude trusts. |
+| `src/lean/guard.rs` | The `hook bash` entry of a claude the fleet starts: its line, the path in it, and whether the guard can be found, for a start, the host and `doctor`. |
 | `src/spawn/routing.rs` | Which profile and host a spawn takes: `decide`, the rule match, the host's load, disk, memory and quota limits, the target and name checks. |
 | `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |
 | `agents/coordinator.md` | The generic coordinator agent `init` installs. Public: no project, host or person names. |

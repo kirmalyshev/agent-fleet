@@ -131,6 +131,12 @@ pub(super) enum Stop {
     Later,
 }
 
+/// A claude whose guard cannot be found is not ended either.
+async fn guard_found() -> Result<(), Stop> {
+    let found = crate::lean::guard::admitted(None).await;
+    found.map_err(|e| Stop::Refuse(format!("{e:#}. Nothing was closed")))
+}
+
 fn refuse<T>(why: impl Into<String>) -> Result<T, Stop> {
     Err(Stop::Refuse(why.into()))
 }
@@ -552,6 +558,9 @@ impl Host {
             if resting(&got) {
                 // Again: the wait may have been long. Before the typing lock, never under it.
                 let more = self.restart_asked(agent, &plan).await?;
+                if plan.settings.is_some() {
+                    guard_found().await?;
+                }
                 let Some(_typing) = self.typing_lock().await else {
                     return refuse("another program is typing into a pane; nothing was sent");
                 };
@@ -572,9 +581,9 @@ impl Host {
                     }
                     // A line that stays the old one is no reason to refuse the restart.
                     if let Some(file) = &plan.settings
-                        && let Err(e) = crate::lean::refresh_status_line(file)
+                        && let Err(e) = crate::lean::refresh_settings(file)
                     {
-                        eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
+                        eprintln!("agent-fleet host: restart of {agent}: settings: {e:#}");
                     }
                     self.restart_exit(id, agent, pane, &plan).await?;
                     break (plan, busy);
@@ -1856,6 +1865,27 @@ mod tests {
         let fake = f.fake.lock().unwrap();
         assert_eq!(fake.starts.len(), 1);
         assert_eq!(&args_of(&fake.starts[0])[..2], ["--resume", &session]);
+    }
+
+    #[tokio::test]
+    async fn the_return_waits_for_the_guard_and_then_starts_the_agent() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        let away = crate::tmpdir::base().unwrap().join("no-guard");
+        std::fs::create_dir_all(&away).unwrap();
+        step(&f).await;
+        let e = on_list(&f)["agents"][AGENT].clone();
+        assert_eq!(e["state"]["name"], "held", "{e}");
+        let why = e["state"]["why"].as_str().unwrap();
+        assert!(why.contains("the fleet's guard is not at"), "{why}");
+        {
+            let fake = f.fake.lock().unwrap();
+            assert!(fake.starts.is_empty() && fake.lines.is_empty());
+        }
+        std::fs::remove_dir(&away).unwrap();
+        let later = chrono::Utc::now() + chrono::Duration::minutes(10);
+        f.host.comeback_due(later).await;
+        f.host.comeback_step(roomy, later).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", on_list(&f));
     }
 
     #[tokio::test]
@@ -3178,7 +3208,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restart_reads_the_operators_status_line_afresh() {
+    async fn a_restart_writes_the_status_line_and_the_guard_afresh() {
         let home = crate::tmpdir::base().unwrap();
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         std::fs::write(
@@ -3194,6 +3224,7 @@ mod tests {
             "statusLine": { "type": "command", "command": "old" },
             "claudeMdExcludes": [home.join(".claude/CLAUDE.md"), home.join("CLAUDE.md")],
             "env": { "K": "v" },
+            "hooks": crate::lean::hooks("agent-fleet"),
         });
         std::fs::write(&file, had.to_string()).unwrap();
         let args = vec!["--settings".to_string(), file.to_string_lossy().into()];
@@ -3208,7 +3239,22 @@ mod tests {
                 .ends_with("--line -- /bin/sh -c new-line"),
             "{got}"
         );
-        assert_eq!(got["env"], had["env"], "only the status line");
+        assert_eq!(got["env"], had["env"], "only these two");
+        let entry = &got["hooks"]["PreToolUse"][0];
+        let named = crate::lean::guard::named_in(&got).unwrap();
+        assert_eq!(*entry, crate::lean::guard::entry(&named));
+        assert_eq!(got["hooks"]["Stop"], had["hooks"]["Stop"]);
+
+        // With no guard to be found nothing is closed, and the file stays.
+        std::fs::create_dir(home.join("no-guard")).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let args = vec!["--settings".to_string(), file.to_string_lossy().into()];
+        let f = fx(|f| f.args = args).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+        assert!(r.text.contains("the fleet's guard is not at"), "{}", r.text);
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
     }
 
     #[tokio::test]

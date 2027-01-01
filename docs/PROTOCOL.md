@@ -2339,6 +2339,7 @@ how many worktrees may hold any of a set of resources at once.
 | `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU (the machine `[doctor]` limits); an agent's finding names the top three resident-memory holders on its host |
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles, and files that 10 or more worked worktrees change, aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
+| `guard` | a claude here with the fleet's settings whose guard is neither at the path they name nor on its `PATH`; found on the `PATH` alone, or a `PATH` that cannot be read, is said as such. Each names what mends it |
 | `missing` | a connected checkout whose `.agent-fleet/rebuild.sh` at the default branch has a line `# needs-bun: <file>` (#1989), and neither this shell's `PATH` nor `$BUN_INSTALL` (else `~/.bun`) holds the Bun that `packageManager` in that file names: `agent-fleet merge` here cannot rebuild the built files. The script is read, never run. A host service that merges has a `PATH` of its own, which this does not see. Reported only |
 | `ownerless` | a linked worktree on this host that no agent is in, no spawn record names and no mark gives an owner (#1830): its size, the unpushed commits, uncommitted files and running processes that hold it, and the likely maker when its name fits one agent — a hint, not a proof. The host follows them up (below) |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
@@ -4321,8 +4322,17 @@ hook does not see runs unqueued, unless the script queues it itself.
     "command": "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash" } ] } ] } }
 ```
 
-The guard passes everything when the binary is absent, and an exit 2 refusal still
-blocks the tool call when it is there.
+This line, for a claude a person starts, passes everything when the binary is absent, and an exit 2
+refusal still blocks the tool call when it is there.
+
+The settings the fleet gives its own claude (`src/lean/guard.rs`) name the program by its full path,
+the one that stays across an install, with `AGENT_FLEET_HOOK_SECS=20`. Where that file is gone the
+line takes `agent-fleet` from the `PATH`; while neither is there it looks again each second, five
+times, and then refuses. It hands on the guard's 0 and 2, and every other end is a refusal. Only
+"neither" refuses a start, before a tree, a pane or `/exit`; a return after a crash is then held and
+tried again. A restart writes the line anew. The host looks at each scan (`src/host/guards.rs`): gone
+at two in a row is one `BLOCKED` tell to the lead (reference `guard`), or one card where nobody is
+above, withdrawn once it is found.
 
 **A claude widened to no questions** (#2894; nothing marks one yet). Where the hook's environment
 holds `AGENT_FLEET_WIDE` (not empty) and the payload's `permission_mode` is `bypassPermissions`
@@ -4344,8 +4354,7 @@ does not set them); a line nested more than 4 deep; and a call it cannot read. `
 known. A clear beginning of a refused long option of git counts as that option. A line with a `#`
 is judged in each of the three readings, each with its own folder and branch. It reads
 `Monitor`'s `command` too. The hook of such an agent is matched on `Bash|exec|Monitor` and is
-`agent-fleet hook bash || exit 2`, so a missing or failing program refuses. Every other agent's
-hook and answers are unchanged. It guards against a slip; docs/GUIDE.md lists what it does not
+`agent-fleet hook bash || exit 2`, so a missing or failing program refuses. It guards against a slip; docs/GUIDE.md lists what it does not
 see.
 
 ## Every agent runs in herdr
