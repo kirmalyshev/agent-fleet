@@ -126,8 +126,8 @@ fn no_answer(state: Option<&State>, id: &str, now: DateTime<Utc>) -> String {
         None => format!("The hub has no recent report from {host}: it may be down."),
         Some(h) => {
             let update = match h.homebrew {
-                true => "brew upgrade agent-fleet",
-                false => "agent-fleet self-update",
+                true => "brew upgrade agent-fleet".to_string(),
+                false => format!("agent-fleet self-update --host {host}"),
             };
             let runs = match h.commit.as_deref() {
                 Some(c) => format!("The host runs {}, which", c.get(..12).unwrap_or(c)),
@@ -3682,7 +3682,7 @@ pub(crate) mod tests {
         for part in [
             format!("{host} has not taken the request"),
             "runs 0123456789ab, which may be older than this request".into(),
-            "agent-fleet self-update".into(),
+            format!("`agent-fleet self-update --host {host}`"),
             format!("can still start until {until}"),
             "two agents".into(),
         ] {
