@@ -326,7 +326,7 @@ mod tests {
     use super::*;
     use crate::event::{
         Actor, ActorKind, AgentDown, BlockerRaised, Envelope, Known, RetireOutcome,
-        RetireRequested, RetireResult, TaskAssigned,
+        RetireRequested, RetireResult,
     };
 
     const ME: &str = "agent:h/s/a";
@@ -417,16 +417,11 @@ mod tests {
         e.id
     }
 
-    /// Up, with a task of its own that a blocker holds: so its tree is its own also once down.
+    /// Up, with a wait it declared itself: that holds it also once down, so its tree stays its
+    /// own. A hold on a task would not: a down orphans an implementer's tasks.
     fn held_up() -> State {
         let mut s = up();
-        let given = Known::TaskAssigned(TaskAssigned {
-            expect: None,
-            agent: ME.into(),
-            lead: None,
-        });
-        fold(&mut s, "agent:h/s/lead", given, Some("p/1"), None);
-        let blocked = Known::BlockerRaised(BlockerRaised {
+        let waits = Known::BlockerRaised(BlockerRaised {
             agent: None,
             what: "a review".into(),
             owner: None,
@@ -435,7 +430,7 @@ mod tests {
             pid: None,
             started: None,
         });
-        fold(&mut s, ME, blocked, Some("p/1"), None);
+        fold(&mut s, ME, waits, None, None);
         s
     }
 
