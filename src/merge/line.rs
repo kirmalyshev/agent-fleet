@@ -349,7 +349,8 @@ mod tests {
         let cancelled = tokio::time::timeout(short, r.wait(5, asked(90, "a")));
         let quiet = |_| {};
         let place = asked(60, "b");
-        let failed = take(&r.lock, 6, &place, short, &quiet, &AtomicU32::new(0));
+        let stands = AtomicU32::new(0);
+        let failed = take(&r.lock, 6, &place, short, &quiet, &stands);
         let (cancelled, failed, ()) = tokio::join!(cancelled, failed, async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert_eq!(r.files(), 2);
