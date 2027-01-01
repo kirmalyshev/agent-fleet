@@ -3424,7 +3424,15 @@ that agent and resumes its session: the host waits for its turn to end, sends `/
 the program again in the same pane with the arguments it ran with. The conversation, role, lead,
 task and keeps stay. `agent-fleet restart --all` does this host's agents one at a time, without
 the caller, lists the ones it skipped with the reason, and stops at the first that does not come
-back; that agent's lead gets the command to recover it.
+back. That agent's lead gets the command to recover it where the pane is at its shell; where a
+program runs there, or that cannot be told, the message says to look at the pane first.
+
+An agent is back when herdr names its session again. Codex may tell herdr only at its next turn, so
+there its own resume and its empty prompt are enough after 10 seconds, and the answer says that the
+session was read from the program's own arguments.
+
+A Codex can be restarted only where herdr's own hook stands in its settings: without it herdr knows no
+session, nothing is closed, and the answer is "no session id is known".
 
 An agent in a pane herdr has no name for is named by its pane, as `w1:p1`, and herdr starts no
 program under such a name. So it is not restarted (nothing is closed), a bare one is not put

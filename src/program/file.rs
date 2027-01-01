@@ -101,6 +101,7 @@ const CAREFUL: Program = Program {
         log_flag: None,
         resume: None,
         resume_word: "--resume",
+        says_late: false,
         command_env: None,
         coordinator: Coordinator::USUAL,
         guard: Guard::No,
@@ -521,13 +522,14 @@ mod tests {
             log_flag,
             resume,
             resume_word,
+            says_late,
             command_env,
             coordinator,
             guard,
             strongest,
             t3code,
         } = start;
-        assert!(strongest.is_empty() && matches!(guard, Guard::No));
+        assert!(strongest.is_empty() && matches!(guard, Guard::No) && !says_late);
         assert!(setup == Setup::Untouched && before_brief == BeforeBrief::Nothing);
         assert!(home.is_none() && args.is_none() && log_flag.is_none() && proof.is_none());
         assert!(resume.is_none() && t3code.is_none() && command_env.is_none());

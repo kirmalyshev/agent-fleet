@@ -348,7 +348,10 @@ fn hold(port: u16) -> std::os::fd::OwnedFd {
 /// #2773: the hub that cannot take its port is said at once, with a command that works as it is.
 #[test]
 fn a_taken_port_is_said_at_once_and_the_printed_command_works() {
-    let Some(home) = tmux_machine() else { return };
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    home.hold_the_next_port();
     let _held = hold(home.port);
     let began = std::time::Instant::now();
     let out = home.setup(&[]);
