@@ -429,3 +429,66 @@ async fn an_approval_undone_leaves_no_approval() {
     typed(&mut app, &hub, "u").await;
     assert!(question::job(&app).is_none(), "its time is over");
 }
+
+/// The press goes, the hub holds it, and the reply is lost on the way back.
+async fn reply_lost(app: &mut App, hub: &[Real; 1]) {
+    let job = question::job(app).expect("a write under way");
+    question::run(&hub[0], job).await;
+    let lost = crate::client::Refused {
+        status: reqwest::StatusCode::BAD_GATEWAY,
+        message: String::new(),
+    };
+    question::done(app, question::Got::Answered(Err(lost.into())));
+}
+
+/// The same words under `A` and under `w` are two presses: neither goes out under the other's
+/// id, and neither beside the one the hub holds.
+#[tokio::test]
+async fn the_same_words_with_another_meaning_are_another_press() {
+    for (first, second, approved) in [("A", "w", true), ("w", "A", false)] {
+        // With the fleet read again after the lost reply, and before that.
+        for read_again in [true, false] {
+            let hub = Real::new().await;
+            let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+            let mut app = opened_on(&hub, &ask).await;
+            typed(&mut app, &hub, &format!("⏎{first}yes⏎y")).await;
+            reply_lost(&mut app, &hub).await;
+            // The field of the second has no words of the first.
+            typed(&mut app, &hub, &format!("⎋{second}yes")).await;
+            if read_again {
+                refresh(&mut app, &hub).await;
+            }
+            typed(&mut app, &hub, "⏎y").await;
+            if !read_again {
+                // The screen cannot know yet: the hub refuses it.
+                sent(&mut app, &hub).await;
+                typed(&mut app, &hub, "⎋").await;
+            }
+            assert!(question::job(&app).is_none());
+            let has = hub[0].record(&ask).await;
+            assert_eq!(has, Some(("yes".into(), approved)), "{first} then {second}");
+            let shown = screen(&app, &hub, SIZES[1]);
+            assert!(shown.contains("already answered"), "{shown}");
+            assert!(shown.contains("u undo"), "{shown}");
+            typed(&mut app, &hub, "u").await;
+            sent(&mut app, &hub).await;
+            assert_eq!(hub[0].record(&ask).await, None);
+        }
+    }
+}
+
+/// The very same press again after a lost reply is taken once, and can still be taken back.
+#[tokio::test]
+async fn the_same_press_after_a_lost_reply_is_the_one_the_hub_holds() {
+    let hub = Real::new().await;
+    let ask = (hub[0].raise("Merge acme/shop#7?", &OPTIONS, "", &[])).await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎Ayes⏎y").await;
+    reply_lost(&mut app, &hub).await;
+    refresh(&mut app, &hub).await;
+    typed(&mut app, &hub, "⏎y").await;
+    sent(&mut app, &hub).await;
+    let at = &app.open.as_ref().expect("open").step;
+    assert!(matches!(at, question::Step::Sent(_, Some(_))), "{at:?}");
+    assert_eq!(hub[0].record(&ask).await, Some(("yes".into(), true)));
+}

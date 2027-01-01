@@ -153,12 +153,14 @@ pub(super) struct Open {
     pub(super) words: Words,
     /// Why the last answer did not go out.
     pub(super) refused: Option<Unsent>,
-    /// The id of the last press, and what it said: the same words again are the same press.
-    press: Option<(String, String)>,
+    /// The last press. Only one that says the same in all three goes out under its id again.
+    press: Option<Press>,
     /// Who the board's "Send it back" names here.
     back: Option<String>,
     /// The name this state gives that button, as the hub was last asked about it.
     asked_back: Option<String>,
+    /// The hub did not say: it is asked again from then on.
+    pub(super) ask_again: Option<Instant>,
     /// An Undo pressed on an answer held from before this screen, and what became of one.
     undo: Option<Taking>,
 }
@@ -208,6 +210,7 @@ pub(super) fn open(app: &mut App, item: InboxItem) {
         press: None,
         back: None,
         asked_back: None,
+        ask_again: None,
         undo: None,
     });
 }
@@ -263,14 +266,36 @@ pub(super) fn refreshed(app: &mut App) {
     }
 }
 
+/// Whether two presses say the same, whatever their ids.
+fn says_the_same(a: &Press, b: &Press) -> bool {
+    (&a.text, a.approve, a.avoidable) == (&b.text, b.approve, b.avoidable)
+}
+
+/// What pressing `a` on the open card sends: under the last press's id where it says the same.
+fn press_of(o: &Open, a: &Answer) -> Press {
+    let mut press = Press {
+        id: String::new(),
+        text: a.text.clone(),
+        approve: a.approves(&o.item.ask),
+        avoidable: a.back,
+    };
+    press.id = match &o.press {
+        Some(last) if says_the_same(last, &press) => last.id.clone(),
+        _ => ulid::Ulid::new().to_string(),
+    };
+    press
+}
+
 /// Why no answer to it may go out: it was answered or taken back while it was on the screen.
-fn settled(app: &App, o: &Open) -> Option<String> {
+/// `again`: the press about to go, which the hub may hold already.
+fn settled(app: &App, o: &Open, again: Option<&Press>) -> Option<String> {
     let all = app.state.inbox();
     let Some(i) = all.iter().find(|i| i.id == o.item.id) else {
         return Some("this question no longer waits for you.".into());
     };
-    // This screen's own press, whose reply was lost: the hub takes the same one once.
-    let mine = o.press.as_ref().map(|(id, _)| id);
+    // This screen's own press, whose reply was lost: the hub takes the same one once. One that
+    // says anything else is another answer, and does not go out beside it.
+    let mine = again.map(|p| &p.id);
     let hold = app.state.asks.get(&i.id).and_then(|a| {
         let waits = a.pending().map(|p| &p.hold);
         waits.or(match a {
@@ -322,16 +347,19 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
         // What is not on the screen is not sent.
         (Step::Asking(_), KeyCode::Char('y')) if !asked_whole(app, o) => {}
         (Step::Asking(_), KeyCode::Char('y')) => {
-            let settled = settled(app, o).is_some();
+            let Step::Asking(a) = &o.step else { return };
+            let press = press_of(o, a);
+            let settled = settled(app, o, Some(&press)).is_some();
             let o = app.open.as_mut().expect("open above");
             if settled {
                 o.refused = Some(Unsent::Settled);
                 o.go(Move::No);
-            } else if let Step::Asking(a) = &o.step {
-                let text = a.text.clone();
-                if o.press.as_ref().is_none_or(|(_, said)| *said != text) {
-                    o.press = Some((ulid::Ulid::new().to_string(), text));
+                // Held, it can be taken back: out of the field, where `u` is a letter.
+                if o.item.pending.is_some() {
+                    o.go(Move::No);
                 }
+            } else {
+                o.press = Some(press);
                 o.go(Move::Yes);
             }
         }
@@ -499,15 +527,7 @@ pub(super) fn job(app: &App) -> Option<Job> {
     let o = app.open.as_ref()?;
     let ask = o.item.id.clone();
     match (&o.step, &o.undo) {
-        (Step::Sending(a), _) => {
-            let press = Press {
-                id: o.press.as_ref()?.0.clone(),
-                text: a.text.clone(),
-                approve: a.approves(&o.item.ask),
-                avoidable: a.back,
-            };
-            Some(Job::Answer(ask, press))
-        }
+        (Step::Sending(_), _) => Some(Job::Answer(ask, o.press.clone()?)),
         (Step::Undoing(_, u), _) => Some(Job::Undo(ask, u.held.clone())),
         (_, Some(Taking::Held(held))) => Some(Job::Undo(ask, held.clone())),
         _ => None,
@@ -518,7 +538,11 @@ pub(super) fn job(app: &App) -> Option<Job> {
 /// a hub older than the button shows no key.
 pub(super) fn to_offer(app: &mut App) -> Option<Job> {
     let o = app.open.as_mut()?;
-    if o.asked_back == o.item.send_back || !is_open(&o.item) {
+    if o.ask_again.is_some_and(|at| Instant::now() >= at) {
+        o.ask_again = None;
+        o.asked_back = None;
+    }
+    if o.ask_again.is_some() || o.asked_back == o.item.send_back || !is_open(&o.item) {
         return None;
     }
     o.asked_back = o.item.send_back.clone();
@@ -533,8 +557,8 @@ pub(super) fn done(app: &mut App, got: Got) {
     match got {
         Got::SendBack(ask, got) if ask == o.item.id => match got {
             Ok(back) => o.back = back,
-            // Asked again at the next turn.
-            Err(_) => o.asked_back = None,
+            // A hub that refuses at once must not be asked at every turn of the loop.
+            Err(_) => o.ask_again = Some(Instant::now() + REFRESH),
         },
         Got::SendBack(..) => {}
         Got::Answered(Ok(held)) => {
@@ -619,11 +643,11 @@ fn unsent(app: &App, o: &Open, why: &Unsent) -> String {
                 "Not confirmed as sent: {e}. You may send it again: the same answer counts once."
             )
         }
-        Unsent::Settled => match settled(app, o) {
+        Unsent::Settled => match settled(app, o, None) {
             Some(why) => format!("Not sent: {why}"),
             None => "Not sent.".into(),
         },
-        Unsent::Refused(said) => match settled(app, o) {
+        Unsent::Refused(said) => match settled(app, o, None) {
             Some(why) => format!("Not sent: {why}"),
             None => format!("Not sent: {said}."),
         },

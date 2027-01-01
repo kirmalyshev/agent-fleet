@@ -19,6 +19,9 @@ pub(super) struct Hub {
     pub(super) holds: std::sync::Mutex<Option<Duration>>,
     /// The board's "Send it back"; `None`: a hub with no such button.
     pub(super) offers: std::sync::Mutex<Option<String>>,
+    /// How often it was asked for the board, and whether it refuses that.
+    pub(super) asked: std::sync::Mutex<usize>,
+    pub(super) board_fails: std::sync::Mutex<bool>,
     /// The pages handed to a browser, and whether there is one and it takes them.
     pub(super) pages: std::sync::Mutex<Vec<String>>,
     pub(super) browser: std::sync::Mutex<Option<bool>>,
@@ -34,6 +37,8 @@ impl Hub {
             undone: Default::default(),
             holds: Default::default(),
             offers: Default::default(),
+            asked: Default::default(),
+            board_fails: Default::default(),
             pages: Default::default(),
             browser: Default::default(),
         }]
@@ -79,6 +84,10 @@ impl Fleet for Hub {
         }
     }
     async fn send_back(&self, _: &str) -> Result<Option<String>> {
+        *self.asked.lock().unwrap() += 1;
+        if *self.board_fails.lock().unwrap() {
+            anyhow::bail!("refused");
+        }
         Ok(self.offers.lock().unwrap().clone())
     }
     fn open_page(&self, address: &str) -> Option<mpsc::Receiver<bool>> {
@@ -1968,4 +1977,32 @@ async fn proposed_work_stands_last_and_is_not_counted() {
     keys(&mut app, &hub, "⎋gA").await;
     assert!(app.open.is_none() && app.tab == Tab::Inbox);
     assert!(hub[0].got().is_empty());
+}
+
+/// A hub that refuses the board at once is not asked for it at every turn of the loop.
+#[tokio::test]
+async fn a_board_that_fails_is_asked_again_only_at_the_next_refresh() {
+    let (mut app, hub) = started().await;
+    *hub[0].board_fails.lock().unwrap() = true;
+    keys(&mut app, &hub, "⏎").await;
+    let turns = |app: &App| {
+        let o = app.open.as_ref().unwrap();
+        o.ask_again
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    };
+    for _ in 0..50 {
+        offer(&mut app, &hub).await;
+    }
+    assert_eq!(*hub[0].asked.lock().unwrap(), 1);
+    let wait = turns(&app).expect("asked again later");
+    assert!(wait > REFRESH / 2 && wait <= REFRESH, "{wait:?}");
+    // The wait is over.
+    app.open.as_mut().unwrap().ask_again = Some(Instant::now());
+    *hub[0].board_fails.lock().unwrap() = false;
+    *hub[0].offers.lock().unwrap() = Some(agent("prices-lead"));
+    for _ in 0..50 {
+        offer(&mut app, &hub).await;
+    }
+    assert_eq!(*hub[0].asked.lock().unwrap(), 2);
+    assert!(drawn(&app, &hub, 80, 24).contains("Send it back"));
 }
