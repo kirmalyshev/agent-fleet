@@ -1,0 +1,226 @@
+//! Whether words quoted as the person's are theirs: what a goal ended by the coordinator rests
+//! on (#3306). The same rule as for a goal's words from a Start new text: they stand in what the
+//! person wrote, spacing aside.
+
+use super::*;
+use crate::event::{BOARD_ACTOR, GoalOutcome, Speaker};
+use crate::state::{GoalPhase, OPERATOR, PhaseEvent};
+
+/// The newest records of the person's that a quote is looked for in, and how old one may be.
+const LOOKED: usize = 2000;
+const DAYS: i64 = 7;
+/// A quote of fewer words than the first is no order. Of fewer than the second it stands in too
+/// much to prove anything, and counts only as the whole of a record.
+const LEAST: usize = 2;
+const FEW: usize = 3;
+/// How a tell typed into a pane starts, now and before.
+const TELLS: [&str; 2] = ["[fleet ", "[agent-fleet "];
+/// Stands where a paste or a tell was cut out: no quote runs across it.
+const CUT: &str = "\n\u{1}\n";
+
+/// Line breaks and runs of spaces are not words.
+fn spaced(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn stands_in(said: &str, words: &str) -> bool {
+    spaced(said).contains(&spaced(words))
+}
+
+/// Whether the word ends its sentence.
+fn ends(word: &str) -> bool {
+    word.trim_end_matches(['"', '\'', ')', ']', '»', '”'])
+        .ends_with(['.', '!', '?', '…'])
+}
+
+/// `word` without the mark that ends it. A question mark stays: without it a question reads as
+/// an order.
+fn bare(word: &str) -> &str {
+    word.trim_end_matches(['.', '!', '…'])
+}
+
+/// Whether `words` are all of `said`.
+fn is_all_of(said: &str, words: &str) -> bool {
+    let (said, words) = (spaced(said), spaced(words));
+    said == words || bare(&said) == words
+}
+
+/// Whether `words` are whole sentences or lines of `said`, spacing aside: a piece of one may say
+/// the opposite, as "close the goal" does out of "do not close the goal".
+fn whole_in(said: &str, words: &str) -> bool {
+    // Each word of `said`, and whether a sentence or a line ends with it.
+    let said: Vec<(&str, bool)> = (said.lines())
+        .flat_map(|line| {
+            let mut of: Vec<(&str, bool)> = line.split_whitespace().map(|w| (w, ends(w))).collect();
+            if let Some(last) = of.last_mut() {
+                last.1 = true;
+            }
+            of
+        })
+        .collect();
+    let words: Vec<&str> = words.split_whitespace().collect();
+    let Some(last) = words.len().checked_sub(1) else {
+        return false;
+    };
+    said.windows(words.len()).enumerate().any(|(at, run)| {
+        (at == 0 || said[at - 1].1)
+            && run[last].1
+            && run.iter().zip(&words).enumerate().all(|(i, ((s, _), w))| {
+                // The mark that ends the quote may be left out.
+                s == w || i == last && bare(s) == *w
+            })
+    })
+}
+
+/// What of a line of a pane is the person's own: not a text they pasted, which may be an
+/// agent's, and no tell of the fleet's.
+fn own_lines(said: &str) -> String {
+    let mut own = String::new();
+    let mut rest = said;
+    while let Some(at) = rest.find("<pasted_content") {
+        own.push_str(&rest[..at]);
+        let after = &rest[at..];
+        let end = after
+            .find("</pasted_content")
+            .and_then(|i| after[i..].find('>').map(|j| i + j + 1));
+        // A paste cut before its end is a paste to the end.
+        rest = end.map_or("", |i| &after[i..]);
+        // A paste splits what stands around it: no quote runs across it.
+        own.push_str(CUT);
+    }
+    own.push_str(rest);
+    without_tells(own)
+}
+
+/// `said` without the fleet's tells: from the first one to the end of the last `(ack <id>)` or
+/// `(event <id>)`, and with none after it, to the end. Not to the first: a tell's text, an
+/// agent's, may write one.
+fn without_tells(said: String) -> String {
+    let Some(at) = TELLS.iter().filter_map(|t| said.find(t)).min() else {
+        return said;
+    };
+    let tells = &said[at..];
+    let end = ["(ack ", "(event "]
+        .iter()
+        .filter_map(|m| tells.rfind(m))
+        .max()
+        .and_then(|i| tells[i..].find(')').map(|j| i + j + 1));
+    format!("{}{CUT}{}", &said[..at], end.map_or("", |i| &tells[i..]))
+}
+
+/// The person's words in one record of the log; `None` for everything an agent or the hub wrote.
+/// `pane`: the agent whose pane counts.
+fn persons_words(e: &event::Event, text: Option<&str>, pane: &str) -> Option<String> {
+    let person =
+        e.actor.kind == ActorKind::Human && (e.actor.id == BOARD_ACTOR || e.actor.id == OPERATOR);
+    let event::Body::Known(body) = &e.body else {
+        return None;
+    };
+    match body {
+        Known::AskAnswered(d) if person => Some(d.answer.clone()),
+        // A text of Start new, and one written under a task or a report, whose last line is the
+        // hub's and may name a title an agent wrote. The board's other tells are the hub's words.
+        Known::MsgSent(m) if person => {
+            let words = say::words_of(&m.text);
+            (words.len() < m.text.len() || m.kind == BOARD_TASK).then(|| words.to_string())
+        }
+        Known::SaidKept(s) if s.speaker == Speaker::Person && e.actor.id == pane => {
+            text.map(own_lines)
+        }
+        _ => None,
+    }
+}
+
+impl Hub {
+    /// A goal an agent ends: the coordinator alone, on words the person wrote. A proposed goal
+    /// may be dropped without any, as before.
+    pub(super) fn refuses_close(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
+        let Known::GoalClosed(d) = &e.body else {
+            return Ok(());
+        };
+        if e.actor.kind != ActorKind::Agent {
+            return Ok(());
+        }
+        let by = e.actor.id.as_str();
+        if !self.state.is_root(by) {
+            return Err(Reject::Forbidden(
+                "only the coordinator ends a goal, on the person's quoted words; its lead asks \
+                 the person with `agent-fleet goal close`"
+                    .into(),
+            ));
+        }
+        let goal = &d.goal;
+        let Some(g) = self.state.goals.get(goal) else {
+            return Err(Reject::Conflict(format!("no goal {goal}")));
+        };
+        let words = d.why.as_deref().filter(|w| !w.trim().is_empty());
+        let proposed = *g.phase() == GoalPhase::Proposed;
+        if proposed && d.outcome == GoalOutcome::Dropped && e.re.is_none() && words.is_none() {
+            return Ok(());
+        }
+        let Some(words) = words else {
+            return Err(Reject::Conflict(format!(
+                "{goal} ends on the person's words alone: `agent-fleet goal end {goal} --said`"
+            )));
+        };
+        let close = PhaseEvent::Close {
+            re: e.re.as_deref(),
+            outcome: d.outcome,
+            id: &e.id,
+            at: e.ts,
+            quoted: true,
+        };
+        let by_root = self.state.goal_root(by);
+        if g.phase().next(&close, by_root).is_none() {
+            return Err(Reject::Conflict(format!(
+                "{goal} is not open: nothing to end"
+            )));
+        }
+        let count = words.split_whitespace().count();
+        if count < LEAST {
+            return Err(Reject::Conflict(format!(
+                "one word is no order, so {goal} stays as it is: its lead asks the person with a \
+                 card (`agent-fleet goal close`), or quote the sentence they wrote"
+            )));
+        }
+        // Written since the goal was made and last reopened, and not long ago.
+        let since = (Some(g.made).max(g.reopened))
+            .max(Some(chrono::Utc::now() - chrono::Duration::days(DAYS)));
+        let records = self
+            .store
+            .persons_records(by, LOOKED)
+            .map_err(|err| Reject::Internal(format!("{err:#}")))?;
+        let mut records = records.iter().filter(|(r, _)| Some(r.ts) > since);
+        if count < FEW {
+            let all = records.any(|(r, text)| {
+                persons_words(r, text.as_deref(), by).is_some_and(|said| is_all_of(&said, words))
+            });
+            return match all {
+                true => Ok(()),
+                false => Err(Reject::Conflict(format!(
+                    "under {FEW} words prove too little inside a longer text, so {goal} stays as \
+                     it is: so short a quote counts only as the whole of what they wrote at once \
+                     (a line typed in your pane, a text from the board, an answer on a card) since \
+                     {goal} was made or reopened, in the last {DAYS} days. A question mark is part \
+                     of it."
+                ))),
+            };
+        }
+        let found = records.any(|(r, text)| {
+            persons_words(r, text.as_deref(), by).is_some_and(|said| whole_in(&said, words))
+        });
+        match found {
+            true => Ok(()),
+            false => Err(Reject::Conflict(format!(
+                "no whole sentence or line the person wrote says these words since {goal} was \
+                 made or reopened, in the last {DAYS} days, so it stays as it is. Looked in: the \
+                 lines they typed in your pane (not what they pasted), their texts from the board \
+                 and their answers on cards. Quote whole sentences or lines, as written; a \
+                 question keeps its mark."
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

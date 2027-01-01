@@ -3485,6 +3485,15 @@ yes does not wait for it.
 Agents write links: a goal and a task can carry up to 20, with `agent-fleet goal link <goal> <url>`
 and `task link <task> <url>`; `--source` marks where the work came from, `--remove` takes one away.
 
+### Ending a goal by telling the coordinator
+
+Tell the coordinator clearly that a goal is reached, or to give it up: in its pane, from the board,
+or in an answer on a card. It ends the goal with `agent-fleet goal end <goal> --reached|--given-up
+--said "<your words>"`. The hub takes only whole sentences or lines that you wrote in the last 7
+days, since the goal was made or last reopened; one word, such as "yes", is no order, and two words
+count only when they are all you wrote at once. A question keeps its question mark. Only you open it again,
+with **Reopen** on the goal's page.
+
 ### The order of projects
 
 Projects have an order too; the coordinator writes it with `agent-fleet priority before <project>
