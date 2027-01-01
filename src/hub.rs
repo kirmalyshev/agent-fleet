@@ -461,21 +461,24 @@ impl Hub {
             saving: Default::default(),
             pane_message_field: false,
         };
-        hub.bring_stage_waits_in_line()?;
+        hub.bring_stage_waits_in_line();
         Ok(hub)
     }
 
     /// #3035: going forward again to a release with the stages' switch on, the waits a build
-    /// without it did not write are written, and those it did not end are ended.
-    fn bring_stage_waits_in_line(&mut self) -> Result<()> {
+    /// without it did not write are written, and those it did not end are ended. A write that
+    /// fails keeps no hub down: it says so, and the next start tries again.
+    fn bring_stage_waits_in_line(&mut self) {
         if self.state.stages_off {
-            return Ok(());
+            return;
         }
         let due = self.state.stage_waits_due(chrono::Utc::now());
         if due.is_empty() {
-            return Ok(());
+            return;
         }
-        (self.append_all(due).map(drop)).map_err(|e| anyhow::anyhow!("a stage's wait: {e:?}"))
+        if let Err(e) = self.append_all(due) {
+            eprintln!("agent-fleet hub: a goal's stage waits are not brought in line: {e:?}");
+        }
     }
 
     /// Keeps asks' pictures under `dir`.

@@ -2221,3 +2221,35 @@ fn a_start_with_the_switch_on_brings_the_stage_waits_in_line() {
         assert_eq!(stage_waits_of(&h), wanted);
     }
 }
+
+/// #3035: a log that takes no write keeps no hub down at its start; the next start tries again.
+#[test]
+fn a_start_that_cannot_write_the_stage_waits_still_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("log.db");
+    let mut h = Hub::new(Store::open(&db).unwrap()).unwrap();
+    the_person_says(&mut h, created(false));
+    let given = GoalGiven {
+        goal: "goal:a".into(),
+        lead: LEAD.into(),
+    };
+    the_person_says(&mut h, Known::GoalGiven(given));
+    // Written with the switch off: the summary brings no wait with it.
+    h.state.stages_off = true;
+    let sum = Known::GoalSummedUp(crate::event::GoalSummedUp {
+        goal: "goal:a".into(),
+        means: "m".into(),
+        reached_when: "r".into(),
+        form: "f".into(),
+        not_wanted: "n".into(),
+        risks: "k".into(),
+    });
+    says(&mut h, LEAD, sum);
+    assert!(stage_waits_of(&h).is_empty());
+    drop(h);
+    let h = Hub::new(Store::open_readonly(&db).unwrap()).unwrap();
+    assert!(stage_waits_of(&h).is_empty());
+    drop(h);
+    let h = Hub::new(Store::open(&db).unwrap()).unwrap();
+    assert_eq!(stage_waits_of(&h).len(), 1);
+}
