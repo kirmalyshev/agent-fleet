@@ -224,6 +224,38 @@ pub(crate) fn brief_line(path: &Path) -> String {
     )
 }
 
+/// How `kind` takes a first message, if it is known to.
+pub(crate) fn first_message(kind: &str) -> Option<&'static [&'static str]> {
+    #[cfg(test)]
+    if TYPED_ONLY.get() {
+        return None;
+    }
+    Program::of(kind)?.start.first_message
+}
+
+#[cfg(test)]
+thread_local!(static TYPED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// While it lives, this test's spawns type the brief, as for a program that takes no first
+/// message: the typed path keeps its tests on claude's and codex's screens.
+#[cfg(test)]
+pub(crate) struct TypedOnly;
+
+#[cfg(test)]
+impl TypedOnly {
+    pub(crate) fn here() -> Self {
+        TYPED_ONLY.set(true);
+        TypedOnly
+    }
+}
+
+#[cfg(test)]
+impl Drop for TypedOnly {
+    fn drop(&mut self) {
+        TYPED_ONLY.set(false);
+    }
+}
+
 /// `Coordinator::Args` filled in. A `{opening}` inside the prompt stays as it is.
 pub(crate) fn coordinator_args(args: &[&str], prompt: &str, opening: &str) -> Vec<String> {
     let fill = |arg: &&str| {

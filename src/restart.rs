@@ -110,6 +110,24 @@ mod tests {
     use super::*;
     use crate::program::start::resume_args;
 
+    /// #3290: a restart or a hand-off of a running agent copies its own arguments, and the
+    /// line that named its brief is not one of them.
+    #[test]
+    fn a_running_programs_brief_line_is_no_argument_of_its_next_start() {
+        let line = crate::program::start::brief_line(std::path::Path::new("/s/brief/brief.md"));
+        for kind in crate::program::all().iter().map(|p| p.kind) {
+            let Some(form) = crate::program::start::first_message(kind) else {
+                continue;
+            };
+            let mut argv = vec![kind.to_string(), "--model".into(), "m".into()];
+            argv.extend(form.iter().map(|a| a.replace("{line}", &line)));
+            let args = program_args(kind, &argv).unwrap();
+            assert_eq!(args, ["--model", "m"], "{kind}");
+            let again = resume_args(kind, "s1", args).unwrap();
+            assert!(!again.iter().any(|a| a.contains("brief")), "{again:?}");
+        }
+    }
+
     fn phases() -> Vec<Phase> {
         use Phase as P;
         let why = || "w".to_string();

@@ -366,7 +366,7 @@ installers goes there.
 | `src/fleet_config/project.rs` | What a project's `fleet.toml` sets for the work in it: `[slow]` and `[chores]`. |
 | `src/brief.rs` | What a brief is made of: its template filled in, the issue it is about (`gh_issue`), and which task a spawn works on, by id and title. |
 | `src/spawn.rs` | The host's spawn executor (`serve`, one pass over the requests). |
-| `src/spawn/pane.rs` | Driving a spawn's pane: the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`). |
+| `src/spawn/pane.rs` | Driving a spawn's pane: the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`) or the wait for the turn of a first message that names it. |
 | `src/pane_shell.rs` | What is typed into a pane's shell and how it is known to have arrived: a line, ctrl-c and the proof after it, whether a started program is there and whether the shell is bare before a key, the screen's last lines without a brief's. |
 | `src/pane_setup.rs` | The pane's shell set up before a program starts, at a spawn and a recovery: the readiness probe, confirmed lines, variables and key files, the link that makes a word start one checked file, the out-of-memory order. |
 | `src/rejects.rs` | The failed spawn answers a host process still owes: one state per request and its table of moves. |

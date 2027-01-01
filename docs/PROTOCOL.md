@@ -5271,7 +5271,7 @@ which the check takes only when a folder above the worktree is trusted too. When
 holds, the spawn fails at once with `Claude Code would ask to trust <repo> …` and the command to
 run there once, before any tree or pane is made (#489). A fresh tree goes by its checkout's trust
 (or the path a handoff plans, trusted itself). A config it cannot read decides nothing.
-For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
+Where the brief is typed to a codex or claude agent, the host reads the pane once it is idle or done, before it, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
 (`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
@@ -5583,7 +5583,21 @@ objects). With `packed` the count stays flat; a rebuild after a one-line edit to
 of 3 s. A final
 checked ctrl-c immediately precedes `agent.start`; before it, a profile with
 `browser = false` drops the program's browser tools (Browser tools below). `agent.start` retries `agent_pane_busy` for 10 tries
-2 s apart. The brief goes out the way that
+2 s apart.
+
+A claude or codex agent is given its brief with the start (#3290). Before `agent.start` the host
+writes it to `brief/brief.md` in the agent's scratch (file 0600, folder 0700), and the program's
+arguments end with `--` and one line: that the file is the brief the fleet gives this agent, to be
+read and followed, and read again after a compaction. Nothing of the brief is typed. Claude Code
+may read that folder without asking. The file lives and goes with the scratch. The line is in no
+start record, and a restart or a hand-off that copies a running agent's arguments leaves it out.
+The brief counts as taken when the program reports the prompt, or the agent is seen `working`,
+within 60 s; `done` and `idle` prove nothing. Else the spawn fails (`the agent was started with
+its brief as its first message and no turn of it was seen`, a blocking screen's cause, or `the
+program ended before it took the brief`), and nothing is typed in its place. A profile whose
+arguments hold `--` of its own, T3 Code and every other program are given the brief as below.
+
+To a program that takes none, the brief goes out the way that
 works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as
 `done`, never `idle`), `agent.prompt` waiting for working|blocked|done (30 s), one Enter and a wait
 for working|blocked (15 s; `done` is where the agent rested before the brief) on a stall — the

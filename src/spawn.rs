@@ -1142,7 +1142,7 @@ async fn run_spawn(
         shellless_brief(&brief, &vars)
     };
     // Written before the start, so that the program's first message can name it (#3290).
-    let named = match Program::of(&prof.kind).and_then(|p| p.start.first_message) {
+    let named = match crate::program::start::first_message(&prof.kind) {
         Some(form) if shell && !prof.args.iter().any(|a| a == "--") => {
             let file = brief_file(&r.agent, &brief)?;
             let line = crate::program::start::brief_line(&file);
@@ -1185,6 +1185,8 @@ async fn run_spawn(
     made.recorded = true;
     // After the record: a later start must not be given the line again.
     if let Some((form, line)) = &named {
+        // The fleet's own words, never a person's (`typed`).
+        crate::typed::note(&host.cfg.data_dir, line);
         prof.args
             .extend(form.iter().map(|a| a.replace("{line}", line)));
     }
@@ -6548,6 +6550,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn an_unconfirmed_env_scrub_is_cleared_and_retried_before_the_agent_starts() {
+        let _typed = crate::program::start::TypedOnly::here();
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         let wt = co.join("wt");
@@ -6743,6 +6746,7 @@ profile = "devin"
     /// The screen shows the stray `~` of #799; the processes decide whether to type at all.
     #[tokio::test]
     async fn a_stray_tilde_is_retried_only_where_the_shell_is_known_to_be_alone() {
+        let _typed = crate::program::start::TypedOnly::here();
         let front = |pid: u32| {
             json!({ "result": { "process_info": {
                 "shell_pid": 1, "foreground_process_group_id": pid } } })
@@ -6789,6 +6793,7 @@ profile = "devin"
     /// where that cannot be told. The screen's lines of the brief stay out of the error.
     #[tokio::test]
     async fn a_brief_is_not_typed_unless_the_program_is_seen_in_front() {
+        let _typed = crate::program::start::TypedOnly::here();
         let front = |pid: u32| {
             json!({ "result": { "process_info": {
                 "shell_pid": 1, "foreground_process_group_id": pid } } })
@@ -6851,6 +6856,7 @@ profile = "devin"
     /// a later look gets no key: its box was never seen.
     #[tokio::test]
     async fn no_box_and_a_bare_shell_types_nothing_whatever_is_seen_later() {
+        let _typed = crate::program::start::TypedOnly::here();
         let front = |pid: u32| {
             json!({ "result": { "process_info": {
                 "shell_pid": 1, "foreground_process_group_id": pid } } })
@@ -6957,6 +6963,7 @@ profile = "devin"
     /// before the Enter as before the brief, and the spawn fails with the dialog's cause.
     #[tokio::test]
     async fn a_dialog_after_a_stalled_brief_gets_no_enter() {
+        let _typed = crate::program::start::TypedOnly::here();
         let (calls, r) = program_spawn(
             "codex",
             &[
@@ -7229,6 +7236,7 @@ profile = "devin"
     /// #487: a screen that never shows claude's input box gets no key, whatever it says.
     #[tokio::test]
     async fn claude_gets_no_key_until_its_input_box_shows() {
+        let _typed = crate::program::start::TypedOnly::here();
         let login = "  Select login method:\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account\n";
         let (calls, r) = program_spawn("claude", &[("pane.read", vec![pane_read(login)])]).await;
         let e = r.error.unwrap();
@@ -7308,6 +7316,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn a_hook_review_screen_after_the_brief_fails_the_spawn() {
+        let _typed = crate::program::start::TypedOnly::here();
         let (calls, r) = codex_spawn(&[(
             "pane.read",
             vec![
@@ -7327,6 +7336,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn an_unreadable_screen_before_the_brief_sends_no_brief() {
+        let _typed = crate::program::start::TypedOnly::here();
         let (calls, r) = codex_spawn(&[("pane.read", vec![err("pane_read_failed")])]).await;
         let e = r.error.unwrap();
         assert!(!r.ok);
@@ -7700,8 +7710,98 @@ profile = "devin"
             .collect()
     }
 
+    /// #3290: claude and codex are started with a first message that names the brief's file, so
+    /// nothing of the brief is typed.
+    #[tokio::test]
+    async fn the_brief_is_a_file_the_first_message_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for kind in ["claude", "codex"] {
+            let (calls, r) = program_spawn(kind, &[]).await;
+            assert!(r.ok, "{kind}: {r:?}");
+            assert!(!calls.iter().any(|(m, _)| m == "agent.prompt"), "{calls:?}");
+            let (_, start) = calls.iter().find(|(m, _)| m == "agent.start").unwrap();
+            let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
+            let [.., dashes, line] = &args[..] else {
+                panic!("{args:?}")
+            };
+            assert_eq!(dashes, "--");
+            assert!(line.contains("is the brief the fleet gives you"), "{line}");
+            let file = crate::tmpdir::dir("agent:h/s/cx-7")
+                .unwrap()
+                .join("brief/brief.md");
+            assert!(line.contains(&*file.to_string_lossy()), "{line}");
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(file.parent().unwrap()), 0o700);
+            let brief = std::fs::read_to_string(&file).unwrap();
+            assert!(brief.contains(&req(None).brief), "{brief}");
+            assert!(!line.contains(&req(None).brief), "{line}");
+        }
+    }
+
+    /// `done` and `idle` are also what a program shows that never started a turn.
+    #[tokio::test]
+    async fn a_first_message_with_no_turn_seen_is_not_taken() {
+        for kind in ["claude", "codex"] {
+            let (calls, r) = program_spawn(kind, &[("agent.wait", vec![err("timeout")])]).await;
+            let error = r.error.unwrap();
+            assert!(error.contains("no turn of it was seen"), "{error}");
+            assert!(!calls.iter().any(|(m, _)| m == "agent.prompt"), "{calls:?}");
+            assert_eq!(calls.iter().filter(|(m, _)| m == "agent.start").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_gone_or_at_a_dialog_has_not_taken_its_first_message() {
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        for (script, why) in [
+            (
+                // In front at the look after the start, gone by the next.
+                ("pane.process_info", vec![front(7), front(1)]),
+                "ended before it took the brief",
+            ),
+            (("pane.read", vec![pane_read(CLAUDE_TRUST)]), "trust"),
+        ] {
+            let (_, r) =
+                program_spawn("claude", &[("agent.wait", vec![err("timeout")]), script]).await;
+            let error = r.error.unwrap();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    /// The program's own report of the prompt is proof, whatever the screen's state says.
+    #[tokio::test]
+    async fn a_reported_prompt_proves_a_first_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, stub) = run(dir.path(), &[("agent.wait", vec![err("timeout")])]).await;
+        let mut r = req(None);
+        r.agent = "agent:h/s/cx-7".into();
+        let since = Utc::now();
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: r.agent.clone(),
+        };
+        let signal = Known::AgentSignal(AgentSignal {
+            agent: r.agent.clone(),
+            program: "claude".into(),
+            signal: "prompt".into(),
+            detail: None,
+        });
+        let event = Envelope::new(actor, "p", signal).into_event();
+        host.replica.lock().unwrap().append(&event).unwrap();
+        let got = super::pane::first_message_taken(&host, &r, "claude", "w:1", since)
+            .await
+            .unwrap();
+        assert!(matches!(got, super::Brief::Taken { .. }));
+        assert!(!stub.calls().iter().any(|m| m == "agent.wait"));
+    }
+
     #[tokio::test]
     async fn a_codex_resting_at_done_gets_its_brief() {
+        let _typed = crate::program::start::TypedOnly::here();
         // codex 0.172's fresh home screen: herdr reports `done`, never `idle` (#305).
         let done = json!({"result": {"type": "agent_info", "agent": {"agent_status": "done"}}});
         let (calls, res) = codex_spawn(&[("agent.wait", vec![done])]).await;
@@ -7712,6 +7812,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn after_a_stall_done_is_not_taken_for_started() {
+        let _typed = crate::program::start::TypedOnly::here();
         // At rest codex is `done`: after the Enter only working|blocked proves the brief landed.
         let (calls, res) = codex_spawn(&[
             ("agent.prompt", vec![err("agent_prompt_stalled")]),
@@ -7730,6 +7831,7 @@ profile = "devin"
     /// an agent already chewing on a landed brief never sees it twice.
     #[tokio::test]
     async fn a_brief_re_sends_only_while_the_box_still_shows() {
+        let _typed = crate::program::start::TypedOnly::here();
         // The composer is up: the stall gets one Enter, then one re-send that lands.
         let (calls, res) = codex_spawn(&[
             (
@@ -12709,6 +12811,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn the_host_takes_kind_args_and_env_from_its_own_fleet_toml() {
+        let _typed = crate::program::start::TypedOnly::here();
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         let wt = co.join("wt");
@@ -13022,6 +13125,13 @@ env = { API_KEY = "sk-made-up-env" }"#,
             .map(|(_, p)| serde_json::from_value(p["args"].clone()).unwrap())
             .unwrap();
         assert!(!args.is_empty());
+        // The line that names the brief is given to the start and left out of the record.
+        let (launched, line) = launched.split_at(launched.len() - 2);
+        assert_eq!(line[0], "--");
+        assert!(
+            line[1].contains(crate::program::start::BRIEF_MARK),
+            "{line:?}"
+        );
         assert_eq!(launched[4..], args);
         // Read back from the running arguments, as for an agent already up.
         let own = crate::starts::Own {
@@ -13029,7 +13139,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             data: dir.path().to_path_buf(),
         };
         let (again, _, lost) =
-            crate::starts::from_running("claude", &launched, &launched[..4], &own);
+            crate::starts::from_running("claude", launched, &launched[..4], &own);
         assert_eq!((again, lost), (args, Vec::new()));
         assert_eq!(got.env["TMPDIR"], scratch.to_string_lossy());
         assert_eq!(got.env["AGENT_FLEET_PROJECT"], "r");

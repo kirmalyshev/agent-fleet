@@ -1299,9 +1299,10 @@ mod tests {
             )
             .unwrap()
         };
-        // No settings file: nothing carried.
+        // No settings file: nothing carried, and only the brief's folder is allowed (#3290).
         browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
-        assert!(read()["permissions"].is_null());
+        let brief = format!("Read(/{}/**)", scratch.join(BRIEF_DIR).display());
+        assert_eq!(read()["permissions"], json!({ "allow": [brief] }));
         std::fs::create_dir(home.path().join(".claude")).unwrap();
         let user = home.path().join(".claude/settings.json");
         std::fs::write(
