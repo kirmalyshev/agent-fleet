@@ -304,19 +304,60 @@ pub(crate) fn limit_reset(
 /// replaces codex's own `projects` for the run, so the path is keyed as given and as resolved:
 /// codex looks up its cwd, which is the real path when the given one runs through a symlink.
 /// An outdated codex also asks to update before its prompt, and the brief would wait on that
-/// dialog until the spawn times out: the check is off for the run.
+/// dialog until the spawn times out: the check is off for the run. The guard goes the same way
+/// (`guard`).
 fn args(at: &At<'_>) -> Result<Vec<String>> {
     let keys: BTreeSet<String> = [at.tree.to_string(), at.real.clone()].into();
     let table: Vec<String> = keys
         .into_iter()
         .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
         .collect();
-    Ok(vec![
+    let mut out = vec![
         "-c".into(),
         format!("projects={{{}}}", table.join(",")),
         "-c".into(),
         "check_for_update_on_startup=false".into(),
-    ])
+    ];
+    out.extend(guard(&crate::tree_hook::guard_program()?));
+    Ok(out)
+}
+
+/// The start of each value the fleet's guard adds after a `-c`.
+pub(crate) const GUARD: [&str; 3] = [
+    "features.hooks=true",
+    "hooks.PreToolUse=[{matcher=\"Bash\",hooks=[{type=\"command\",command=",
+    "hooks.state={\"/<session-flags>/config.toml:pre_tool_use:0:0\"=",
+];
+/// Codex passes a call whose hook runs longer than this.
+const GUARD_SECS: u64 = 60;
+
+/// The fleet's guard for this run only: nothing is written into a checkout or the person's
+/// config. Codex runs a hook only when its definition's hash is trusted, so the hash of exactly
+/// this one goes with it: another unreviewed hook still waits for the person. Codex refuses a call
+/// only by exit 2, so a guard that is missing or fails ends with that too. `hooks.state` is keyed
+/// by the layer `-c` makes, and is merged with the person's own.
+fn guard(program: &Path) -> Vec<String> {
+    let program = crate::cmdline::sh_quote(&program.to_string_lossy());
+    let command = format!("{program} hook bash || exit 2");
+    let text = toml::Value::String(command.clone());
+    let [on, hook, state] = GUARD;
+    let values = [
+        on.to_string(),
+        format!("{hook}{text},timeout={GUARD_SECS}}}]}}]"),
+        format!("{state}{{trusted_hash=\"{}\"}}}}", trusted_hash(&command)),
+    ];
+    values.into_iter().flat_map(|v| ["-c".into(), v]).collect()
+}
+
+/// Codex's own hash of the guard's definition: SHA-256 of its JSON, keys sorted, no spaces.
+fn trusted_hash(command: &str) -> String {
+    let command = Value::from(command);
+    let json = format!(
+        r#"{{"event_name":"pre_tool_use","hooks":[{{"async":false,"command":{command},"timeout":{GUARD_SECS},"type":"command"}}],"matcher":"Bash"}}"#
+    );
+    let sum = ring::digest::digest(&ring::digest::SHA256, json.as_bytes());
+    let hex: String = sum.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
 }
 
 /// `resume` is a word of its own there, before the arguments, with the session's id or `--last`.
@@ -414,6 +455,62 @@ mod tests {
     use crate::spawn::tests::{HOOK_REVIEW, HOOKS_DIALOG, SWITCH_PICKER, codex_pane};
     use crate::stuck::tests::{CODEX_LIMIT, codex, utc};
     use serde_json::json;
+
+    /// The hash is codex's own: seen to be taken by 0.161.0, 0.172.0 and 0.180.0, which skip a
+    /// hook with any other.
+    #[test]
+    fn the_guard_goes_on_the_command_line_with_its_own_trust() {
+        let got = guard(Path::new("/opt/it's/agent-fleet"));
+        assert_eq!(got.len(), 6);
+        let mut all = toml::Table::new();
+        for (pair, start) in got.chunks(2).zip(GUARD) {
+            assert_eq!(pair[0], "-c");
+            assert!(pair[1].starts_with(start), "{pair:?}");
+            let one: toml::Table = toml::from_str(&pair[1]).unwrap();
+            for (k, v) in one {
+                match (all.get_mut(&k), v) {
+                    (Some(toml::Value::Table(t)), toml::Value::Table(v)) => t.extend(v),
+                    (_, v) => drop(all.insert(k, v)),
+                }
+            }
+        }
+        let hook = &all["hooks"]["PreToolUse"][0];
+        assert_eq!(hook["matcher"].as_str(), Some("Bash"));
+        let command = hook["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.ends_with(" hook bash || exit 2"), "{command}");
+        let state = &all["hooks"]["state"]["/<session-flags>/config.toml:pre_tool_use:0:0"];
+        assert_eq!(
+            state["trusted_hash"].as_str().unwrap(),
+            trusted_hash(command)
+        );
+        assert_eq!(
+            trusted_hash("x hook bash || exit 2"),
+            "sha256:d91f1aaf482df39ca00439f941797ae6150064e8342f93d06dae343499bb2b8e"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_that_cannot_run_refuses() {
+        for program in ["/nonexistent/agent-fleet", "false"] {
+            let args = guard(Path::new(program));
+            let v: toml::Table = toml::from_str(&args[3]).unwrap();
+            let command = v["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str();
+            let out = std::process::Command::new("sh")
+                .args(["-c", command.unwrap()])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{program}");
+        }
+    }
+
+    #[test]
+    fn a_resumed_codex_keeps_the_guard() {
+        let had = guard(Path::new("/bin/agent-fleet"));
+        let got = resume("s1", &had);
+        assert_eq!(got[..2], ["resume", "s1"]);
+        assert_eq!(got[2..], had[..]);
+    }
 
     #[test]
     fn only_a_known_startup_screen_blocks() {

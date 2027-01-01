@@ -7669,6 +7669,10 @@ profile = "devin"
         }
         // An outdated codex asks to update before its prompt: the brief would wait on it.
         assert_eq!(args[3..5], ["-c", "check_for_update_on_startup=false"]);
+        // The fleet's guard, for this run only.
+        for (i, start) in crate::program::CODEX_GUARD.iter().enumerate() {
+            assert!(args[6 + 2 * i].starts_with(start), "{args:?}");
+        }
     }
 
     #[tokio::test]
