@@ -247,7 +247,8 @@ impl Told {
                 *self = Self::Started;
                 return Some(Known::MergeStarted(MergeStarted {}));
             }
-            GateStep::Waits(why) => why,
+            // As every reader knows it, so that only a change of its words is a new event.
+            GateStep::Waits(why) => why.written(),
         };
         if matches!(self, Self::Nothing) {
             *self = Self::Waiting {
@@ -602,6 +603,21 @@ mod tests {
         assert_eq!(at(gate(6), 10), waits(MergeWait::gate(6)));
         assert_eq!(at(gate(6), 40), None, "never per poll");
         assert_eq!(at(gate(8), 41), waits(MergeWait::gate(8)));
+        // #2979: a place goes as `other`, and is said again only when the place or the gate
+        // changes.
+        let placed = |pr, place| {
+            GateStep::Waits(MergeWait::Gate {
+                pr,
+                place: Some(place),
+                since: Some("2026-01-01T07:20:00Z".parse().unwrap()),
+            })
+        };
+        let other = |text: &str| waits(MergeWait::Other { text: text.into() });
+        let second = other("gate of #8, 2nd in line (since 07:20Z)");
+        assert_eq!(at(placed(8, 2), 41), second);
+        assert_eq!(at(placed(8, 2), 41), None, "time passing is no change");
+        let first = other("gate of #8, 1st in line (since 07:20Z)");
+        assert_eq!(at(placed(8, 1), 41), first);
         let update = update_wait(Some("abc".into()));
         let said = at(GateStep::Waits(update.clone()), 42);
         assert_eq!(

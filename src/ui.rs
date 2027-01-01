@@ -2106,6 +2106,47 @@ mod tests {
         );
     }
 
+    /// #2979: a merge behind another says its place, also after the round through `other`.
+    #[test]
+    fn ps_says_the_place_of_a_merge_that_waits_for_the_gate() {
+        use crate::event::{
+            Actor, ActorKind, Envelope, Known, MergeRequested, MergeWait, MergeWaiting,
+        };
+        let by = |kind, id: &str, body| {
+            let actor = Actor {
+                kind,
+                id: id.into(),
+            };
+            Envelope::new(actor, "p", body)
+        };
+        let mut s = State::default();
+        let request = Known::MergeRequested(MergeRequested {
+            repo: "o/r".into(),
+            pr: 9,
+            sha: "abcdef1".into(),
+            host: "box".into(),
+            allow_pin_rewind: None,
+            skip_review: None,
+        });
+        let request = by(ActorKind::Agent, "agent:box/s/lead", request).into_event();
+        s.apply(&request);
+        let why = MergeWait::Gate {
+            pr: 6,
+            place: Some(2),
+            since: Some("2026-01-01T07:20:00Z".parse().unwrap()),
+        }
+        .written();
+        let waits = Known::MergeWaiting(MergeWaiting { why });
+        s.apply(
+            &by(ActorKind::Host, "host:box", waits)
+                .re(&request.id)
+                .into_event(),
+        );
+        let out = ps(&s, Utc::now(), &Default::default());
+        let line = "merge o/r#9 on box waits: gate of #6, 2nd in line (since 07:20Z)";
+        assert!(out.lines().any(|l| l == line), "{out}");
+    }
+
     /// #2006: the batch, its check and the halving, folded from its events.
     #[test]
     fn ps_says_where_a_batch_is_and_how_the_last_one_ended() {

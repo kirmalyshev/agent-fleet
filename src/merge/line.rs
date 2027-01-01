@@ -10,6 +10,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -172,12 +173,14 @@ impl Free {
 }
 
 /// The gate lock `lock` for the merge of `pr`, in its turn; an error once `limit` is over.
+/// While it waits, `stands` holds its place in the line, 1 the next, and 0 where there is no line.
 pub(super) async fn take(
     lock: &Path,
     pr: u64,
     place: &Place,
     limit: Duration,
     say: &(dyn Fn(String) + Sync),
+    stands: &AtomicU32,
 ) -> Result<Held> {
     let deadline = Instant::now() + limit;
     // Without a file in the line it polls, as every merge did before there was one.
@@ -185,6 +188,8 @@ pub(super) async fn take(
     let mut free = Free::default();
     loop {
         let ahead = mine.as_ref().and_then(|t| t.ahead().ok());
+        let placed = ahead.as_ref().map_or(0, |a| a.len() as u32 + 1);
+        stands.store(placed, Ordering::Relaxed);
         let ahead = ahead.unwrap_or_default();
         let turn = ahead.is_empty() || free.lasts(lock) >= PASS_AFTER * ahead.len() as u32;
         if turn && let Some(held) = try_lock(lock)? {
@@ -252,7 +257,7 @@ mod tests {
 
         async fn wait(&self, pr: u64, place: Place) -> Result<Held> {
             let say = |l| self.log.lock().unwrap().push(l);
-            take(&self.lock, pr, &place, HOUR, &say).await
+            take(&self.lock, pr, &place, HOUR, &say, &AtomicU32::new(0)).await
         }
 
         /// Waits, notes its turn and lets go after two looks, as no gate is shorter.
@@ -344,7 +349,7 @@ mod tests {
         let cancelled = tokio::time::timeout(short, r.wait(5, asked(90, "a")));
         let quiet = |_| {};
         let place = asked(60, "b");
-        let failed = take(&r.lock, 6, &place, short, &quiet);
+        let failed = take(&r.lock, 6, &place, short, &quiet, &AtomicU32::new(0));
         let (cancelled, failed, ()) = tokio::join!(cancelled, failed, async {
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert_eq!(r.files(), 2);

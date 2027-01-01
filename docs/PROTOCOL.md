@@ -2026,8 +2026,10 @@ live one tries the lock.
   line that cannot be read or written is no line: that merge polls too. A wait ends after 60 min, as
   before.
 
-`place` (1 is the next) and `since` of a `merge.waiting` are read by every reader; no host writes them
-yet.
+A wait behind the gate of a named PR says its place (1 is the next) and when its merge was asked for:
+`gate of #6, 2nd in line (since 07:20Z)`. The host writes it as `merge.waiting` of kind `other`, which
+every reader knows, and again only when those words change. The typed `place` and `since` of kind
+`gate` are read by every reader since #2980 and written by no host: that waits for every hub and host.
 
 ## The one order
 
