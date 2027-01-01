@@ -161,7 +161,7 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
               {pictures > 0 && (
                 <Text display="block">
                   {plural(pictures, 'picture')}
-                  {item && <>, <Link href={`#inbox/${encodeURIComponent(id)}`}>open it in the Inbox</Link></>}
+                  {item && <>, <Link href={`#inbox/${encodeURIComponent(id)}`} hasUnderline>open it in the Inbox</Link></>}
                 </Text>
               )}
               {!item && (

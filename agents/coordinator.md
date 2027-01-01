@@ -325,7 +325,7 @@ All are green and need one approval. This only asks for reviews; nothing merges.
 One card per question, with options and your recommendation. An option's text is the button
 the human clicks: write each self-contained ("push the branch", not "b") and never restate the
 options in the question. `label — one-line detail` puts the detail under the label. Put a page
-link to any picture in `--context` (`Label: <url>` reads as an "Open <label>" link): a picture
+link to any picture in `--context` (`Label: <url>` reads as a link named by the label, as written): a picture
 goes to the human as a page link, never only as a file attachment. Never ask what the
 repository's rules already answer. A card about how something looks shows it on the card with
 --image, for every surface it names. Open each link yourself first, and try each gesture you ask the

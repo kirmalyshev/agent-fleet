@@ -103,7 +103,9 @@ test('no answer right after the focus moved on, nor from a held key', () => {
 
 test('only http(s) becomes a link, and a labelled line reads as one', () => {
   assert.deepEqual(linkify('see https://example.com/a(b). now'), [{text: 'see '}, {text: 'example.com/a(b)', url: 'https://example.com/a(b)'}, {text: '. now'}]);
-  assert.deepEqual(linkify('Preview: https://example.com/x'), [{text: 'Open preview', url: 'https://example.com/x'}]);
+  assert.deepEqual(linkify('Preview: https://example.com/x'), [{text: 'Preview', url: 'https://example.com/x'}]);
+  // The asker's label as written: none reads "Open" twice (#3277).
+  assert.deepEqual(linkify('Открыть макет: https://example.com/x'), [{text: 'Открыть макет', url: 'https://example.com/x'}]);
   assert.deepEqual(linkify('javascript:alert(1) data:text/html,x'), [{text: 'javascript:alert(1) data:text/html,x'}]);
   assert.ok(!webUrl('javascript:alert(1)') && !webUrl('data:x') && webUrl('HTTPS://example.com'));
 });

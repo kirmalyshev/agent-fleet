@@ -332,7 +332,7 @@ the ask closes. Only the canonical (upper-case) spelling of an ask id names a di
 decides under its lock and writes and reads the files outside it. The board shows an open ask's
 pictures on its card, fetched with the token. On the card the http(s) URLs in `question`,
 `context` and `options` are links titled with their host (a `Label: <url>` line one
-"Open <label>" link; an option's sit under its button, stripped from the text the button
+link named by the label as written; an option's sit under its button, stripped from the text the button
 shows), an option `label — detail` shows the detail under its label, the
 recommended option is the primary button, and `Approve…` is the secondary act that asks for
 the exact question text before writing `approve: true`. A note
@@ -520,7 +520,15 @@ at zero; without a cap no window and `plan` `no limit set`; on 402 `plan` `no cr
 `exhausted`. Nothing else of the answer is kept. An agent of a key account that is stopped, and
 either stopped no more than six minutes before its account was read as out or ended its turn on
 `API Error: 402` (Claude Code names that error `unknown`), is stopped on `quota` with no reset,
-and unlike other quota stops with no known reset is handed to `on_quota`.
+and unlike other quota stops with no known reset is handed to `on_quota`. An agent whose turn
+ended on `API Error: 402`, with no lead in the fleet tree that is not down and no root
+coordinator other than itself, is stopped on `quota` whatever it pays with, and its host raises one
+card (`ask.raised`, cause `refused:<agent>@<host>`, the refusal as its context) and tells no
+agent. While that card is open, or was closed after the agent's latest refusal, it raises no
+other. It withdraws the open one once the agent has sent `turn_end`, or is retired or gone; not
+while it is only down. Two get no card: one of a key account that `on_quota` can still move (a
+handoff under way, or one its host can make with `--stuck-act`, none having failed), which moves as
+above, and an implementer whose tasks are all finished (#3260).
 
 The host samples three file/cache sources every minute:
 the newest session log under `~/.codex/sessions` for codex, the
@@ -1737,7 +1745,9 @@ no spawn is refused.
   `agent.signal` `quota` per episode whose `detail` names the reset in UTC (a notice with no time
   lifts 30 min after it was first seen, and is read again). That reset stays the episode's until
   the agent works: the same clock time left on screen and read as the next day's is not a new
-  limit; `esc to interrupt` above the box is `working`; anything else at an empty box is `idle`. A
+  limit; `esc to interrupt` above the box is `working`; anything else at an empty box is `idle`. The
+  line codex 0.174 on draws above and below the box where it has no background colour is not a
+  block: the one above is skipped, and only with the same line right under the box. A
   `blocked` agent with a quota (or rate-limit) cause is not read as a permission prompt, and a
   Codex quota signal acts without the stall grace, as agy's does: `ps` shows QUOTA and the
   profile's `on_quota` handoff runs as for any quota. The stuck check reads a `done` agent's
@@ -3404,7 +3414,9 @@ slash and `!` commands, subagents, headless runs, what a host typed itself (note
 the coordinator in a chat with no pane, an adopted agent, and the words of a turn that was
 interrupted until the next turn ends.
 
-`StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`.
+`StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`, each masked
+as a typed prompt is (300 and 600 bytes at most; an address whose end would be masked is cut before
+it).
 `prompt` and `turn_end` mark a new episode: they clear the stored signal instead of storing
 one. `compacted` stores nothing and clears only a stored `compacting`. An unknown hook event writes nothing.
 

@@ -159,7 +159,6 @@ export function hostOf(url: string): string {
 }
 
 export type Part = {text: string; url?: string};
-const openLabel = (l: string) => (/^[A-Z][a-z]/.test(l) ? l[0].toLowerCase() + l.slice(1) : l);
 
 /** The repository and number of a GitHub pull request's or issue's address. */
 function githubRef(url: URL): {repo: string; n: string} | null {
@@ -224,13 +223,13 @@ export function linksIn(text: string, many = false): {text: string; url: string}
   return [...new Map(links.map(link => [link.url, link])).values()];
 }
 
-/** One line of an asker's text as text and links; a `Label: <url>` line is one "Open label" link. */
+/** One line of an asker's text as text and links; a `Label: <url>` line is one link named by the label, as written. */
 export function linkify(line: string, many = false, isWholeLine = true): Part[] {
   const labelled = isWholeLine ? LABELLED.exec(line.trim()) : null;
   if (labelled) {
     const url = labelled[2].replace(TRAIL, '');
     const rest = labelled[2].slice(url.length);
-    return [{text: `Open ${openLabel(labelled[1].trim())}`, url}, ...(rest ? [{text: rest}] : [])];
+    return [{text: labelled[1].trim(), url}, ...(rest ? [{text: rest}] : [])];
   }
   const parts: Part[] = [];
   let last = 0;
