@@ -2647,21 +2647,19 @@ fn leads_due(
 }
 
 /// #2791: the leads of `host` that are due and are not asked, because the handover would be
-/// refused, each with why. `doctor` says them; the host asks the same builder before it rings.
+/// refused, each with why. `doctor` says them, `host.health` carries them, and the host asks the
+/// same builder before it rings. None: not looked, as the machine's fleet.toml or its checkouts
+/// cannot be read.
 pub(crate) fn refused_rotations(
     state: &State,
     host: &str,
     data_dir: &Path,
     machine_dir: &Path,
     now: DateTime<Utc>,
-) -> Vec<(String, String)> {
-    let Ok(machine) = crate::fleet_config::lead_rotate_at_tokens(machine_dir) else {
-        return Vec::new();
-    };
+) -> Option<Vec<(String, String)>> {
+    let machine = crate::fleet_config::lead_rotate_at_tokens(machine_dir).ok()?;
     // As the host has them: `[repos]` under its `--repo` flags.
-    let Ok(checkouts) = crate::fleet_config::served(data_dir, Some(machine_dir)) else {
-        return Vec::new();
-    };
+    let checkouts = crate::fleet_config::served(data_dir, Some(machine_dir)).ok()?;
     let due = leads_due(
         state,
         &[],
@@ -2671,7 +2669,8 @@ pub(crate) fn refused_rotations(
         &|id| lead_limit(state, id, machine, &checkouts),
         now,
     );
-    due.into_iter()
+    let refused = due
+        .into_iter()
         .filter_map(|ask| {
             let here = crate::handoff::Here {
                 host,
@@ -2684,7 +2683,8 @@ pub(crate) fn refused_rotations(
             let why = here.own_handover_refusal(state, &ask.agent)?;
             Some((ask.agent, why))
         })
-        .collect()
+        .collect();
+    Some(refused)
 }
 
 /// A rotation the host should nudge: which coordinator, and why.

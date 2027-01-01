@@ -1722,6 +1722,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 let (host, data) = (ctx.host_name(), &ctx.paths.dir);
                 let refused = rotate::refused_rotations(&state, &host, data, &d, now);
+                let refused = refused.unwrap_or_default();
                 let here = doctor::rotate_refused_here(refused, &f);
                 f.extend(here);
             }

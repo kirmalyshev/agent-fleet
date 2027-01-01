@@ -2542,7 +2542,7 @@
               "type": "array"
             },
             "rotate_refused": {
-              "description": "The leads on this host that are due to hand themselves over and are not asked, as the\nhandover would be refused (#2791); empty: none. Absent from an older host, and from a\nreport that did not look. Nothing writes it yet.",
+              "description": "The leads on this host that are due to hand themselves over and are not asked, as the\nhandover would be refused (#2791); empty: none. Absent from an older host, and from a\nreport that did not look.",
               "items": {
                 "$ref": "#/$defs/RotateRefused"
               },
