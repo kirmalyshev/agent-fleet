@@ -1573,61 +1573,91 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_agent_runs_on_its_program_and_the_model_it_wrote_most_with() {
+    // Born on 2026-03-02.
+    const BORN: u64 = 1_772_445_600_000;
+
+    /// A state with one agent of `kind`, born at [`BORN`].
+    fn with_agent(kind: Option<&str>) -> State {
         let mut s = State::default();
-        let up = |s: &mut State, id: &str, kind: &str, life: &str| {
-            let agent: crate::state::Agent = serde_json::from_value(serde_json::json!({
-                "host": "h", "kind": kind, "pane": null, "state": "working",
-                "since": "2026-03-02T10:00:00Z", "life": life,
-            }))
-            .unwrap();
-            s.agents.insert(id.into(), agent);
-        };
-        // Born on 2026-03-02.
-        let life = ulid::Ulid::from_parts(1_772_445_600_000, 1).to_string();
-        up(&mut s, "agent:h/s/a", "claude", &life);
-        up(&mut s, "agent:h/s/b", "cursor", &life);
-        up(&mut s, "agent:h/s/c", "nobodys", &life);
-        let day = |s: &mut State, day: &str, host: &str, models: &[(&str, u64)]| {
-            let models = models
-                .iter()
-                .map(|(m, out)| serde_json::json!({ "model": m, "output": out }))
-                .collect::<Vec<_>>();
-            let entry = serde_json::from_value(
-                serde_json::json!({ "agent": "agent:h/s/a", "host": host, "models": models }),
-            )
-            .unwrap();
-            s.tokens
-                .days
-                .entry(day.parse().unwrap())
-                .or_default()
-                .push(entry);
-        };
-        let of = |s: &State, id: &str| running_on(s).get(id).cloned();
-        // A day before this incarnation says nothing of it.
-        day(&mut s, "2026-03-01", "h", &[("claude-sonnet-5-6", 9)]);
-        assert_eq!(of(&s, "agent:h/s/a").as_deref(), Some("Claude Code"));
-        day(
+        let agent = serde_json::from_value(serde_json::json!({
+            "host": "h", "kind": kind, "pane": null, "state": "working",
+            "since": "2026-03-02T10:00:00Z",
+            "life": ulid::Ulid::from_parts(BORN, 1).to_string(),
+        }))
+        .unwrap();
+        s.agents.insert("agent:h/s/a".into(), agent);
+        s
+    }
+
+    /// What `host` counted for the agent on `day`: each model with its output.
+    fn counted(s: &mut State, day: &str, host: &str, models: &[(&str, u64)]) {
+        let models: Vec<_> = models
+            .iter()
+            .map(|(m, out)| serde_json::json!({ "model": m, "output": out }))
+            .collect();
+        let entry = serde_json::json!({ "agent": "agent:h/s/a", "host": host, "models": models });
+        let entry = serde_json::from_value(entry).unwrap();
+        s.tokens
+            .days
+            .entry(day.parse().unwrap())
+            .or_default()
+            .push(entry);
+    }
+
+    fn line(s: &State) -> Option<String> {
+        running_on(s).get("agent:h/s/a").cloned()
+    }
+
+    #[test]
+    fn a_known_model_stands_beside_the_program() {
+        let mut s = with_agent(Some("claude"));
+        counted(&mut s, "2026-03-02", "h", &[("claude-opus-5-6", 9)]);
+        // Another host's count of the same name is not this agent's.
+        counted(&mut s, "2026-03-03", "other", &[("claude-fable-5-2", 500)]);
+        assert_eq!(line(&s).as_deref(), Some("Claude Code · Opus 5.6"));
+    }
+
+    #[test]
+    fn two_models_on_one_day_show_the_one_that_wrote_most() {
+        let mut s = with_agent(Some("claude"));
+        counted(
             &mut s,
             "2026-03-02",
             "h",
-            &[("claude-opus-5-6", 90), ("claude-haiku-5-5", 10)],
+            &[("claude-haiku-5-5", 10), ("claude-opus-5-6", 90)],
         );
-        // Another host's count of the same name is not this agent's.
-        day(&mut s, "2026-03-03", "other", &[("claude-fable-5-2", 500)]);
-        assert_eq!(
-            of(&s, "agent:h/s/a").as_deref(),
-            Some("Claude Code · Opus 5.6")
-        );
-        assert_eq!(of(&s, "agent:h/s/b").as_deref(), Some("Cursor"));
-        // A program this machine does not know keeps its own name.
-        assert_eq!(of(&s, "agent:h/s/c").as_deref(), Some("nobodys"));
-        s.agents.get_mut("agent:h/s/c").unwrap().kind = None;
-        assert_eq!(of(&s, "agent:h/s/c"), None);
+        assert_eq!(line(&s).as_deref(), Some("Claude Code · Opus 5.6"));
+        // A later day says what it runs on now.
+        counted(&mut s, "2026-03-03", "h", &[("claude-sonnet-5-6", 1)]);
+        assert_eq!(line(&s).as_deref(), Some("Claude Code · Sonnet 5.6"));
     }
 
-    /// Run by the test below, in a process of its own: `$BROWSER` and the keys are the process's.
+    #[test]
+    fn an_unknown_model_is_never_guessed() {
+        let mut s = with_agent(Some("cursor"));
+        // A day before this incarnation says nothing of it.
+        counted(&mut s, "2026-03-01", "h", &[("claude-sonnet-5-6", 9)]);
+        assert_eq!(line(&s).as_deref(), Some("Cursor"));
+        // The profile its spawn named stands in the model's place.
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "fast", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: "agent:h/s/lead".into(),
+        };
+        let known = crate::event::Known::SpawnRequested(Box::new(request));
+        s.apply(&crate::event::Envelope::new(actor, "p", known).into_event());
+        assert_eq!(line(&s).as_deref(), Some("Cursor · profile fast"));
+        // A program this machine does not know keeps its own name, and none says nothing of one.
+        let mut s = with_agent(Some("nobodys"));
+        assert_eq!(line(&s).as_deref(), Some("nobodys"));
+        s.agents.get_mut("agent:h/s/a").unwrap().kind = None;
+        assert_eq!(line(&s), None);
+    }
+
     #[test]
     #[ignore = "a part of the_browser_gets_no_key_typed_here"]
     fn opens_a_page() {

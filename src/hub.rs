@@ -7091,6 +7091,7 @@ mod tests {
             .await
             .unwrap();
         assert!(board["state"]["agents"].is_object() && board["findings"].is_array());
+        assert!(board["running_on"].is_object());
     }
 
     /// One more line in the log: a task write on the same task, so a long log does not mean a

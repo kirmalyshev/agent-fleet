@@ -193,3 +193,12 @@ test('an agent\'s program and model stand under its name, on Agents and under a 
     });
   }
 });
+
+test('a hub from before sends no line, and the page draws the names without one', async () => {
+  delete board.running_on;
+  await open('#tab=agents&token=good', wide, async tab => {
+    await tab.getByRole('table').waitFor();
+    await tab.getByRole('table').getByText('amy', {exact: true}).first().waitFor();
+    assert.equal(await tab.getByText(/Claude Code/).count(), 0);
+  });
+});
