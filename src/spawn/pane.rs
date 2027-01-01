@@ -399,6 +399,46 @@ pub(super) async fn brief_send(
 
 #[cfg(test)]
 mod tests {
+    /// Every state with every look: nothing but these moves.
+    #[test]
+    fn the_open_start_table_lists_every_legal_move_and_no_other() {
+        use super::{LeftOpen as S, Look as L};
+        let states = [
+            S::Quiet,
+            S::Said,
+            S::Taken,
+            S::Ended(None),
+            S::Ended(Some("trust")),
+            S::GivenUp,
+        ];
+        let looks = [
+            L::TurnBegan,
+            L::Gone,
+            L::Dialog("trust"),
+            L::SayTime,
+            L::TimeUp,
+        ];
+        let mut legal = vec![(S::Quiet, L::SayTime, S::Said)];
+        for from in [S::Quiet, S::Said] {
+            legal.extend([
+                (from, L::TurnBegan, S::Taken),
+                (from, L::Gone, S::Ended(None)),
+                (from, L::Dialog("trust"), S::Ended(Some("trust"))),
+                (from, L::TimeUp, S::GivenUp),
+            ]);
+        }
+        for from in states {
+            for look in looks {
+                let want = legal.iter().find(|(f, l, _)| *f == from && *l == look);
+                assert_eq!(
+                    from.next(look),
+                    want.map(|(.., to)| *to),
+                    "{from:?} {look:?}"
+                );
+            }
+        }
+    }
+
     use super::*;
     use crate::mux::Mux;
     use crate::pane_setup::*;

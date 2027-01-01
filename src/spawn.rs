@@ -2297,7 +2297,7 @@ async fn turn_left_proof(host: &Host, r: &SpawnRequested, since: DateTime<Utc>) 
     let home = if cfg!(test) {
         crate::tmpdir::base()
     } else {
-        directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        crate::tmpdir::home()
     };
     let file = scratch.join(crate::lean::BRIEF_DIR).join("brief.md");
     home.and_then(|home| session_watch(&prof, |_| None, &home, &tree, &file))
