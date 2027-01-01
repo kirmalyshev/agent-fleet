@@ -4814,6 +4814,8 @@ pub(crate) mod tests {
         pub(super) start: Mutex<FakeStart>,
         /// A call that is carried out and never answered.
         pub(super) unanswered: Mutex<Option<&'static str>>,
+        /// The next call of this method is carried out, and hung up on without an answer.
+        pub(super) dropped: Mutex<Option<&'static str>>,
         /// Panes that were closed, besides those of a workspace the host closed.
         pub(super) shut: Mutex<Vec<String>>,
         /// What `pane.get` says of a closed pane, instead of the code for it.
@@ -4839,6 +4841,31 @@ pub(crate) mod tests {
         Named,
         /// It works, and the program is gone again after the first look at it.
         Fleeting,
+    }
+
+    /// How the stand-in answers. The host gives a call up at its time limit and hangs up, so an
+    /// answer may find nobody there: that is no failure of the stand-in. Any other error is.
+    trait Answer {
+        async fn answer(&mut self, said: &[u8]);
+    }
+
+    impl<W: tokio::io::AsyncWrite + Unpin> Answer for W {
+        async fn answer(&mut self, said: &[u8]) {
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            match self.write_all(said).await {
+                Err(e) if !matches!(e.kind(), BrokenPipe | ConnectionReset) => {
+                    panic!("the stand-in cannot answer: {e}")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_stand_in_answers_one_who_hung_up_without_a_panic() {
+        let (theirs, mut ours) = tokio::net::UnixStream::pair().unwrap();
+        drop(theirs);
+        ours.answer(b"{}\n").await;
     }
 
     impl FakeHerdr {
@@ -4957,6 +4984,14 @@ pub(crate) mod tests {
                         {
                             std::future::pending::<()>().await;
                         }
+                        let dropped = fake
+                            .dropped
+                            .lock()
+                            .unwrap()
+                            .take_if(|m| req["method"] == *m);
+                        if dropped.is_some() {
+                            return;
+                        }
                         let said = match said {
                             Ok(result) => reply(result),
                             Err(code) => format!(
@@ -4965,32 +5000,27 @@ pub(crate) mod tests {
                                     "message": "candidates: terminal_id=t pane_id=w:1 status=Idle" } })
                             ),
                         };
-                        wr.write_all(said.as_bytes()).await.unwrap();
+                        wr.answer(said.as_bytes()).await;
                         return;
                     }
                     match req["method"].as_str().unwrap() {
                         "events.subscribe" => {
-                            wr.write_all(
-                                reply(json!({ "type": "subscription_started" })).as_bytes(),
-                            )
-                            .await
-                            .unwrap();
+                            wr.answer(reply(json!({ "type": "subscription_started" })).as_bytes())
+                                .await;
                             fake.subs.lock().await.push(wr);
                         }
                         "agent.get" if *fake.blind.lock().unwrap() => {
-                            wr.write_all(
+                            wr.answer(
                                 format!(
                                     "{}\n",
                                     json!({ "id": "fleet", "error": {
                                         "code": "unreadable", "message": "the pane cannot be read" } })
                                 )
                                 .as_bytes(),
-                            )
-                            .await
-                            .unwrap();
+                            ).await;
                         }
                         "agent.get" if *fake.no_agent.lock().unwrap() => {
-                            wr.write_all(
+                            wr.answer(
                                 format!(
                                     "{}\n",
                                     json!({ "id": "fleet", "error": {
@@ -4998,13 +5028,11 @@ pub(crate) mod tests {
                                 )
                                 .as_bytes(),
                             )
-                            .await
-                            .unwrap();
+                            .await;
                         }
                         "agent.get" if *fake.left.lock().unwrap() => {
-                            wr.write_all(reply(serde_json::from_str(AT_SHELL).unwrap()).as_bytes())
-                                .await
-                                .unwrap();
+                            wr.answer(reply(serde_json::from_str(AT_SHELL).unwrap()).as_bytes())
+                                .await;
                         }
                         "agent.get" => {
                             let status = fake.status.lock().unwrap().clone();
@@ -5012,9 +5040,7 @@ pub(crate) mod tests {
                             let name = fake.names.lock().unwrap().get(target).cloned();
                             let name = name.unwrap_or_else(|| "a".into());
                             let agent = json!({ "name": name, "agent": "claude", "agent_status": status, "pane_id": "w:1" });
-                            wr.write_all(reply(json!({ "agent": agent })).as_bytes())
-                                .await
-                                .unwrap();
+                            wr.answer(reply(json!({ "agent": agent })).as_bytes()).await;
                         }
                         "agent.read" => {
                             fake.reads
@@ -5041,7 +5067,7 @@ pub(crate) mod tests {
                                 };
                                 reply(json!({ "type": "pane_read", "read": { "text": text } }))
                             };
-                            wr.write_all(answer.as_bytes()).await.unwrap();
+                            wr.answer(answer.as_bytes()).await;
                         }
                         "agent.prompt" => {
                             let text: String = req["params"]["text"].as_str().unwrap().into();
@@ -5067,7 +5093,7 @@ pub(crate) mod tests {
                             } else {
                                 reply(json!({ "agent": { "agent_status": "working" } }))
                             };
-                            wr.write_all(answer.as_bytes()).await.unwrap();
+                            wr.answer(answer.as_bytes()).await;
                         }
                         "agent.send_keys" => {
                             let p = &req["params"];
@@ -5075,7 +5101,7 @@ pub(crate) mod tests {
                                 .lock()
                                 .unwrap()
                                 .push((p["target"].as_str().unwrap().into(), p["keys"].clone()));
-                            wr.write_all(reply(json!({})).as_bytes()).await.unwrap();
+                            wr.answer(reply(json!({})).as_bytes()).await;
                         }
                         "agent.rename" => {
                             let p = &req["params"];
@@ -5095,7 +5121,7 @@ pub(crate) mod tests {
                                 }
                                 reply(json!({ "type": "ok" }))
                             };
-                            wr.write_all(answer.as_bytes()).await.unwrap();
+                            wr.answer(answer.as_bytes()).await;
                         }
                         "workspace.get" => {
                             let id = req["params"]["workspace_id"].as_str().unwrap_or("");
@@ -5110,7 +5136,7 @@ pub(crate) mod tests {
                                     json!({ "id": req["id"], "error": { "code": "workspace_not_found", "message": "no" } })
                                 ),
                             };
-                            wr.write_all(answer.as_bytes()).await.unwrap();
+                            wr.answer(answer.as_bytes()).await;
                         }
                         "workspace.rename" => {
                             let p = &req["params"];
@@ -5120,18 +5146,16 @@ pub(crate) mod tests {
                                 *w = label.clone();
                             }
                             fake.ws_renames.lock().unwrap().push((id, label));
-                            wr.write_all(reply(json!({ "type": "workspace_info" })).as_bytes())
-                                .await
-                                .unwrap();
+                            wr.answer(reply(json!({ "type": "workspace_info" })).as_bytes())
+                                .await;
                         }
                         "pane.list" => {
                             let mut panes = fake.list.lock().unwrap().clone();
                             panes.extend(fake.bare.lock().unwrap().clone());
-                            wr.write_all(
+                            wr.answer(
                                 reply(json!({ "type": "pane_list", "panes": panes })).as_bytes(),
                             )
-                            .await
-                            .unwrap();
+                            .await;
                         }
                         "agent.list" => {
                             *fake.list_calls.lock().unwrap() += 1;
@@ -5143,16 +5167,16 @@ pub(crate) mod tests {
                             } else {
                                 json!({ "type": "agent_list", "agents": agents })
                             };
-                            wr.write_all(reply(list).as_bytes()).await.unwrap();
+                            wr.answer(reply(list).as_bytes()).await;
                         }
                         "ping" => {
                             let pong = json!({ "type": "pong", "protocol": HERDR_PROTOCOL });
-                            wr.write_all(reply(pong).as_bytes()).await.unwrap();
+                            wr.answer(reply(pong).as_bytes()).await;
                         }
                         "pane.process_info" => {
                             if *fake.info_fails.lock().unwrap() {
                                 let e = json!({ "id": "fleet", "error": { "code": "x", "message": ERROR_WORDS } });
-                                wr.write_all(format!("{e}\n").as_bytes()).await.unwrap();
+                                wr.answer(format!("{e}\n").as_bytes()).await;
                                 return;
                             }
                             let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
@@ -5170,20 +5194,17 @@ pub(crate) mod tests {
                                     json!([{ "pid": front, "argv": ["claude"] }])
                                 };
                             }
-                            wr.write_all(
+                            wr.answer(
                                 reply(json!({ "type": "pane_process_info",
                                         "process_info": info }))
                                 .as_bytes(),
                             )
-                            .await
-                            .unwrap();
+                            .await;
                         }
                         "pane.close" => {
                             let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
                             fake.closed.lock().unwrap().push(pane.into());
-                            wr.write_all(reply(json!({ "type": "ok" })).as_bytes())
-                                .await
-                                .unwrap();
+                            wr.answer(reply(json!({ "type": "ok" })).as_bytes()).await;
                         }
                         "workspace.list" => {
                             let all: Vec<Value> = fake
@@ -5193,21 +5214,19 @@ pub(crate) mod tests {
                                 .iter()
                                 .map(|(id, label)| json!({ "workspace_id": id, "label": label }))
                                 .collect();
-                            wr.write_all(
+                            wr.answer(
                                 reply(json!({ "type": "workspace_list", "workspaces": all }))
                                     .as_bytes(),
                             )
-                            .await
-                            .unwrap();
+                            .await;
                         }
                         "worktree.list" => {
                             let wts = fake.worktrees.lock().unwrap().clone();
-                            wr.write_all(
+                            wr.answer(
                                 reply(json!({ "type": "worktree_list", "worktrees": wts }))
                                     .as_bytes(),
                             )
-                            .await
-                            .unwrap();
+                            .await;
                         }
                         "pane.get" => {
                             let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
@@ -5217,9 +5236,7 @@ pub(crate) mod tests {
                             } else {
                                 json!({ "id": "fleet", "result": { "pane": { "pane_id": pane } } })
                             };
-                            wr.write_all(format!("{answer}\n").as_bytes())
-                                .await
-                                .unwrap();
+                            wr.answer(format!("{answer}\n").as_bytes()).await;
                         }
                         m => panic!("unexpected herdr call {m}"),
                     }
