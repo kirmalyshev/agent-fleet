@@ -2838,6 +2838,7 @@ mod tests {
                     pane: None,
                     worktree: Some("/repo/wt-1".into()),
                     error: None,
+                    model: None,
                 }),
                 Some(at(0)),
             ),

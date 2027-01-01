@@ -4993,6 +4993,13 @@
                 "null"
               ]
             },
+            "model": {
+              "description": "The model the host started the agent with, as the start named it; of its profile, this\nalone is told. Read now, written once the hub and every host read it (#3258).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "ok": {
               "type": "boolean"
             },
@@ -16675,6 +16682,13 @@
               ]
             },
             "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "description": "The model the host started the agent with, as the start named it; of its profile, this\nalone is told. Read now, written once the hub and every host read it (#3258).",
               "type": [
                 "string",
                 "null"

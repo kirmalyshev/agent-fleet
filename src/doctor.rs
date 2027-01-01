@@ -4680,6 +4680,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
             Some(now),
         )
@@ -4978,6 +4979,7 @@ mod tests {
             pane: None,
             worktree: Some(path("spawned")),
             error: None,
+            model: None,
         }));
         s.spawns.insert("a".into(), spawn);
         s.spawns
@@ -8188,6 +8190,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: (!ok).then(|| "no pane".into()),
+                    model: None,
                 }),
                 Some(since),
             )

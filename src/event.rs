@@ -3295,6 +3295,10 @@ pub struct SpawnResult {
     /// (`<branch>-2`, #1219). `None` otherwise, and on a failed answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The model the host started the agent with, as the start named it; of its profile, this
+    /// alone is told. Read now, written once the hub and every host read it (#3258).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// The host began the `spawn.requested` named by `re` and will run it. Written before the host

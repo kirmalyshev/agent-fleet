@@ -1479,6 +1479,7 @@ mod tests {
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         };
         let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
         answered.re = Some(id);
@@ -2824,6 +2825,7 @@ mod tests {
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         };
         let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
         answered.re = Some(id);

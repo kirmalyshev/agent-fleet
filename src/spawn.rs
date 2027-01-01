@@ -213,6 +213,7 @@ fn tree_kept(host: &Host, path: &str, own: &str) -> Option<String> {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }));
             s.apply(&failed.re(own).into_event());
         }
@@ -1945,6 +1946,7 @@ async fn write_reject(
             pane: None,
             worktree: left,
             error: Some(error.to_string()),
+            model: None,
         }))
         .re(id);
     answer.id = event.to_string();
@@ -2172,6 +2174,7 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
             pane: Some(pane),
             worktree: Some(worktree),
             error: None,
+            model: None,
         }))
         .re(id);
     // Never spooled: a success the hub has not taken must not move tasks or close an agent.
@@ -2363,6 +2366,7 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                     pane: Some(done.pane.clone()),
                     worktree: Some(done.worktree.clone()),
                     error: None,
+                    model: None,
                 }))
                 .re(id)
             };
@@ -3845,6 +3849,7 @@ pub(crate) mod tests {
                 pane: Some("w:1".into()),
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -4467,6 +4472,7 @@ profile = "devin"
             pane: None,
             worktree: Some(wt.into()),
             error: None,
+            model: None,
         }));
         s
     }
@@ -4526,6 +4532,7 @@ profile = "devin"
             pane: None,
             worktree: Some("/w/a".into()),
             error: Some("agent.wait: agent_not_running".into()),
+            model: None,
         }));
         let s = state_with(vec![left]);
         assert_eq!(
@@ -4540,6 +4547,7 @@ profile = "devin"
             pane: None,
             worktree: None,
             error: Some("x".into()),
+            model: None,
         }));
         assert_eq!(
             state_with(vec![bare]).retire_target("agent:h/s/b", "h"),
@@ -4905,6 +4913,7 @@ profile = "devin"
                 pane: Some("w:7".into()),
                 worktree: Some(wt.to_string_lossy().into_owned()),
                 error: None,
+                model: None,
             }));
             sp.set_answered_for_test(Some(sp.since));
             sp
@@ -5649,6 +5658,7 @@ profile = "devin"
                 pane: Some("w9:p2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&asked.id)
@@ -5726,6 +5736,7 @@ profile = "devin"
                     pane: Some("w9:p2".into()),
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&asked.id)
@@ -5750,6 +5761,7 @@ profile = "devin"
                 pane: Some("w9:p1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&asked.id)
@@ -5982,6 +5994,7 @@ profile = "devin"
             pane: Some("w:1".into()),
             worktree: r.worktree.as_deref().map(crate::scan::real),
             error: None,
+            model: None,
         }));
         host.replica
             .lock()
@@ -9881,6 +9894,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&asked.id)
@@ -9986,6 +10000,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&requested.id);
@@ -10728,6 +10743,7 @@ profile = "devin"
                     pane: None,
                     worktree: None,
                     error: Some(SPAWN_EXPIRED.into()),
+                    model: None,
                 }),
             )
             .re(&oe.id)
@@ -12153,6 +12169,7 @@ profile = "devin"
             pane: None,
             worktree: None,
             error: Some("the agent is gone; its stale claim is resolved".into()),
+            model: None,
         }));
         host.replica
             .lock()
@@ -12295,6 +12312,7 @@ profile = "devin"
                 pane: Some("w:1".into()),
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -12375,6 +12393,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: Some("x".into()),
+                model: None,
             }),
         )
         .re(&ev.id)
@@ -12391,6 +12410,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&ev.id)
@@ -12455,6 +12475,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&ev.id)
@@ -12530,6 +12551,7 @@ profile = "devin"
                     pane: None,
                     worktree: None,
                     error: error.map(str::to_string),
+                    model: None,
                 }),
             )
             .re(&ev.id)
@@ -12922,6 +12944,9 @@ env = { API_KEY = "sk-made-up-env" }"#,
         )
         .await;
         assert!(result(&host).unwrap().ok);
+        // Read by the hub, not written yet (#3258), also where the start named a model.
+        let sent = serde_json::to_value(result(&host).unwrap()).unwrap();
+        assert!(sent.get("model").is_none(), "{sent}");
 
         let crate::starts::Read::Found(got) = crate::starts::read(dir.path(), &r.agent) else {
             panic!("no record");
@@ -14124,6 +14149,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }));
                 let e = answer.re(&id).into_event();
                 host.replica.lock().unwrap().append(&e).unwrap();

@@ -2004,6 +2004,7 @@ mod tests {
             pane: Some("p".into()),
             worktree: Some(landed.into()),
             error: None,
+            model: None,
         }))
         .re(&request.id);
         let mut evs = vec![request, result];

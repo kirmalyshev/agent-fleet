@@ -6771,6 +6771,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&a2_spawn_id);

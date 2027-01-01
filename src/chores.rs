@@ -1981,6 +1981,7 @@ mod tests {
                         pane: None,
                         worktree: None,
                         error: None,
+                        model: None,
                     }),
                     result.map(|_| t(since + 1)),
                 )
