@@ -1745,7 +1745,9 @@ no spawn is refused.
   `agent.signal` `quota` per episode whose `detail` names the reset in UTC (a notice with no time
   lifts 30 min after it was first seen, and is read again). That reset stays the episode's until
   the agent works: the same clock time left on screen and read as the next day's is not a new
-  limit; `esc to interrupt` above the box is `working`; anything else at an empty box is `idle`. A
+  limit; `esc to interrupt` above the box is `working`; anything else at an empty box is `idle`. The
+  line codex 0.174 on draws above and below the box where it has no background colour is not a
+  block: the one above is skipped, and only with the same line right under the box. A
   `blocked` agent with a quota (or rate-limit) cause is not read as a permission prompt, and a
   Codex quota signal acts without the stall grace, as agy's does: `ps` shows QUOTA and the
   profile's `on_quota` handoff runs as for any quota. The stuck check reads a `done` agent's
