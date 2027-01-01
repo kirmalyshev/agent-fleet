@@ -170,16 +170,21 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 let session = crate::agent_id::session_here(|k| std::env::var(k).ok());
                 let session = session.context("no herdr session here")?;
                 let id = format!("agent:{}/{session}/{COORDINATOR}", host_name(cli));
-                let bin = crate::tmpdir::bin(&id).context("no scratch folder for the agent")?;
                 let file = found(program, &Default::default(), None);
-                let file = file.with_context(|| format!("{program} is not on this PATH"))?;
+                let checked = crate::pane_setup::Checked {
+                    word: of.map_or("", |p| p.process),
+                    file: file.with_context(|| format!("{program} is not on this PATH"))?,
+                    bin: crate::tmpdir::bin(&id).context("no scratch folder for the agent")?,
+                    // The command asks in that shell, with its own.
+                    vars: &[],
+                };
                 return super::coordinator_pane::start(
                     &sock,
                     pane,
                     program,
                     &line,
                     COORDINATOR,
-                    (&file, &bin),
+                    &checked,
                     wait,
                 )
                 .await;
@@ -203,12 +208,15 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             if let Fit::Warned(why) = coordinates(program) {
                 eprintln!("warning: {why}");
             }
-            if asks {
+            if let Some(proof) = of.and_then(|p| p.start.proof) {
+                // It becomes this process, so it gets what this one has.
+                let has = |v: &&str| (v.to_string(), std::env::var(v).ok());
+                let told = proof.env.iter().map(has).collect();
                 // What was asked is what starts: the same file, by its full path.
                 let file = found(program, &Default::default(), None);
                 let own = before_prompt(own_args(&argv, false));
                 let (at, env) = (works_in.to_string_lossy(), Default::default());
-                let more = proved(program, file.clone(), own, &at, &env, &[]).await?;
+                let more = proved(program, file.clone(), Some(told), own, &at, &env, &[]).await?;
                 let end = own.len() + 1;
                 argv.splice(end..end, more);
                 if let Some(file) = file {
