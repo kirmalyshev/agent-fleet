@@ -107,7 +107,7 @@ export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt}: Pr
                 {/* The open card has the question as its heading. */}
                 {!isDrawn && <Text weight="semibold" display="block" wordBreak="break-word">{need.ask}</Text>}
                 {/* Cut by the eye only: a screen reader has the goal's whole words, and its own row shows them. */}
-                <Text type="supporting" color="secondary" display="block" maxLines={1}>{[need.since && sinceDay(need.since, now), need.goal?.text ?? 'Work with no goal'].filter(Boolean).join(' · ')}</Text>
+                <Text type="supporting" color="secondary" display="block" maxLines={1}>{[need.is === 'question' && need.isNotSent && 'not sent', need.since && sinceDay(need.since, now), need.goal?.text ?? 'Work with no goal'].filter(Boolean).join(' · ')}</Text>
               </div>
               {(isOpen || !isDrawn) && <Act need={need} isOpen={isOpen} onToggle={() => setOpen(isOpen ? undefined : need.key)} />}
             </div>

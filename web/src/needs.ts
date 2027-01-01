@@ -15,7 +15,7 @@ type Of = {
 };
 export type Need = Of &
   (
-    | {is: 'question'; item: Item; /** Pressed here or elsewhere: it needs nobody, and Undo may still work. */ isAnswered: boolean}
+    | {is: 'question'; item: Item; /** Pressed here or elsewhere: it needs nobody, and Undo may still work. */ isAnswered: boolean; /** The hub did not take the press: the card has why, and the way to send it again. */ isNotSent: boolean}
     /** The goal's own question; its page has the words. */
     | {is: 'close' | 'change'}
     /** A wait on the person that no press of this page ends. */
@@ -52,6 +52,7 @@ export function needsOf(board: Board, {pages, mine, open, isStageWait}: {pages: 
       since: item.ask.since,
       item,
       isAnswered: !!item.answer || !!folded(item, mine[item.id]),
+      isNotSent: mine[item.id]?.phase === 'failed',
     })),
   ];
 }

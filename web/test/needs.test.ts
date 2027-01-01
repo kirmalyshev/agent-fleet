@@ -34,6 +34,13 @@ test('an answer on its way, pressed here or elsewhere, is not counted', () => {
   assert.deepEqual(needs.map(needsPerson), [false, false, true]);
 });
 
+test('a press the hub did not take needs the person again, and says so', () => {
+  const mine = {a: {ask: 'a', press: 'p', answer: 'Yes', approve: false, phase: 'failed' as const, attempt: 1, error: 'the log is locked'}};
+  const needs = needsOf(board([item('a', '2027-01-01T10:00:00Z'), item('b', '2027-01-01T11:00:00Z')]), {...none, mine});
+  assert.deepEqual(needs.map(needsPerson), [true, true]);
+  assert.deepEqual(needs.map(n => n.is === 'question' && n.isNotSent), [true, false]);
+});
+
 test('a change says what it changes, and since when, once the goal\'s page is here', () => {
   const of = board([], [{kind: 'change', goal, by: 'lead'}]);
   assert.deepEqual(asking(of), ['goal:bread']);

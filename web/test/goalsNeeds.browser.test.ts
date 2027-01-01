@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page} from 'playwright';
 import type {Board} from '../src/board.ts';
-import {agent, change, CHECKOUT, goalPage, withGoals, WORDS} from './goalsFixture.ts';
+import {agent, change, CHECKOUT, closing, goalPage, withGoals, WORDS} from './goalsFixture.ts';
 import {COMPUTER, PHONE, fits, goalsHub, until, without} from './goalsHub.ts';
 
 const LONG = `${WORDS} ${'It works on every phone and in every country. '.repeat(6)}`.trim();
@@ -98,6 +98,60 @@ test('a goal\'s own question is answered there, and the next board takes its lin
     await tab.clock.runFor(4000);
     await top(tab).getByRole('heading', {name: 'Needs you: 2'}).waitFor();
   }));
+
+test('a goal that asks to be closed opens with its two answers', () => {
+  page = {...goalPage(), closing: closing()};
+  board = {...board, goals: {...board.goals!, waiting: [{kind: 'close', goal, by: agent('checkout-lead')}]}};
+  return at('goals/order', PHONE, async (tab, sent) => {
+    await top(tab).getByText('Close this goal as reached?').waitFor();
+    await top(tab).getByRole('button', {name: /^Read and answer/}).click();
+    await tab.getByText('An order goes through in 48 seconds.').waitFor();
+    await tab.getByRole('button', {name: 'Not yet…'}).waitFor();
+    await fits(tab);
+    await tab.getByRole('button', {name: 'Yes, close the goal'}).click();
+    await until(tab, () => sent.length === 1);
+    assert.deepEqual(without(sent[0]!), {do: 'close', goal: CHECKOUT, outcome: 'reached', proposal: 'pc1'});
+  });
+});
+
+test('a wait on the person leads to where it is ended: its pull request, or its goal', () => {
+  const since = new Date().toISOString();
+  const url = 'https://example.com/acme/storefront/pull/221';
+  board = {...board, inbox: [], goals: {...board.goals!, waiting: [
+    {kind: 'wait', goal, what: 'Check addresses in Ireland', pr: {number: 221, url}, since},
+    {kind: 'wait', goal, what: 'Order the card reader', since},
+    {kind: 'wait', goal, what: 'The summary on the board waits for your yes', since},
+  ]}};
+  return at('goals/order', PHONE, async tab => {
+    await top(tab).getByRole('heading', {name: 'Needs you: 3'}).waitFor();
+    await top(tab).getByText('Look at PR #221: Check addresses in Ireland').waitFor();
+    assert.equal(await top(tab).getByRole('link', {name: 'Open PR #221'}).getAttribute('href'), url);
+    for (const name of ['Open the goal', 'Read and answer']) assert.equal(await top(tab).getByRole('link', {name}).getAttribute('href'), `#goals/${CHECKOUT}`);
+    await fits(tab);
+    await top(tab).getByRole('link', {name: 'Open the goal'}).click();
+    await tab.getByRole('heading', {level: 1, name: WORDS}).waitFor();
+  });
+});
+
+test('an answer the hub refuses while the next question is open: its line says so, and its card why', () =>
+  at('goals/order', COMPUTER, async tab => {
+    let refuse = () => {};
+    const held = new Promise<void>(done => (refuse = done));
+    await tab.route('**/board/answer', async route => (await held, route.fulfill({status: 500, json: {error: 'the log is locked'}})));
+    await top(tab).getByRole('button', {name: 'Answer: What should the order button say?'}).click();
+    await top(tab).getByRole('button', {name: /Order now/}).click();
+    await top(tab).getByRole('heading', {name: 'Needs you: 2'}).waitFor();
+    await top(tab).getByRole('button', {name: 'Answer: Count the stock at night?'}).click();
+    refuse();
+    const line = top(tab).locator('[data-need="q1"]');
+    await line.getByText(/^not sent · since today · /).waitFor();
+    await top(tab).getByRole('heading', {name: 'Needs you: 3'}).waitFor();
+    // The question being read stays open.
+    await top(tab).getByRole('button', {name: 'Close: Count the stock at night?'}).waitFor();
+    await line.getByRole('button', {name: /^Answer/}).click();
+    await line.getByText('Not saved: the log is locked').waitFor();
+    await line.getByRole('button', {name: 'Try again'}).waitFor();
+  }, /500/));
 
 test('words typed in a card are there again after Close', () =>
   at('goals/order', COMPUTER, async tab => {
