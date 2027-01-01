@@ -184,6 +184,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                     program,
                     &line,
                     COORDINATOR,
+                    folder.as_deref(),
                     &checked,
                     wait,
                 )

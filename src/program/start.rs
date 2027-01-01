@@ -310,11 +310,11 @@ fn warning(
     }: &Program,
 ) -> String {
     let unless = match start.guard {
-        Guard::ByHand => ", unless you added its hook yourself (GUIDE, \"Wire the agents\")",
-        _ => "",
+        Guard::ByHand => ", unless you added its hook yourself (GUIDE, \"Wire the agents\"): then",
+        _ => ":",
     };
     format!(
-        "{title} (`{kind}`) works without the fleet's guard here{unless}: then nothing checks \
+        "{title} (`{kind}`) works without the fleet's guard here{unless} nothing checks \
          whether a command of its ends processes that are not its own or starts agents outside \
          the fleet. Only its instructions say so"
     )

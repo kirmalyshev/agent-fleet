@@ -5,6 +5,7 @@
 //! mean one file in that shell, as at a spawn (`Checked`): that file is asked and started, and a
 //! restart, which types the word, starts it again.
 
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -20,12 +21,15 @@ pub(super) struct Wait {
     pub up: Duration,
     /// For the typed command to leave the prompt.
     pub begun: Duration,
+    /// For the shell to get to the folder.
+    pub folder: Duration,
 }
 
 pub(super) const WAIT: Wait = Wait {
     between: Duration::from_millis(250),
     up: Duration::from_secs(60),
     begun: Duration::from_secs(10),
+    folder: crate::rotate::CD_WAIT,
 };
 
 #[derive(Debug, PartialEq)]
@@ -53,13 +57,16 @@ fn shows(info: &Value, kind: &str) -> Shows {
 }
 
 /// Types `line`, which starts a `kind`, at the prompt of `pane`, waits for it and names it `name`.
-/// `checked` is the program.
+/// `checked` is the program. The shell itself goes to `folder` first, as for claude: a later start
+/// from the record is refused where it stands elsewhere.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     mux: &Mux,
     pane: &str,
     kind: &str,
     line: &str,
     name: &str,
+    folder: Option<&Path>,
     checked: &Checked,
     wait: &Wait,
 ) -> Result<()> {
@@ -69,6 +76,10 @@ pub(super) async fn start(
     };
     if look().await? != Shows::Prompt {
         bail!("{pane} is not at a shell prompt; nothing was typed there");
+    }
+    if let Some(folder) = folder {
+        crate::rotate::folder_reachable(mux, pane, folder, kind).await?;
+        crate::rotate::enter_folder(mux, pane, folder, wait.folder).await?;
     }
     checked.first(mux, pane, name).await?;
     pane_input(mux, pane, line)
@@ -119,6 +130,7 @@ mod tests {
         between: Duration::from_millis(1),
         up: Duration::from_millis(500),
         begun: Duration::from_millis(50),
+        folder: Duration::from_secs(20),
     };
 
     fn at(group: u64, argv: &[&str]) -> Value {
@@ -126,8 +138,24 @@ mod tests {
             "foreground_processes": [{ "pid": group, "argv": argv }] } })
     }
 
-    /// A herdr that shows `looks` one after the other, the last one for good.
     async fn tried(looks: Vec<Value>) -> (Result<()>, Vec<(String, Value)>) {
+        tried_in(looks, None).await
+    }
+
+    /// A herdr that shows the first of `looks` until the command is typed, then one after the
+    /// other, the last one for good. With a `folder` the pane's shell is a real one.
+    async fn tried_in(
+        looks: Vec<Value>,
+        folder: Option<&Path>,
+    ) -> (Result<()>, Vec<(String, Value)>) {
+        let mut shell = folder.map(|_| {
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.stdin(std::process::Stdio::piped()).spawn().unwrap()
+        });
+        let pid = shell.as_ref().map(|sh| sh.id());
+        let stdin = shell.as_mut().and_then(|sh| sh.stdin.take());
+        let stdin = Arc::new(Mutex::new(stdin));
+        let keys = stdin.clone();
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("s");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -145,6 +173,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let (seen, looks, path) = (seen.clone(), looks.clone(), path.clone());
+                let keys = keys.clone();
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
@@ -153,15 +182,34 @@ mod tests {
                         let method = call["method"].as_str().unwrap().to_string();
                         let result = match method.as_str() {
                             "pane.process_info" => {
+                                let started = |(_, p): &(String, Value)| {
+                                    p["text"] == "agent-fleet coordinator codex"
+                                };
+                                let started = seen.lock().unwrap().iter().any(started);
                                 let mut looks = looks.lock().unwrap();
-                                match looks.len() {
-                                    1 => looks[0].clone(),
-                                    _ => looks.remove(0),
+                                let mut look = match started && looks.len() > 1 {
+                                    true => looks.remove(0),
+                                    false => looks[0].clone(),
+                                };
+                                let info = &mut look["process_info"];
+                                if let Some(pid) = pid {
+                                    if info["foreground_process_group_id"] == 7 {
+                                        info["foreground_process_group_id"] = pid.into();
+                                    }
+                                    info["shell_pid"] = pid.into();
                                 }
+                                look
                             }
                             "pane.read" => json!({ "read": { "text": "codex is not started" } }),
                             _ => json!({}),
                         };
+                        if let Some(text) = call["params"]["text"].as_str()
+                            && text.starts_with("cd ")
+                            && let Some(keys) = keys.lock().unwrap().as_mut()
+                        {
+                            std::io::Write::write_all(keys, format!("{text}\n").as_bytes())
+                                .unwrap();
+                        }
                         // The pane's shell, which has the link first on its `PATH`.
                         if let Some(text) = call["params"]["text"].as_str()
                             && text.contains("-told")
@@ -178,7 +226,13 @@ mod tests {
         });
         let mux = Mux::herdr(sock);
         let line = "agent-fleet coordinator codex";
-        let done = start(&mux, "w:1", "codex", line, "coordinator", &checked, &QUICK).await;
+        let name = "coordinator";
+        let done = start(&mux, "w:1", "codex", line, name, folder, &checked, &QUICK).await;
+        // At the end of its input the shell ends.
+        drop(stdin.lock().unwrap().take());
+        if let Some(mut sh) = shell {
+            sh.wait().unwrap();
+        }
         let calls = calls.lock().unwrap().clone();
         (done, calls)
     }
@@ -203,6 +257,32 @@ mod tests {
         assert!(typed[1].contains("command -v codex"), "{typed:?}");
         assert_eq!(typed[2], "agent-fleet coordinator codex");
         assert_eq!(of("agent.rename")[0]["name"], "coordinator");
+    }
+
+    /// `[coordinator] cwd`: the shell stands there before the program is proven and started, and
+    /// so does the one a later start from the record finds.
+    #[tokio::test]
+    async fn the_panes_shell_goes_to_the_folder_first() {
+        let d = tempfile::tempdir().unwrap();
+        let folder = d.path().canonicalize().unwrap();
+        let codex = at(8, &["/usr/bin/codex"]);
+        let (done, calls) = tried_in(vec![at(7, &["zsh"]), codex], Some(&folder)).await;
+        done.unwrap();
+        let typed = calls.iter().filter_map(|(_, p)| p["text"].as_str());
+        let typed: Vec<&str> = typed.collect();
+        assert_eq!(typed.len(), 4, "{typed:?}");
+        assert!(typed[0].starts_with("cd -- "), "{typed:?}");
+        assert!(typed[0].contains(folder.to_str().unwrap()), "{typed:?}");
+        assert_eq!(typed[3], "agent-fleet coordinator codex");
+    }
+
+    #[tokio::test]
+    async fn a_folder_out_of_reach_types_nothing() {
+        let gone = tempfile::tempdir().unwrap().path().join("gone");
+        let (done, calls) = tried_in(vec![at(7, &["zsh"])], Some(&gone)).await;
+        let why = done.unwrap_err().to_string();
+        assert!(why.contains("is no folder any more"), "{why}");
+        assert!(calls.iter().all(|(m, _)| m == "pane.process_info"));
     }
 
     #[tokio::test]
