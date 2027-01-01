@@ -7,6 +7,7 @@ import {Link} from '@astryxdesign/core/Link';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {Lead} from '../goals.ts';
 import {SayTo} from '../SayTo.tsx';
+import {TALL} from './goalParts.tsx';
 
 const short = (agent: string) => agent.split('/').pop() ?? agent;
 
@@ -21,7 +22,7 @@ export function GoalTalk({id, lead, state, pane, token, skew}: {id: string; lead
           {at && (
             <Text type="supporting" color="secondary" wordBreak="break-word">
               {`${short(at.agent)} · ${state ?? 'not up'}`}
-              {pane && <>{' · '}<Link href={pane} type="supporting" hasUnderline>Open pane</Link></>}
+              {pane && <>{' · '}<Link href={pane} type="supporting" hasUnderline style={isMobile ? TALL : undefined}>Open pane</Link></>}
             </Text>
           )}
         </HStack>
