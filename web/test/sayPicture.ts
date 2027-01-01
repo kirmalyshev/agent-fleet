@@ -8,7 +8,7 @@ const [, , out = '.', mode = 'after'] = process.argv;
 const isBefore = mode === 'before';
 const browser = await chromium.launch();
 for (const scheme of ['dark', 'light'] as const) {
-  for (const [size, viewport] of [['wide', {width: 1280, height: 900}], ['phone', {width: 390, height: 844}]] as const) {
+  for (const [size, viewport] of [['wide', {width: 1280, height: 860}], ['phone', {width: 390, height: 1180}]] as const) {
     const context = await browser.newContext({viewport, colorScheme: scheme, deviceScaleFactor: 2, ...(size === 'phone' && {hasTouch: true, isMobile: true})});
     const shoot = async (name: string, hash: string, act?: (page: import('playwright').Page) => Promise<void>) => {
       const page = await context.newPage();

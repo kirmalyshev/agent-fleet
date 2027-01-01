@@ -75,7 +75,8 @@ export function TaskPage({id, board, token, skew}: {id: string; board: Board; to
   const talk = useTalk(about, token, canSay && !!task);
   useEffect(() => void document.querySelector('[data-task]')?.scrollIntoView(), [id]);
   const now = Date.now() + skew;
-  const crumb = <Crumb root={{label: 'Tasks', href: `#${tabAddress('tasks')}`}} project={id.replace(/^task:/, '')} />;
+  // A phone's corner buttons lie over the end of that line: there the id stands under the title.
+  const crumb = <Crumb root={{label: 'Tasks', href: `#${tabAddress('tasks')}`}} project={isMobile ? undefined : id.replace(/^task:/, '')} />;
   if (!task) return <VStack gap={6}>{crumb}<Gone says="This task is not on the board any more." /></VStack>;
   const {owner, last_owner: last} = task.phase as {owner?: string; last_owner?: string};
   const has = owner ?? task.owner ?? undefined;
@@ -86,6 +87,7 @@ export function TaskPage({id, board, token, skew}: {id: string; board: Board; to
       {crumb}
       <VStack gap={3}>
         <Heading level={1} wordBreak="break-word">{task.title || id.replace(/^task:/, '')}</Heading>
+        {isMobile && <Text type="code" color="secondary" wordBreak="break-word">{id.replace(/^task:/, '')}</Text>}
         <ForGoal task={task} board={board} />
         <Card padding={isMobile ? 3 : 4}>
           <VStack gap={2}>

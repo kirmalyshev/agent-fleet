@@ -22,7 +22,7 @@ export const board = (): Board => ({
     agents: {
       [COORDINATOR]: {state: 'idle', host: 'studio', since: ago(20)},
       [LEAD]: {state: 'idle', host: 'studio', since: ago(50)},
-      [WRITER]: {state: 'idle', host: 'studio', since: ago(40)},
+      [WRITER]: {state: 'working', host: 'studio', since: ago(40)},
     },
     roles: {[COORDINATOR]: {level: 'root-coordinator'}, [LEAD]: {level: 'domain-lead'}, [WRITER]: {level: 'implementer', lead: LEAD}},
     tasks: {
