@@ -58,7 +58,7 @@ export function OverviewBoxes({overview: {boxes, row}, since, findings, places, 
             <Text color="secondary">{`${since ? `Counting since ${longDay(since)}. ` : ''}The first finished task will stand here.`}</Text>
           </VStack>
         </Card>
-        {findings.length > 0 && <Text>{findingsSummary(findings)} <Link href="#findings">See it in Findings</Link></Text>}
+        {findings.length > 0 && <Text>{findingsSummary(findings)} <Link href="#findings" hasUnderline>See it in Findings</Link></Text>}
       </VStack>
     );
   }

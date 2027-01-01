@@ -132,7 +132,7 @@ export function TaskRow({line, skew, hasHosts, onClear, under}: {line: Line; ske
                 {tree.length > 1 && (
                   <>
                     {' '}
-                    <Link type="supporting" href="#inbox" aria-expanded={isTree} onClick={event => (event.preventDefault(), setTree(!isTree))}>
+                    <Link type="supporting" hasUnderline href="#inbox" aria-expanded={isTree} onClick={event => (event.preventDefault(), setTree(!isTree))}>
                       +{tree.length - 1}
                     </Link>
                   </>

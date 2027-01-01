@@ -332,7 +332,7 @@ the ask closes. Only the canonical (upper-case) spelling of an ask id names a di
 decides under its lock and writes and reads the files outside it. The board shows an open ask's
 pictures on its card, fetched with the token. On the card the http(s) URLs in `question`,
 `context` and `options` are links titled with their host (a `Label: <url>` line one
-"Open <label>" link; an option's sit under its button, stripped from the text the button
+link named by the label as written; an option's sit under its button, stripped from the text the button
 shows), an option `label — detail` shows the detail under its label, the
 recommended option is the primary button, and `Approve…` is the secondary act that asks for
 the exact question text before writing `approve: true`. A note
