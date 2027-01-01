@@ -239,11 +239,12 @@ pub(super) async fn remove_trees(
 
 /// Remove the scratchpad of each ended session under `root` (Claude's per-uid scratch root).
 /// `configs` are the Claude config dirs whose sessions may own one; `others` is any clone
-/// elsewhere under `root`.
-pub async fn sweep_scratchpads(
+/// elsewhere under `root`; one that holds a tree a person `kept` stays (#3301).
+pub(crate) async fn sweep_scratchpads(
     root: &Path,
     configs: &[PathBuf],
     repos: &[PathBuf],
+    kept: &crate::worktree::Kept,
     probe: Prober,
     pr_head: PrHead,
     rep: &mut Report,
@@ -339,6 +340,15 @@ pub async fn sweep_scratchpads(
             keep(rep, &at, why);
             continue;
         }
+        let by_answer = |t: &PathBuf| {
+            let real = crate::scan::real(&t.to_string_lossy());
+            let why = crate::worktree::kept_by_answer(kept, &real).err()?;
+            Some((t.clone(), why))
+        };
+        if let Some((at, why)) = found.trees.iter().find_map(by_answer) {
+            keep(rep, &at, why);
+            continue;
+        }
         if let Err((at, why)) = copies::prove(&pad, repos).await {
             keep(rep, &at, why);
             continue;
@@ -406,6 +416,8 @@ pub(super) mod tests {
     }
 
     const ID: &str = "000011112222";
+
+    const NONE_KEPT: crate::worktree::Kept = Ok(std::collections::BTreeSet::new());
 
     fn rig() -> Rig {
         // `private_dir` refuses group-writable dirs (#740).
@@ -491,7 +503,7 @@ pub(super) mod tests {
         let mut rep = Report::default();
         let configs = std::slice::from_ref(&r.config);
         let repos = [r.root.parent().unwrap().join("connected")];
-        sweep_scratchpads(&r.root, configs, &repos, probe, no_pr, &mut rep).await;
+        sweep_scratchpads(&r.root, configs, &repos, &NONE_KEPT, probe, no_pr, &mut rep).await;
         rep
     }
 
@@ -527,7 +539,7 @@ pub(super) mod tests {
             age(&pad);
             let mut rep = Report::default();
             let configs = std::slice::from_ref(&r.config);
-            sweep_scratchpads(&r.root, configs, &[], idle(), hook, &mut rep).await;
+            sweep_scratchpads(&r.root, configs, &[], &NONE_KEPT, idle(), hook, &mut rep).await;
             assert!(clone.exists(), "{rep:?}");
             assert_eq!(rep.kept[0].2, "changed since the proof", "{rep:?}");
         }
@@ -558,7 +570,16 @@ pub(super) mod tests {
         age(&r.pad);
         let mut rep = Report::default();
         let configs = std::slice::from_ref(&r.config);
-        sweep_scratchpads(&r.root, configs, &[], idle(), overwrites, &mut rep).await;
+        sweep_scratchpads(
+            &r.root,
+            configs,
+            &[],
+            &NONE_KEPT,
+            idle(),
+            overwrites,
+            &mut rep,
+        )
+        .await;
         assert!(r.pad.join("notes.txt").exists(), "{rep:?}");
         assert_eq!(rep.kept[0].2, "changed since the proof", "{rep:?}");
     }
@@ -1445,5 +1466,32 @@ pub(super) mod tests {
             assert_eq!(rep.kept[0].2, why, "{rep:?}");
             assert_eq!(rep.kept[0].2.class(), class, "{why}");
         }
+    }
+
+    /// #3301: a worktree in an ended session's scratchpad that a person keeps holds it.
+    #[tokio::test]
+    async fn a_scratchpad_with_a_tree_a_person_kept_stays() {
+        let r = rig();
+        let repo = r.root.parent().unwrap().join("connected");
+        clone_at(&repo);
+        let tree = r.pad.join("tree");
+        let at = tree.to_str().unwrap();
+        sh(&repo, &["worktree", "add", "-q", "--detach", at]);
+        age(&r.pad);
+        age(&repo.join(".git/worktrees"));
+        let sweep = async |kept: crate::worktree::Kept| {
+            let mut rep = Report::default();
+            let (configs, repos) = (std::slice::from_ref(&r.config), [repo.clone()]);
+            sweep_scratchpads(&r.root, configs, &repos, &kept, idle(), no_pr, &mut rep).await;
+            rep
+        };
+        let real = crate::scan::real(at);
+        let rep = sweep(Ok([real].into())).await;
+        assert!(tree.exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::KeptByAnswer.text(), "{rep:?}");
+        let rep = sweep(Err(anyhow::anyhow!("torn"))).await;
+        assert!(tree.exists() && rep.kept[0].2.contains("torn"), "{rep:?}");
+        let rep = sweep(NONE_KEPT).await;
+        assert!(!tree.exists(), "{rep:?}");
     }
 }

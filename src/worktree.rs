@@ -211,7 +211,7 @@ pub(crate) struct Ownership {
     /// The checkout of every connected repository, of any instance.
     checkouts: Result<Vec<PathBuf>>,
     /// The trees a person answered "keep" for, to any instance (`scan::real`).
-    kept: Result<BTreeSet<String>>,
+    pub kept: Kept,
 }
 
 impl Ownership {
@@ -220,7 +220,7 @@ impl Ownership {
         others: Others,
         attribution: Result<crate::sweep::Attribution>,
         checkouts: Result<Vec<PathBuf>>,
-        kept: Result<BTreeSet<String>>,
+        kept: Kept,
     ) -> Self {
         Self {
             state,
@@ -708,7 +708,7 @@ pub(crate) async fn idle_by(
     }
     // The card about a tree from before the fleet leaves out what was answered, and its "Delete"
     // is the later word.
-    if let Err(why) = kept_by_answer(own, &real).or_else(|why| match old_too {
+    if let Err(why) = kept_by_answer(&own.kept, &real).or_else(|why| match old_too {
         true => Ok(()),
         false => Err(why),
     }) {
@@ -752,9 +752,13 @@ pub(crate) async fn idle_by(
     }
 }
 
-/// Whether a person answered "keep" about the tree at `real` (#3301).
-fn kept_by_answer(own: &Ownership, real: &str) -> Result<(), Keep> {
-    let kept = own.kept.as_ref().map_err(|e| {
+/// The trees a person answered "keep" for, as `scan::real` writes them, or why that is unknown.
+pub(crate) type Kept = Result<BTreeSet<String>>;
+
+/// Whether a person answered "keep" about the tree at `real` (#3301). Each pass that removes a
+/// tree nobody owns asks it.
+pub(crate) fn kept_by_answer(kept: &Kept, real: &str) -> Result<(), Keep> {
+    let kept = kept.as_ref().map_err(|e| {
         Keep::unproven(format!(
             "what a person answered \"keep\" for is unreadable: {e:#}"
         ))
@@ -975,12 +979,27 @@ pub(crate) async fn recheck(
     fleet: &impl Fleet,
     repo: &Path,
     path: &str,
+    was: (Option<&str>, &str),
+    here: &Path,
+) -> Result<(State, Vec<crate::scan::Leftover>), String> {
+    recheck_by(fleet, repo, path, was, here, true).await
+}
+
+/// `recheck`; `named`: a person picked this very tree, which is a later word than their "keep".
+async fn recheck_by(
+    fleet: &impl Fleet,
+    repo: &Path,
+    path: &str,
     (branch, tip): (Option<&str>, &str),
     here: &Path,
+    named: bool,
 ) -> Result<(State, Vec<crate::scan::Leftover>), String> {
     let (own, _) = ownership(fleet)
         .await
         .map_err(|e| format!("fleet state unreadable: {e:#}"))?;
+    if !named {
+        kept_by_answer(&own.kept, &crate::scan::real(path)).map_err(|why| why.to_string())?;
+    }
     let (repo, path, here) = (repo.to_owned(), path.to_owned(), here.to_owned());
     let (host, tip) = (fleet.host(), tip.to_owned());
     let branch = branch.map(str::to_owned);
@@ -1243,6 +1262,11 @@ async fn scan(
         let reason = branch.as_deref().and_then(|b| why(b, &tip));
         let before = || crate::sweep::before_fleet(&path).filter(|_| i > 0);
         let block = block.or_else(|| before().map(|why| why.to_string()));
+        let kept = || {
+            let own = own.filter(|_| i > 0)?;
+            kept_by_answer(&own.kept, &crate::scan::real(&path)).err()
+        };
+        let block = block.or_else(|| kept().map(|why| why.to_string()));
         let mut verdict = verdict(reason, block, stops);
         // A finished PR's tree goes by the rule above; any other by `idle_tree` (#1229).
         let asked = reason != Some("pr") && i > 0 && procs.is_some() && !here.starts_with(&path);
@@ -1647,13 +1671,14 @@ pub async fn run(
                 continue;
             }
             // Read again before each step that destroys: the fetches and `gh` calls took long.
-            let (mut s, mut leftover) = match recheck(fleet, dir, &r.path, was, &here).await {
-                Ok(now) => now,
-                Err(why) => {
-                    out += &kept(why);
-                    continue;
-                }
-            };
+            let (mut s, mut leftover) =
+                match recheck_by(fleet, dir, &r.path, was, &here, false).await {
+                    Ok(now) => now,
+                    Err(why) => {
+                        out += &kept(why);
+                        continue;
+                    }
+                };
             // Before anything is stopped: a script that may not run leaves all of it running.
             let may = match &script {
                 Ok(Some(s)) => crate::retire::script_may_run(dir, &r.path, s, false)
@@ -1674,7 +1699,7 @@ pub async fn run(
             match released {
                 Ok(Some(line)) => {
                     out += &format!("  {line}\n");
-                    (s, leftover) = match recheck(fleet, dir, &r.path, was, &here).await {
+                    (s, leftover) = match recheck_by(fleet, dir, &r.path, was, &here, false).await {
                         Ok(now) => now,
                         Err(why) => {
                             out += &kept(why);
@@ -1702,7 +1727,7 @@ pub async fn run(
                         continue;
                     }
                 }
-                if let Err(why) = recheck(fleet, dir, &r.path, was, &here).await {
+                if let Err(why) = recheck_by(fleet, dir, &r.path, was, &here, false).await {
                     out += &kept(why);
                     continue;
                 }
@@ -2634,6 +2659,18 @@ mod tests {
         fn checkouts(&self) -> Result<Vec<PathBuf>> {
             Ok(vec![])
         }
+        fn kept(&self, _: &State, _: &Others) -> Kept {
+            match KEPT.with_borrow(Clone::clone) {
+                Some(kept) => Ok(kept),
+                None => Err(anyhow::anyhow!("torn")),
+            }
+        }
+    }
+
+    thread_local! {
+        /// What `Stub` says a person keeps; `None`: that cannot be read.
+        static KEPT: std::cell::RefCell<Option<BTreeSet<String>>> =
+            const { std::cell::RefCell::new(Some(BTreeSet::new())) };
     }
 
     /// A checkout with a linked worktree `tree` on branch `done`: (dir, checkout, tree, tip).
@@ -3969,5 +4006,60 @@ mod tests {
         let (own, now) = (no_owner(), Utc::now() + chrono::Duration::days(4));
         let got = idle_by(&repo, &tree, &own, "h", now, nobody, no_pr, true).await;
         keeps(got, "dirty");
+    }
+
+    /// #3301: `dev clean` leaves a finished pull request's tree that a person keeps, by what is
+    /// read at its start and again before the removal. `x` on that very tree is a later word.
+    #[tokio::test]
+    async fn dev_clean_leaves_a_finished_tree_a_person_kept() {
+        let (dir, repo, tree, tip) = checkout();
+        let tip = tip.trim();
+        for args in [
+            &["remote", "add", "origin", "https://github.com/o/r.git"][..],
+            // No test asks GitHub.
+            &["config", "protocol.https.allow", "never"],
+        ] {
+            git(&repo, args).unwrap_or_else(|| panic!("{args:?}"));
+        }
+        let gh = dir.path().join("gh");
+        let pr = serde_json::json!([
+            {"headRefName": "done", "state": "MERGED", "headRefOid": tip, "number": 7}
+        ]);
+        let script =
+            format!("#!/bin/sh\ncase \"$*\" in *@me*) echo '{pr}';; *) echo '[]';; esac\n");
+        crate::write_script(&gh, &script);
+        crate::forge::GH_HERE.set(Some(gh.display().to_string()));
+        let fleet = Stub(std::sync::Mutex::new(Some(State::default())), true);
+        let repos = [("o/r".to_string(), repo.clone())];
+        let of = |kept| {
+            let none = Ok(Default::default());
+            Ownership::new(State::default(), Ok(vec![]), none, Ok(vec![]), kept)
+        };
+        let real = crate::scan::real(&tree);
+        let set = || BTreeSet::from([real.clone()]);
+        // (at the start, before the removal, what it says)
+        let cases = [
+            (Ok(set()), Some(BTreeSet::new()), "a person keeps it"),
+            (Ok(BTreeSet::new()), Some(set()), "a person keeps it"),
+            (
+                Err(anyhow::anyhow!("torn")),
+                Some(BTreeSet::new()),
+                "unreadable: torn",
+            ),
+            (Ok(BTreeSet::new()), None, "unreadable: torn"),
+        ];
+        for (n, (first, then, why)) in cases.into_iter().enumerate() {
+            KEPT.set(then);
+            let said = run(&fleet, &repos, Some(&of(first)), true).await;
+            assert!(Path::new(&tree).exists(), "{n}: {said}");
+            assert!(said.contains(why), "{n}: {said}");
+        }
+        KEPT.set(Some(set()));
+        let was = (Some("done"), tip);
+        assert!(recheck(&fleet, &repo, &tree, was, &repo).await.is_ok());
+        KEPT.set(Some(BTreeSet::from(["/w/other".into()])));
+        let said = run(&fleet, &repos, Some(&of(Ok(BTreeSet::new()))), true).await;
+        crate::forge::GH_HERE.set(None);
+        assert!(!Path::new(&tree).exists(), "{said}");
     }
 }

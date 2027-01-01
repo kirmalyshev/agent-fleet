@@ -33,7 +33,7 @@ mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
 pub(crate) use scratchpad::kept_by_name;
-pub use scratchpad::sweep_scratchpads;
+pub(crate) use scratchpad::sweep_scratchpads;
 pub use tmp::{Around, memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";

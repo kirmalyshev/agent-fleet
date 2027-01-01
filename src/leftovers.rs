@@ -1279,7 +1279,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::event::{
         Actor, ActorKind, AgentDown, AgentRole, AgentState, AgentUp, AnswerHeld, AskAnswered,
@@ -2805,5 +2805,12 @@ mod tests {
 
         std::fs::write(dirs[0].join(LEDGER), "{").unwrap();
         assert!(kept_in(&dirs, &[&s], "h").is_err());
+    }
+
+    /// The record of a fleet whose person keeps `path`.
+    pub(crate) fn a_ledger_keeping(path: &str) -> String {
+        let mut ledger = Ledger::default();
+        ledger.trees.insert(path.into(), Stage::Kept);
+        serde_json::to_string(&ledger).unwrap()
     }
 }

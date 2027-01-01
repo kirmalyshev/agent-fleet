@@ -659,7 +659,7 @@ finished only when its work is in the default branch: `origin`'s, or with no `or
 Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
 an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files (but for a tree nobody owns whose files the default
-branch all has, below). Processes left in a worktree it retires are stopped
+branch all has, below), or one a person answered "keep" for. Processes left in a worktree it retires are stopped
 first (TERM, then KILL after 5 s); `ls` lists them, pid and command. A process an
 agent program runs, a herdr pane and your own shell are never stopped: one of those in a worktree
 keeps it; when the working directories of processes cannot be read (no `/proc`, no `lsof`), every

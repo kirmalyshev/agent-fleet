@@ -2429,8 +2429,10 @@ The cleanup asks it where it would stop at a changed file, and puts the files ba
 once nothing else refuses. What it puts back stands before that in `agent-fleet-put-back.json` in the
 tree's own git dir (`tip`, `files` with the commit that holds each, `deleted`); without that file
 nothing is written. When the removal refuses after it, the log and `doctor` say so from there.
-The cleanup takes no tree a person answered `keep` for (#3301), by the `ownerless.json` of every
-instance on this machine and by an answer no pass wrote there yet. One that is missing keeps
+No cleanup takes a tree a person answered `keep` for (#3301): not the idle one, not those of
+temporary trees, temporary folders and scratchpads, and not `dev clean`. It goes by a later word of a
+person about that very tree: a give-up, or `x` in the TUI. What counts is the `ownerless.json` of every
+instance on this machine and an answer no pass wrote there yet. One that is missing keeps
 nothing, one that cannot be read keeps every tree; `doctor` names a missing one a card was raised
 from. The answer on the card counts from the moment it is given. The caller is the agent of the pane the command runs in; `--as` is not read.
 It closes the panes of those in panes. One outside every pane (a tab of another terminal app) is
