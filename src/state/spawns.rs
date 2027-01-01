@@ -4,6 +4,7 @@
 use super::*;
 use crate::agent_id::short;
 use crate::event::{AgentAdopted, is_agent_id};
+use crate::tell::TellKind;
 
 /// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
 /// an `--in-place` spawn made that checkout the agent's own home.
@@ -67,6 +68,10 @@ pub struct Spawn {
     /// it on its own, and its worktree is not the fleet's.
     #[serde(default)]
     pub adopted: bool,
+    /// The coordinator was told that the folder this spawn was refused for is trusted now
+    /// (#3346). On the record, as the tell itself can leave the state first.
+    #[serde(default)]
+    pub trust_told: bool,
 }
 
 impl Spawn {
@@ -84,6 +89,7 @@ impl Spawn {
             phase: SpawnPhase::Requested,
             handoff: crate::handoff::Handoff::None,
             adopted: false,
+            trust_told: false,
         }
     }
 
@@ -261,6 +267,10 @@ pub struct SpawnWire {
     /// it on its own, and its worktree is not the fleet's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
+    /// The coordinator was told that the folder this spawn was refused for is trusted now
+    /// (#3346). On the record, as the tell itself can leave the state first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trust_told: bool,
 }
 
 fn terminal_answer(result: SpawnResult, at: DateTime<Utc>) -> SpawnPhase {
@@ -290,6 +300,7 @@ impl From<SpawnWire> for Spawn {
             phase,
             handoff: w.handoff,
             adopted: w.adopted,
+            trust_told: w.trust_told,
         }
     }
 }
@@ -311,6 +322,7 @@ impl From<Spawn> for SpawnWire {
             answered,
             handoff: s.handoff,
             adopted: s.adopted,
+            trust_told: s.trust_told,
         }
     }
 }
@@ -1529,6 +1541,15 @@ impl State {
     /// The fold of the events only spawns read: a spawn's request, queue moves, start and result.
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
     /// variants only.
+    /// Marks the spawn a host's `UNBLOCKED` names; a tell of another kind of news names no spawn.
+    pub(super) fn note_trust_told(&mut self, d: &MsgSent) {
+        if d.kind == TellKind::Unblocked.wire()
+            && let Some(spawn) = self.spawns.get_mut(&d.reference)
+        {
+            spawn.trust_told = true;
+        }
+    }
+
     pub(super) fn fold_spawns(&mut self, e: &Event, k: &Known) {
         let ts = e.ts;
         match k {

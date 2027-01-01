@@ -268,7 +268,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let text = chat_task_text(repo, &words, note.as_deref());
     let task = give(ctx, actor.clone(), project, text, now).await?;
     let flag = instance_flag(ctx);
-    let trust = untrusted(ctx, &state, repo, now).map(|u| u.lines(&flag));
+    let trust = untrusted(ctx, &state, repo, now).map(|u| u.lines());
     print!("{}", handed_in(&flag, &actor.id, &task, trust.as_deref()));
     Ok(())
 }
@@ -466,20 +466,19 @@ struct Untrusted {
 
 impl Untrusted {
     /// The lines printed. Marked, as the command in them is the person's to run, not the chat's.
-    fn lines(&self, flag: &str) -> String {
+    fn lines(&self) -> String {
+        // The fleet tells only of a start it refused (#3346).
         let next = match self.refused {
-            true => format!(
-                "The work does not start again by itself yet: after that, answer the question about it on the board (agent-fleet{flag} ui)."
-            ),
-            false => format!(
-                "If the board (agent-fleet{flag} ui) then shows a question about it, answer it there: the work does not start again by itself yet."
-            ),
+            true => {
+                " Once you have, the fleet tells its coordinator, so that the work can be started again."
+            }
+            false => "",
         };
         let heading = match self.waits {
             true => "waits for the person:\n",
             false => "",
         };
-        let said = ui::visible(&format!("{} {next}", self.sentence));
+        let said = ui::visible(&format!("{}{next}", self.sentence));
         format!("{heading}{}", marked(&said))
     }
 }
@@ -606,7 +605,7 @@ fn answer(
         }
         told
     };
-    let lines = trust.map(|t| t.lines(flag)).unwrap_or_default();
+    let lines = trust.map(|t| t.lines()).unwrap_or_default();
     let trust_told: &[&str] = match trust {
         Some(_) => &[SEEN_TRUST],
         None => &[],
@@ -1325,16 +1324,16 @@ mod tests {
         let at = ("O/R", "h");
         let (dir, checkouts) = mixed("claude");
         let said = untrusted_in(&checkouts, None, &s, at, Utc::now()).unwrap();
-        let lines = said.lines(" --instance x");
+        let lines = said.lines();
         assert!(lines.starts_with("waits for the person:\n> Claude Code does not trust "));
-        assert!(lines.contains("then /exit. If the board (agent-fleet --instance x ui)"));
+        assert!(lines.trim_end().ends_with("then /exit."), "{lines}");
         assert!(lines.contains("CLAUDE_CONFIG_DIR="), "{lines}");
         trust(dir.path());
         assert!(untrusted_in(&checkouts, None, &s, at, Utc::now()).is_none());
 
         let (_dir, checkouts) = mixed("codex");
         let said = untrusted_in(&checkouts, None, &s, at, Utc::now()).unwrap();
-        assert!(said.lines("").starts_with("> Claude Code does not trust "));
+        assert!(said.lines().starts_with("> Claude Code does not trust "));
         let elsewhere = ("o/other", "h");
         assert!(untrusted_in(&checkouts, None, &s, elsewhere, Utc::now()).is_none());
     }

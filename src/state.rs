@@ -2755,6 +2755,7 @@ impl State {
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
                     self.note_asks_told(&d.reference);
+                    self.note_trust_told(d);
                 }
                 if e.actor.kind == ActorKind::Human
                     && d.kind == "DECIDE"

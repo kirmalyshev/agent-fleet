@@ -4,14 +4,16 @@
 //! Once a day the root gets a digest (`digest`). The decisions
 //! are pure; the host runs them against the log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 
 use crate::event::{Event, Known, MsgSent};
 use crate::fleet_config::{SlowConfig, load_in};
 use crate::host::Host;
-use crate::state::{State, task_project};
+use crate::hub::{FNV_START, fnv1a};
+use crate::state::{Spawn, State, task_project};
+use crate::tell::TellKind;
 
 /// A tell due now: `SLOW` (ref: the task), `CHAIN` (the blocker), `DECISION` (the ask) or
 /// `DIGEST` (`digest:<date>`).
@@ -787,10 +789,13 @@ struct Card<'a> {
 /// The dialogs the fleet never answers, by the cause text the spawn or stuck check gives them.
 fn dialog(text: &str) -> Option<&'static str> {
     use crate::program::screen::{
-        CLAUDE_OFFER_CAUSE, CLAUDE_TRUST_CAUSE, HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE,
+        CLAUDE_OFFER_CAUSE, CLAUDE_TRUST_CAUSE, CLAUDE_WOULD_ASK, HOOK_REVIEW_CAUSE,
+        SWITCH_PICKER_CAUSE,
     };
     [
         (CLAUDE_TRUST_CAUSE, "claude-trust"),
+        // Refused before a pane was made (#489).
+        (CLAUDE_WOULD_ASK, "claude-trust"),
         (CLAUDE_OFFER_CAUSE, "claude-renderer"),
         (HOOK_REVIEW_CAUSE, "codex-hooks"),
         (SWITCH_PICKER_CAUSE, "codex-picker"),
@@ -814,14 +819,91 @@ fn prs_of(s: &State, agent: &str, why: Option<&str>) -> Vec<String> {
     .collect()
 }
 
-/// Whether host `h`'s latest health, newer than `since`, says Claude Code trusts `repo` there.
-fn trusted_since(s: &State, h: &str, repo: &str, since: DateTime<Utc>) -> bool {
-    s.hosts.get(h).is_some_and(|x| {
-        x.ts > since
-            && x.claude_untrusted
-                .as_ref()
-                .is_some_and(|u| !u.iter().any(|r| r == repo))
-    })
+/// The spawns refused for an untrusted folder that still hold: of each host, repository and
+/// profile the newest one, until the coordinator was told the folder is trusted (#3346).
+fn untrusted_spawns(s: &State) -> BTreeMap<(&str, &str, &str), (&str, &Spawn)> {
+    let mut out: BTreeMap<_, (&str, &Spawn)> = BTreeMap::new();
+    for (id, sp) in &s.spawns {
+        let refused = sp
+            .result()
+            .filter(|x| !x.ok)
+            .and_then(|x| x.error.as_deref())
+            .and_then(dialog);
+        if refused != Some("claude-trust") {
+            continue;
+        }
+        let r = &sp.request;
+        let key = (r.host.as_str(), r.repo.as_str(), r.profile.as_str());
+        let newest = out.entry(key).or_insert((id.as_str(), sp));
+        if sp.since > newest.1.since {
+            *newest = (id.as_str(), sp);
+        }
+    }
+    out.retain(|_, (_, sp)| !sp.trust_told && !cleared(s, sp));
+    out
+}
+
+/// Whether what a failed spawn met is over: its agent is up, or a later spawn started in the
+/// same repository on that host.
+fn cleared(s: &State, sp: &Spawn) -> bool {
+    let r = &sp.request;
+    s.agents.contains_key(&r.agent)
+        || s.spawns.values().any(|o| {
+            o.request.host == r.host
+                && o.request.repo == r.repo
+                && o.since > sp.since
+                && o.result().is_some_and(|x| x.ok)
+        })
+}
+
+/// Tells the coordinator once that a folder a spawn of this host was refused for is trusted now,
+/// asked of that folder with the profile's own config. Only the refusing host can see it. The
+/// fleet never answers the question itself.
+pub(crate) async fn tell_trusted(host: &Host, state: &State) {
+    let Some(root) = state.coordinator() else {
+        return;
+    };
+    let here = untrusted_spawns(state)
+        .into_iter()
+        .filter(|((h, ..), _)| *h == host.cfg.host);
+    let mut checkouts = None;
+    for ((_, repo, profile), (id, sp)) in here {
+        let checkouts =
+            checkouts.get_or_insert_with(|| host.cfg.checkouts_now().unwrap_or_default());
+        let Some((_, folder)) = checkouts.iter().find(|(r, _)| r.eq_ignore_ascii_case(repo)) else {
+            continue;
+        };
+        // A file that does not load answers nothing: the next pass asks again.
+        let Ok((cfg, _)) = load_in(folder, host.cfg.config_dir.as_deref()) else {
+            continue;
+        };
+        let Some(prof) = cfg.profiles.get(profile) else {
+            continue;
+        };
+        if crate::lean::trust_asked(prof, folder).is_some() {
+            continue;
+        }
+        let mut env = host.presence(Known::MsgSent(MsgSent {
+            to: root.to_string(),
+            kind: TellKind::Unblocked.wire().into(),
+            reference: id.to_string(),
+            text: format!(
+                "Claude Code trusts {repo} on {} now, so the spawn it refused can be made: \
+                 if the work is still wanted, spawn {} again",
+                host.cfg.host,
+                crate::agent_id::short(&sp.request.agent)
+            ),
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        }));
+        // Of the spawn alone, so the log takes it once, also from a restarted host.
+        let at = sp.answered().unwrap_or(sp.since).timestamp_millis();
+        let hash = fnv1a(FNV_START, format!("trusted {id}").as_bytes());
+        env.id =
+            ulid::Ulid::from_parts(u64::try_from(at).unwrap_or_default(), hash.into()).to_string();
+        host.publish(env).await;
+    }
 }
 
 /// The person-only causes holding now, by `<cause>@<host>`: a spawn that failed on, or an up
@@ -836,7 +918,11 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             .filter(|sp| sp.request.agent == agent)
             .max_by_key(|sp| sp.since)
     };
-    for sp in s.spawns.values() {
+    let trust: BTreeSet<&str> = untrusted_spawns(s)
+        .into_values()
+        .map(|(id, _)| id)
+        .collect();
+    for (id, sp) in &s.spawns {
         let r = &sp.request;
         let Some(kind) = sp
             .result()
@@ -847,19 +933,11 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             continue;
         };
         let since = sp.answered().unwrap_or(sp.since);
-        // A later spawn that started in the same repository on that host proves it cleared.
-        let later_ok = || {
-            s.spawns.values().any(|o| {
-                o.request.host == r.host
-                    && o.request.repo == r.repo
-                    && o.since > sp.since
-                    && o.result().is_some_and(|x| x.ok)
-            })
+        let holds = match kind {
+            "claude-trust" => trust.contains(id.as_str()),
+            _ => !cleared(s, sp),
         };
-        if s.agents.contains_key(&r.agent)
-            || later_ok()
-            || (kind == "claude-trust" && trusted_since(s, &r.host, &r.repo, since))
-        {
+        if !holds {
             continue;
         }
         let held = &mut out.entry(format!("{kind}@{}", r.host)).or_default().held;
@@ -2838,6 +2916,116 @@ mod tests {
         )
     }
 
+    fn unblocked(spawn: &str) -> Known {
+        Known::MsgSent(MsgSent {
+            to: ROOT.into(),
+            kind: "UNBLOCKED".into(),
+            reference: spawn.into(),
+            text: "trusted".into(),
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        })
+    }
+
+    /// What the refusing host writes once the folder is trusted.
+    fn trusted_tell(id: &str, mins: i64, spawn: &str) -> Event {
+        event(id, mins, "s", unblocked(spawn))
+    }
+
+    fn refused_before_its_pane() -> String {
+        format!(
+            "{} o/r on h, and the fleet never answers",
+            crate::program::screen::CLAUDE_WOULD_ASK
+        )
+    }
+
+    /// #3346: a spawn refused before its pane is the same stall, also where no review profile
+    /// makes the health report list the repository; only a host's tell about it ends the hold.
+    #[test]
+    fn a_spawn_refused_before_its_pane_holds_the_trust_card_until_the_coordinator_is_told() {
+        let cfg = SlowConfig::default();
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        log.push(spawn_failed("sp7", 0, RV, &refused_before_its_pane()));
+        log.push(health("h1", 5, &[]));
+        assert_eq!(causes(&log, 15), ["claude-trust@h"]);
+        // An agent's tell with that ref says nothing of the folder.
+        log.push(by("fake", WORKER, None, unblocked("sp7")));
+        assert!(!fold(&log).spawns["sp7"].trust_told);
+        assert_eq!(escalations(&fold(&log), "h", at(15), &cfg).len(), 1);
+
+        log.push(trusted_tell("told", 16, "sp7"));
+        let mut s = fold(&log);
+        assert!(s.spawns["sp7"].trust_told);
+        // The tell leaves the state before the record does: the mark stays with the record.
+        s.mail.clear();
+        assert!(escalations(&s, "h", at(60), &cfg).is_empty());
+        assert!(untrusted_spawns(&s).is_empty());
+    }
+
+    /// #3346: a snapshot from before the mark still loads, and an unmarked record writes none.
+    #[test]
+    fn a_spawn_record_without_the_trust_mark_loads() {
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        let written = serde_json::to_value(&fold(&log).spawns["sp7"]).unwrap();
+        assert!(written.get("trust_told").is_none(), "{written}");
+        let read: Spawn = serde_json::from_value(written).unwrap();
+        assert!(!read.trust_told);
+    }
+
+    /// #3346: the refusing host asks the refused folder with the profile's own config, and tells
+    /// the coordinator once it is trusted; another host says nothing.
+    #[tokio::test]
+    async fn the_coordinator_is_told_once_the_refused_folder_is_trusted() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let config = dir.path().join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        let toml = format!(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n\
+             env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n[[rules]]\nprofile = \"p\"\n",
+            config.display()
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        log.push(spawn_failed("sp7", 0, RV, &refused_before_its_pane()));
+        let s = fold(&log);
+        tell_trusted(&host, &s).await;
+        assert!(msgs(&host).is_empty(), "claude would still ask");
+
+        let key = co.to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+        std::fs::write(config.join(".claude.json"), said.to_string()).unwrap();
+        let mut elsewhere = s.clone();
+        elsewhere.spawns.get_mut("sp7").unwrap().request.host = "other".into();
+        tell_trusted(&host, &elsewhere).await;
+        assert!(msgs(&host).is_empty(), "not this host's folder");
+
+        tell_trusted(&host, &s).await;
+        tell_trusted(&host, &s).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (
+                got[0].to.as_str(),
+                got[0].kind.as_str(),
+                got[0].reference.as_str()
+            ),
+            (ROOT, "UNBLOCKED", "sp7")
+        );
+        assert!(
+            got[0].text.contains("o/r") && got[0].text.contains("spawn rv7 again"),
+            "{}",
+            got[0].text
+        );
+    }
+
     /// The ask a `Step::Raise` becomes once the host publishes it.
     fn raised(id: &str, mins: i64, step: &Step) -> Event {
         let Step::Raise {
@@ -3456,8 +3644,9 @@ mod tests {
         let s = fold(&log);
         assert!(s.asks["esc1"].ask().cause.is_some());
         assert!(escalations(&s, "h", at(60), &cfg).is_empty());
-        // The operator trusts the folder: the host's health stops listing it, and the ask goes.
-        log.push(health("hh", 70, &[]));
+        // The operator trusts the folder: the refusing host tells the coordinator, and the ask
+        // goes. The older refusal of the same profile does not come back.
+        log.push(trusted_tell("hh", 70, "sp8"));
         let s = fold(&log);
         let got = escalations(&s, "h", at(71), &cfg);
         assert!(
@@ -3749,7 +3938,7 @@ mod tests {
         log.push(answer);
         assert!(causes(&log, 60).is_empty(), "answered: not asked again");
         // Cleared and withdrawn, then a new spawn stalls on the same dialog: a new ask.
-        log.push(health("hh", 70, &[]));
+        log.push(trusted_tell("hh", 70, "sp7"));
         let mut w = event(
             "w1",
             71,

@@ -544,6 +544,16 @@ async fn fetch(checkout: &Path, args: &[&str], left: &mut Duration) -> Result<()
 
 /// The whole request: worktree or workspace, ready, env scrub, agent start, brief. `made`
 /// accumulates what was created so the caller can hand it back on failure.
+/// What a start that failed to show a turn or its input box also says where the profile's config
+/// still asks about the folder: claude's first screens come ahead of that question, and no check
+/// of the screen knows them (#3346).
+fn trust_unasked(prof: &Profile, checkout: &Path) -> String {
+    match crate::lean::trust_asked(prof, checkout) {
+        Some(_) => format!("{CLAUDE_TRUST_CAUSE}. "),
+        None => String::new(),
+    }
+}
+
 async fn run_spawn(
     host: &Host,
     id: &str,
@@ -664,7 +674,7 @@ async fn run_spawn(
         && claude_trusts_tree(c, &checkout, &tree) == Some(false)
     {
         bail!(
-            "{CLAUDE_WOULD_ASK} {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder; nothing retries this: spawn again once it is trusted",
+            "{CLAUDE_WOULD_ASK} {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder; nothing retries this: once it is trusted, the coordinator is told to spawn again",
             r.repo,
             host.cfg.host,
             crate::lean::trust_command(&checkout, c, h, &prof.unset_env)
@@ -1396,13 +1406,20 @@ async fn run_spawn(
             bail!("{cause}{file}; the screen:\n{screen}")
         }
         Ok(Brief::NeverTook) if named.is_some() => bail!(
-            "the agent was started with its brief as its first message and no turn of it was \
-             seen. {LOOK}; the screen:\n{screen}"
+            "{}the agent was started with its brief as its first message and no turn of it was \
+             seen. {LOOK}; the screen:\n{screen}",
+            trust_unasked(&prof, &checkout)
         ),
-        Ok(Brief::NeverTook) => bail!("the agent never took the brief; the screen:\n{screen}"),
+        Ok(Brief::NeverTook) => bail!(
+            "{}the agent never took the brief; the screen:\n{screen}",
+            trust_unasked(&prof, &checkout)
+        ),
         Ok(Brief::RunFailed { why }) => bail!("the agent's first run failed: {why}"),
         Ok(_) => bail!("the brief is undelivered; the screen:\n{screen}"),
-        Err(e) => bail!("{e:#}; the screen:\n{screen}"),
+        Err(e) => bail!(
+            "{}{e:#}; the screen:\n{screen}",
+            trust_unasked(&prof, &checkout)
+        ),
     }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
@@ -4248,6 +4265,22 @@ prefix = "s-"
 [[rules]]
 profile = "devin"
 "#;
+
+    /// #3346: a start that showed no turn names the trust too, where the config still asks.
+    #[test]
+    fn a_failed_start_names_the_trust_only_where_claude_would_still_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let prof = |kind: &str| -> Profile {
+            toml::from_str(&format!(
+                "kind = \"{kind}\"\nenv = {{ CLAUDE_CONFIG_DIR = \"{}\" }}",
+                dir.path().join("none").display()
+            ))
+            .unwrap()
+        };
+        let said = trust_unasked(&prof("claude"), dir.path());
+        assert!(said.starts_with(CLAUDE_TRUST_CAUSE), "{said}");
+        assert_eq!(trust_unasked(&prof("codex"), dir.path()), "");
+    }
 
     pub(crate) fn fleet_toml(dir: &Path) {
         let d = dir.join(".agent-fleet");
