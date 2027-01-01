@@ -714,8 +714,26 @@ pub(crate) enum HubSays {
     Error(String),
 }
 
+/// `POST /board/undo` came after the answer that stands, named here, was sent.
+#[derive(Debug)]
+pub struct Late(pub String);
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "too late to undo: the answer \"{}\" was sent", self.0)
+    }
+}
+
+impl std::error::Error for Late {}
+
+/// A reply that lacks what the hub says: a web server at the hub's old address, say. Nothing is
+/// known of the request, so it is no [`Refused`].
+fn unconfirmed(status: StatusCode) -> anyhow::Error {
+    anyhow::anyhow!("{status}, but not from a hub")
+}
+
 /// The hub's words for a press it did not take.
-fn refused(status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
+fn refused(status: StatusCode, body: &Value) -> anyhow::Error {
     let message = body["error"].as_str().unwrap_or("").to_string();
     Refused { status, message }.into()
 }
@@ -1669,7 +1687,11 @@ impl Client {
         if press.avoidable {
             body["avoidable"] = true.into();
         }
-        let body = self.board_post("/board/answer", &body).await?;
+        let (status, body) = self.board_post("/board/answer", &body).await?;
+        // `id` from a hub that holds none, `held` (null for one already sent) from the others.
+        if body.get("held").is_none() && !body["id"].is_string() {
+            return Err(unconfirmed(status));
+        }
         let held = body["held"].as_str();
         let time = |k: &str| {
             body[k]
@@ -1692,24 +1714,29 @@ impl Client {
     pub async fn undo(&self, ask: &str, held: &str) -> Result<()> {
         let body = serde_json::json!({ "ask": ask, "held": held });
         let (status, body) = self.board_reply("/board/undo", &body).await?;
-        // A proxy's 409 says nothing of the answer: only the hub's own null does.
-        let none_stands = status == reqwest::StatusCode::CONFLICT
-            && body.get("answer").is_some_and(Value::is_null);
-        match status.is_success() || none_stands {
-            true => Ok(()),
-            false => Err(refused(status, &body)),
+        match status {
+            _ if status.is_success() && body["undone"] == true => Ok(()),
+            _ if status.is_success() => Err(unconfirmed(status)),
+            // Too late, or none stands: the hub's 409 says which in `answer`. A 409 without
+            // that field is a stranger's, and says neither.
+            StatusCode::CONFLICT => match body.get("answer") {
+                Some(Value::Null) => Ok(()),
+                Some(Value::String(answer)) => Err(Late(answer.clone()).into()),
+                _ => Err(unconfirmed(status)),
+            },
+            _ => Err(refused(status, &body)),
         }
     }
 
-    async fn board_post(&self, path: &str, body: &Value) -> Result<Value> {
+    async fn board_post(&self, path: &str, body: &Value) -> Result<(StatusCode, Value)> {
         let (status, body) = self.board_reply(path, body).await?;
         match status.is_success() {
-            true => Ok(body),
+            true => Ok((status, body)),
             false => Err(refused(status, &body)),
         }
     }
 
-    async fn board_reply(&self, path: &str, body: &Value) -> Result<(reqwest::StatusCode, Value)> {
+    async fn board_reply(&self, path: &str, body: &Value) -> Result<(StatusCode, Value)> {
         let res = self
             .send(|hub| {
                 self.http
@@ -1718,16 +1745,26 @@ impl Client {
                     .json(body)
             })
             .await?;
-        Ok((res.status(), res.json().await.unwrap_or_default()))
+        let status = res.status();
+        let ours = from_hub(&res);
+        if !ours && (status.is_success() || status == StatusCode::CONFLICT) {
+            return Err(unconfirmed(status));
+        }
+        let body = res.json().await.unwrap_or_default();
+        Ok((status, if ours { body } else { Value::Null }))
     }
 
     /// Who the board's "Send it back" names on the card of `ask`. `None`: the board has no such
     /// button there, as on every card of a hub older than the button.
     pub async fn send_back(&self, ask: &str) -> Result<Option<String>> {
         let limit = Duration::from_secs(10);
-        let board: Value = (self.get_within("/board", limit).await?).json().await?;
-        let cards = board["inbox"].as_array().into_iter().flatten();
-        let card = cards.into_iter().find(|c| c["id"] == ask);
+        let res = self.get_within("/board", limit).await?;
+        let (status, ours) = (res.status(), from_hub(&res));
+        let board: Value = res.json().await.unwrap_or_default();
+        let Some(cards) = board["inbox"].as_array().filter(|_| ours) else {
+            return Err(unconfirmed(status));
+        };
+        let card = cards.iter().find(|c| c["id"] == ask);
         Ok(card.and_then(|c| c["send_back"].as_str()).map(String::from))
     }
 
