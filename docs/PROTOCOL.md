@@ -4332,7 +4332,8 @@ times, and then refuses. It hands on the guard's 0 and 2, and every other end is
 "neither" refuses a start, before a tree, a pane or `/exit`; a return after a crash is then held and
 tried again. A restart writes the line anew. The host looks at each scan (`src/host/guards.rs`): gone
 at two in a row is one `BLOCKED` tell to the lead (reference `guard`), or one card where nobody is
-above, withdrawn once it is found.
+above, withdrawn once it is found. The coordinator's chat in T3 Code has the same line from its
+folder's settings, and a move there ends nobody while the guard cannot be found.
 
 **A claude widened to no questions** (#2894; nothing marks one yet). Where the hook's environment
 holds `AGENT_FLEET_WIDE` (not empty) and the payload's `permission_mode` is `bypassPermissions`
@@ -6370,7 +6371,7 @@ take a program made on GitHub instead of building, and need no seat in the heavy
 | Linux x86_64 or Apple Silicon Mac following releases | the newest release's own | `release-build.yml` on `refs/heads/release-candidate/<version>` |
 
 Both name the commit as signer and source and refuse a self-hosted runner, and the program's
-`--version` must name the commit. A release is taken only when its commit is on `main`, checked
+`--version` must name the commit, and its guard is asked as below. A release is taken only when its commit is on `main`, checked
 before anything is fetched: the release's ref is a branch, so this is what makes its workflow
 `main`'s. A Mac following `main` builds.
 
@@ -6421,7 +6422,9 @@ binary's own commit, not merely at the clone's `HEAD`, because a failed or skipp
 already have moved `HEAD`; a source change pulled once is never forgotten. Otherwise it runs
 `cargo install --locked --path <clone> --root <tmp>` (the `cargo` beside its own binary, else the
 one on `PATH`) with `<tmp>` in its binary's directory, runs the build's `--version` and refuses
-one that does not name the pulled head (the old binary stays, the answer is not ok), and renames
+one that does not name the pulled head (the old binary stays, the answer is not ok), asks its
+`hook bash` about a harmless `ls` and refuses a build that does not pass it in 10 seconds, in an
+empty home and with no word of hub, token or pane, and renames
 the build over its binary — never overwriting it in place, which kills a running binary on
 macOS. Otherwise the host answers
 `update.result` (`replaced` with the commit it will run, or `failed` with the commit it still
