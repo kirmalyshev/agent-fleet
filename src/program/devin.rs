@@ -73,6 +73,7 @@ pub(super) const DEVIN: Program = Program {
         sessions: Sessions::Devin,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking {
         levels: &[
             &["--permission-mode", "accept-edits"],

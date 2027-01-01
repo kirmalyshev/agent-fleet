@@ -3836,6 +3836,7 @@ fn board_json(
     put(&mut body, b"{\"findings\":", &findings)?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
+    put(&mut body, b",\"running_on\":", &crate::ui::running_on(s))?;
     put(&mut body, b",\"heavy\":", &crate::broadcast::queues(s))?;
     let rest = crate::idle_work::page::page(
         s,
@@ -7090,6 +7091,7 @@ mod tests {
             .await
             .unwrap();
         assert!(board["state"]["agents"].is_object() && board["findings"].is_array());
+        assert!(board["running_on"].is_object());
     }
 
     /// One more line in the log: a task write on the same task, so a long log does not mean a

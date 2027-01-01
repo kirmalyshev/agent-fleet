@@ -25,7 +25,7 @@ import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth, SendBack, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
 import {named, seatOf} from '../team.ts';
-import {AgentLink} from '../agentLink.tsx';
+import {AgentLink, RunsOn} from '../agentLink.tsx';
 import {ForGoal, LedGoals} from '../ForGoal.tsx';
 import {Members} from './marks.tsx';
 import {TitleStart} from '../StartNew.tsx';
@@ -110,7 +110,8 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
             <OpenPane to={pane} isFinger={isPhone} />
           </StackItem>
         </HStack>
-        {member && <Members id={card.id ?? card.agent!} agents={[card.who!]} />}
+        {task && card.who && !member && <RunsOn agent={card.who} />}
+        {member && <Members id={card.id ?? card.agent!} agents={[card.who!]} withRuns={!!task} />}
         {outcome && outcome !== 'completed' && (
           <HStack>
             <Token size="sm" color={outcome === 'failed' ? 'red' : 'default'} label={outcome} />
