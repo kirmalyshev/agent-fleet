@@ -2239,6 +2239,7 @@ mod tests {
         let broke = BatchStep::Broke {
             pr: 9,
             report: "red".into(),
+            body: None,
         };
         says(to(broke), "ending");
         says(to(BatchStep::Done {}), "done; merged #7 #8; broke #9");

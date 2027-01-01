@@ -3681,6 +3681,11 @@ pub enum BatchStep {
     Broke {
         pr: u64,
         report: String,
+        /// Set when the gate refused the PR's body alone (#3225): [`crate::batch::body_hash`]
+        /// of the body it judged. Absent: the code, or nobody knows. Read by every reader;
+        /// no host writes it yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
     },
     Stopped {
         why: String,
