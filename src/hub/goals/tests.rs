@@ -4,18 +4,18 @@ use serde_json::{Value, json};
 use super::*;
 use crate::event::*;
 
-pub(super) const ROOT: &str = "agent:h/s/root";
-pub(super) const LEAD: &str = "agent:h/s/lead";
+pub(in crate::hub) const ROOT: &str = "agent:h/s/root";
+pub(in crate::hub) const LEAD: &str = "agent:h/s/lead";
 const IDLE: &str = "agent:h/s/idle";
 const WORKER: &str = "agent:h/s/worker";
 
-pub(super) struct Log {
-    pub(super) s: State,
+pub(in crate::hub) struct Log {
+    pub(in crate::hub) s: State,
     at: DateTime<Utc>,
 }
 
 impl Log {
-    pub(super) fn new() -> Self {
+    pub(in crate::hub) fn new() -> Self {
         let mut l = Log {
             s: State::default(),
             at: "2026-01-05T10:00:00Z".parse().unwrap(),

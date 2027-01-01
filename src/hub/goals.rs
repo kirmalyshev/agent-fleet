@@ -452,6 +452,21 @@ fn who(by: &str) -> String {
     if by == BOARD_ACTOR { "you" } else { by }.into()
 }
 
+/// Who ended a goal, and on which of the person's words (#3306).
+#[derive(Debug, Serialize)]
+struct PageEnded {
+    by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<String>,
+}
+
+fn ended_by(g: &Goal) -> Option<PageEnded> {
+    g.ended.as_ref().map(|e| PageEnded {
+        by: who(&e.by),
+        words: e.words.clone(),
+    })
+}
+
 /// `owner/repo#n` of a wait. GitHub's addresses only, here and in `reference`: another forge
 /// (#2171) needs the address from the pull request's record.
 fn pull(reference: &str) -> Option<Pull> {
@@ -715,6 +730,9 @@ pub(super) struct GoalPage {
     id: String,
     project: String,
     phase: &'static str,
+    /// Of an ended one; absent for one that ended before it was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended: Option<PageEnded>,
     words: Words,
     versions: u32,
     waits: usize,
@@ -1335,6 +1353,7 @@ pub(super) fn page(
         id: id.into(),
         project: g.project.clone(),
         phase,
+        ended: ended_by(g),
         words: Words {
             version: g.words.version,
             text: g.words.text.clone(),
@@ -1647,6 +1666,8 @@ struct Ended {
     text: String,
     outcome: &'static str,
     at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended: Option<PageEnded>,
 }
 
 /// The ended goals of `project`, the latest first. An ended goal keeps no lead.
@@ -1664,6 +1685,7 @@ fn reached(state: &State, project: &str) -> Reached {
                 text: g.words.text.clone(),
                 outcome,
                 at,
+                ended: ended_by(g),
             })
         })
         .collect();
@@ -1720,4 +1742,4 @@ pub(super) async fn get_reached(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::hub) mod tests;

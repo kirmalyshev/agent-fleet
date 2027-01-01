@@ -2523,7 +2523,11 @@ mod tests {
         async fn tell(&self, _: &str, _: &str) -> Result<String> {
             unimplemented!()
         }
-        async fn answer(&self, _: &str, _: &str, _: bool) -> Result<String> {
+        async fn answer(
+            &self,
+            _: &str,
+            _: &crate::client::Press,
+        ) -> Result<Option<crate::client::Held>> {
             unimplemented!()
         }
         fn cli(&self) -> Vec<String> {

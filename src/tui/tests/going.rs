@@ -124,8 +124,9 @@ async fn an_open_question_and_its_words_wait_for_the_way_back() {
     let o = app.open.as_ref().unwrap();
     assert!(o.words == words(&[(For::Own, "gpto")]) && matches!(o.step, At::Writing(_)));
     // Each field has its own words on the way back.
-    keys(&mut app, &hub, "⎋Ayes⎋").await;
-    let both = words(&[(For::Own, "gpto"), (For::Approval, "yes")]);
+    keys(&mut app, &hub, "⎋3yes⎋").await;
+    let third = For::Option("Something else — say what to change".into());
+    let both = words(&[(For::Own, "gpto"), (third, "yes")]);
     for (there, tab) in [("g", Tab::Goals), ("t", Tab::Tasks)] {
         keys(&mut app, &hub, there).await;
         assert!(app.open.is_none() && app.tab == tab, "{there}");
@@ -155,7 +156,7 @@ async fn an_open_question_and_its_words_wait_for_the_way_back() {
     );
     send(&mut app, &hub).await;
     keys(&mut app, &hub, "g⎋").await;
-    assert!(matches!(step(&app), At::Sent(_)));
+    assert!(matches!(step(&app), At::Sent(..)));
 }
 
 #[tokio::test]
@@ -328,8 +329,8 @@ async fn an_answer_on_the_list_of_one_goal_stays_with_it() {
     let (mut app, hub) = with_goals().await;
     app.tab = Tab::Goals;
     assert!(app.choose(Tab::Goals, "goal:one-page"));
-    keys(&mut app, &hub, "⏎A").await;
-    assert_eq!(*step(&app), At::Writing(For::Approval));
+    keys(&mut app, &hub, "⏎⏎w").await;
+    assert_eq!(*step(&app), At::Writing(For::Own));
     keys(&mut app, &hub, "yes⏎y").await;
     send(&mut app, &hub).await;
     keys(&mut app, &hub, "⎋").await;

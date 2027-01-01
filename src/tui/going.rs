@@ -111,6 +111,13 @@ fn of_row(app: &App, tab: Tab, id: &str) -> Option<Belongs> {
         Tab::Inbox => match entries(app).into_iter().find(|e| e.id() == id)? {
             Entry::Question(i) => of_question(s, &i),
             Entry::Goal(g) => of_goal(app, &g.goal),
+            Entry::Proposal(p) => Belongs {
+                what: "proposal",
+                goal: None,
+                agents: vec![s.running_now(&p.by)],
+                task: None,
+                board: "inbox".into(),
+            },
         },
         Tab::Goals => of_goal(app, id),
         Tab::Agents | Tab::Usage => {
