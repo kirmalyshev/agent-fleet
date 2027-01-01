@@ -115,7 +115,7 @@ fn one_press_is_one_tell_and_the_page_finds_it_again() {
     assert_eq!((m.msg.kind.as_str(), m.msg.to.as_str()), ("DECIDE", OWNER));
     let wanted = format!("go on\n\n[about {TASK}] \"Import the old cards\"");
     assert_eq!(m.msg.text, wanted);
-    let talk = h.talk(&task(), Utc::now()).unwrap();
+    let talk = h.talk(&task(), Utc::now(), None).unwrap();
     let said = &talk["said"][0];
     assert_eq!(
         (&said["text"], &said["state"]),
@@ -124,7 +124,7 @@ fn one_press_is_one_tell_and_the_page_finds_it_again() {
     assert!(say(&mut h, &task(), " ", "p2").is_err(), "no words");
     let none = About::Task("task:recipes/none".into());
     assert!(say(&mut h, &none, "go on", "p3").is_err(), "no such task");
-    assert!(h.talk(&none, Utc::now()).is_err());
+    assert!(h.talk(&none, Utc::now(), None).is_err());
 }
 
 /// An issue's title may be anybody's words: the tell names the task by its id alone.
@@ -186,7 +186,7 @@ fn a_reply_to_a_report_is_a_task_of_the_coordinator_s() {
     assert_eq!(sent["says"], json!(true));
     // A line of its own, in the person's words alone: its report comes there.
     assert_eq!(sent["sent"][0]["text"], json!("start with the first"));
-    let talk = h.talk(&about, Utc::now()).unwrap();
+    let talk = h.talk(&about, Utc::now(), None).unwrap();
     assert_eq!(talk["said"].as_array().unwrap().len(), 1);
     assert!(talk.get("missing").is_none());
 }
@@ -300,7 +300,7 @@ fn a_task_has_its_questions_also_those_the_state_let_go() {
     let data = json!({ "reason": "settled" });
     put_re(&mut h, ROOT, "ask.withdrawn", None, Some(&gone), data);
 
-    let talk = h.talk(&task(), Utc::now()).unwrap();
+    let talk = h.talk(&task(), Utc::now(), None).unwrap();
     let ids: Vec<&Value> = (talk["questions"].as_array().unwrap().iter())
         .map(|q| &q["id"])
         .collect();
@@ -317,6 +317,69 @@ fn a_task_has_its_questions_also_those_the_state_let_go() {
 #[test]
 fn a_hub_that_has_not_read_its_book_says_that_questions_are_missing() {
     let h = fleet();
-    let talk = h.talk(&task(), Utc::now()).unwrap();
+    let talk = h.talk(&task(), Utc::now(), None).unwrap();
     assert_eq!(talk["missing"], json!("reading the log"));
+}
+
+const GOAL: &str = "goal:recipes";
+
+fn goal() -> About {
+    About::Goal(GOAL.into())
+}
+
+fn led(h: &mut Hub) {
+    let data = json!({ "goal": GOAL, "project": "recipes", "text": "Old recipes can be found" });
+    put(h, "human:kim", "goal.created", None, data);
+    let data = json!({ "goal": GOAL, "lead": LEAD });
+    put(h, "human:kim", "goal.given", None, data);
+}
+
+#[test]
+fn words_on_a_goal_go_to_its_lead_else_the_coordinator() {
+    let mut h = fleet();
+    led(&mut h);
+    let (to, _) = say(&mut h, &goal(), "How far is it?", "p1").unwrap();
+    assert_eq!((to.agent.as_str(), to.role), (LEAD, "lead"));
+    let (_, mail) = h
+        .state
+        .mail
+        .iter()
+        .find(|(_, m)| m.msg.reference == "press:p1")
+        .unwrap();
+    assert_eq!(mail.msg.kind, TO_AGENT);
+    // The lead is told how the page hears an answer, and what that does to the goal's card.
+    assert!(
+        mail.msg.text.contains(&goal_hint(GOAL)),
+        "{}",
+        mail.msg.text
+    );
+    assert_eq!(words_of(&mail.msg.text), "How far is it?");
+    down(&mut h, LEAD);
+    let (to, _) = say(&mut h, &goal(), "Anyone?", "p2").unwrap();
+    assert_eq!((to.agent.as_str(), to.role), (ROOT, "coordinator"));
+}
+
+#[test]
+fn a_goal_s_talk_is_both_their_words_and_the_newest_are_kept() {
+    let mut h = fleet();
+    led(&mut h);
+    say(&mut h, &goal(), "How far is it?", "p1").unwrap();
+    later();
+    let data = json!({ "goal": GOAL, "text": "Half of them are in." });
+    put(&mut h, LEAD, "goal.said", None, data);
+    let talk = h.talk(&goal(), Utc::now(), None).unwrap();
+    assert_eq!(talk["said"][0]["text"], "How far is it?");
+    assert_eq!(talk["answers"][0]["text"], "Half of them are in.");
+    assert_eq!(talk["answers"][0]["by"], LEAD);
+    assert_eq!(talk["older"], false);
+    for n in 0..TALK {
+        later();
+        let data = json!({ "goal": GOAL, "text": format!("Step {n}.") });
+        put(&mut h, LEAD, "goal.said", None, data);
+    }
+    let talk = h.talk(&goal(), Utc::now(), None).unwrap();
+    assert_eq!(talk["answers"].as_array().unwrap().len(), TALK);
+    assert_eq!(talk["answers"][0]["text"], "Step 0.");
+    assert_eq!(talk["said"], json!([]));
+    assert_eq!(talk["older"], true);
 }
