@@ -1518,10 +1518,9 @@ fn refusals(events: &[Event], cause: &str, id: &str) -> Refusals {
     at
 }
 
-/// #3260: an agent refused for payment that nobody stands above is put into the operator's
-/// Inbox, in the refusal's own words: one card, and another only for a refusal that came after
-/// the last one was closed.
-async fn card_refused(host: &Host, s: &State, events: &[Event], id: &str) {
+/// Whether the refusal `id` stands at is still to be told: no card of it is open, and none was
+/// raised or the last one was closed before it. What is not due writes no event.
+fn card_due(host: &Host, s: &State, events: &[Event], id: &str) -> bool {
     let cause = refusal_card(id, &host.cfg.host);
     let open = s
         .asks
@@ -1530,22 +1529,30 @@ async fn card_refused(host: &Host, s: &State, events: &[Event], id: &str) {
         .any(|a| a.cause.as_deref() == Some(cause.as_str()));
     let at = refusals(events, &cause, id);
     // Raised and not closed, or closed after the latest refusal: it was told.
-    let told = at.raised.is_some() && at.closed.is_none_or(|c| at.refused.is_none_or(|r| r < c));
-    if open || told {
-        return;
-    }
+    !open && (at.raised.is_none() || at.closed.is_some_and(|c| at.refused.is_some_and(|r| r > c)))
+}
+
+/// #3260: an agent refused for payment that nobody stands above is put into the operator's
+/// Inbox, in the refusal's own words.
+async fn card_refused(host: &Host, s: &State, id: &str) {
+    // Masked at its hook; once more here, as an older program on another host sends it raw.
     let said = s
         .episodes
         .get(id)
         .and_then(|e| e.program.as_ref())
-        .map(|p| p.detail.clone());
+        .map(|p| crate::signal::error_line(&p.detail, CARD_KEPT));
     // The answer to a host's card goes to the root coordinator (#1758), and to nobody else.
-    let then = if s.coordinator() == Some(id) {
-        "Then send a word here, which goes to it, so that it tries again."
+    let (who, then) = if s.coordinator() == Some(id) {
+        (
+            "The coordinator",
+            "Then send a word here: the coordinator gets it and tries again.",
+        )
     } else {
-        "Then write to it in Panes, so that it tries again."
+        (
+            crate::agent_id::short(id),
+            "Then write to it in Panes, so that it tries again.",
+        )
     };
-    let name = crate::agent_id::short(id);
     host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
         addressee: None,
         passes: vec![],
@@ -1557,14 +1564,19 @@ async fn card_refused(host: &Host, s: &State, events: &[Event], id: &str) {
         why: Some("Nobody stands above this agent, and it cannot go on by itself.".into()),
         lead: None,
         reference: None,
-        question: format!("{name} is stopped: {REFUSED}. What it was asked waits."),
+        question: format!(
+            "{who} is stopped: payment for its model was refused (402). What you sent it waits."
+        ),
         options: Vec::new(),
         recommendation: Some(format!("Do what the refusal says. {then}")),
         context: said,
-        cause: Some(cause),
+        cause: Some(refusal_card(id, &host.cfg.host)),
     })))
     .await;
 }
+
+/// The most of a refusal's words on its card, in bytes.
+const CARD_KEPT: usize = crate::signal::ERROR_KEPT + 100;
 
 /// Takes the card of a refusal out of the Inbox once its agent ended a turn since, or is gone
 /// for good. While it is only down the card stays: it may come back, still refused.
@@ -1812,6 +1824,10 @@ pub async fn check(
     {
         cause.until = prev.cause.until().or(cause.until);
     }
+    // A refusal already told is not recorded again: a program that retries writes nothing here.
+    if cause.detail == REFUSED && !card_due(host, s, events, id) {
+        return Some((cause, last_n(&screen, 5)));
+    }
     // A signal-written stop still owes the host's classified record (`recorded` unset), and a
     // reset stall ladder (`!stalls[id].is_active()`) needs `agent.stuck` republished so the
     // push/escalation ladder re-enters `Classified`.
@@ -1836,7 +1852,7 @@ pub async fn check(
     let tail = last_n(&screen, 5);
     // A program's final answer: no stall grace, and no act of the fleet would help.
     if cause.detail == REFUSED {
-        card_refused(host, s, events, id).await;
+        card_refused(host, s, id).await;
         return Some((cause, tail));
     }
     // Never act on an agent whose work is finished. An account stop still gets its one tell: it
@@ -6725,6 +6741,7 @@ profile = "work"
             assert_eq!(got.len(), 1, "{state:?}: {got:?}");
             let card = &got[0].1;
             assert!(card.context.as_deref().unwrap().contains("weekly limit"));
+            assert!(card.question.starts_with("The coordinator is stopped:"));
             assert!(card.recommendation.as_deref().unwrap().contains("here"));
             assert!(msgs(&host).is_empty(), "{state:?}: {:?}", msgs(&host));
 
@@ -6732,6 +6749,23 @@ profile = "work"
             pass(&host, &mut s, &mut seen).await;
             assert_eq!(withdrawn(&host), ["it ended a turn again"], "{state:?}");
         }
+    }
+
+    /// An older program on another host sends the words raw: the card holds no key.
+    #[tokio::test]
+    async fn the_card_of_a_refusal_holds_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = root_state(AgentState::Done);
+        let key = format!("sk-or-v1-{}", "0a1b2c3d".repeat(8));
+        let raw = format!("{REFUSED_402} {key}");
+        says(&host, &mut s, ROOT, "error", Some(&raw)).await;
+        pass(&host, &mut s, &mut crate::stuck::Seen::default()).await;
+        let context = cards(&host)[0].1.context.clone().unwrap();
+        assert!(
+            context.contains("[masked]") && !context.contains(&key),
+            "{context}"
+        );
     }
 
     /// A card that a person answered or closed is not raised again for the same refusal, and is
@@ -6754,11 +6788,19 @@ profile = "work"
             pass(&host, &mut s, &mut seen).await;
         }
         assert_eq!(cards(&host).len(), 1, "the same refusal");
-        says(&host, &mut s, ROOT, "error", Some(REFUSED_402)).await;
-        for _ in 0..2 {
+        // The program tries again by itself, and again: one new card, and no other event.
+        let written = |host: &Host| {
+            let of_the_host = |e: &Event| !matches!(e.body, Body::Known(Known::AgentSignal(_)));
+            logged(host).iter().filter(|e| of_the_host(e)).count()
+        };
+        let mut after = Vec::new();
+        for _ in 0..4 {
+            says(&host, &mut s, ROOT, "error", Some(REFUSED_402)).await;
             pass(&host, &mut s, &mut seen).await;
+            after.push(written(&host));
         }
         assert_eq!(cards(&host).len(), 2, "a newer refusal");
+        assert_eq!(after, vec![after[0]; 4], "an event per repeat");
     }
 
     /// The card stays while its agent is only down, and goes once it is gone.

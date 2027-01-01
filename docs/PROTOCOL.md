@@ -3407,7 +3407,9 @@ slash and `!` commands, subagents, headless runs, what a host typed itself (note
 the coordinator in a chat with no pane, an adopted agent, and the words of a turn that was
 interrupted until the next turn ends.
 
-`StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`.
+`StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`, each masked
+as a typed prompt is (300 and 600 bytes at most; an address whose end would be masked is cut before
+it).
 `prompt` and `turn_end` mark a new episode: they clear the stored signal instead of storing
 one. `compacted` stores nothing and clears only a stored `compacting`. An unknown hook event writes nothing.
 
