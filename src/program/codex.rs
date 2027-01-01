@@ -12,7 +12,7 @@ use super::account::{Account, Endpoint, Gate, Quota, QuotaFile, Sessions, ts};
 use super::screen::{
     Blocking, Lines, ProgramScreen, Screen, StateReader, USUAL, bottom, draft, prompt_glyph_shows,
 };
-use super::start::{At, BeforeBrief, Coordinator, Old, SessionFile, Setup, Start, kept};
+use super::start::{At, BeforeBrief, Coordinator, Guard, Old, SessionFile, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
@@ -63,7 +63,8 @@ pub(super) const CODEX: Program = Program {
         resume: Some(resume),
         resume_word: "resume",
         command_env: None,
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::ByPath(&["--", RIGHTS]),
+        guard: Guard::OnStart(Some(guard::start)),
         strongest: &[],
         t3code: Some("codex"),
     },
@@ -122,6 +123,16 @@ fn model_words(id: &str) -> Option<String> {
         })
     })
 }
+
+/// The coordinator's first message. By its default rights codex keeps its commands from herdr and
+/// the hub, and sits there without the role (seen with 0.161.0).
+const RIGHTS: &str = "{prompt} If your sandbox keeps `agent-fleet` commands from running, or \
+    from reaching herdr or the hub, do not go on: tell the person that the coordinator needs full \
+    access in codex, best by a profile of its own (`args = [\"--sandbox\", \
+    \"danger-full-access\", \"--ask-for-approval\", \"never\"]`) started with `agent-fleet spawn \
+    --level root-coordinator --profile <name>`, else by `sandbox_mode = \"danger-full-access\"` and \
+    `approval_policy = \"never\"` in codex's `config.toml`, which opens every codex they start. \
+    {opening}";
 
 /// Its box has no rule around it: it ends at the first blank line.
 fn typed(ansi: &str) -> Option<String> {

@@ -156,6 +156,8 @@ export function PaneTerm({agent, life, token, remote, split, about, below, isPho
   const [link, setLink] = useState<Link>({state: 'connecting'});
   const [refused, setRefused] = useState<string | null>(null);
   const [history, setHistory] = useState<string | null>(null);
+  // Said with a history: the multiplexer keeps nothing of the program above its screen (#3253).
+  const [noneAbove, setNoneAbove] = useState(false);
   // The hub takes a composed message.
   const [composes, setComposes] = useState(false);
   // What a phone's person chose; before that, Read where there is a composer to type into.
@@ -475,6 +477,7 @@ export function PaneTerm({agent, life, token, remote, split, about, below, isPho
           if (reading.current.isRead && view.querySelector('[data-read]') && view.scrollHeight - view.scrollTop - view.clientHeight > 8) return setNew(true);
           setNew(false);
           setHistory(message.text);
+          setNoneAbove(message.noneAbove);
         }
         else if (message.type === 'fit') setFitted(message.on);
         else if (message.type === 'machine') {
@@ -712,6 +715,12 @@ export function PaneTerm({agent, life, token, remote, split, about, below, isPho
           }}
           onLive={() => jump.current()}
         />
+      )}
+      {isShowingHistory && noneAbove && (
+        <Text type="supporting" role="status" data-none-above="">
+          {/* Read stays open, and a young pane has nothing above either: there, one line. */}
+          Nothing is kept above this screen.{!isRead && ' A program that draws the whole screen itself, as Claude Code’s fullscreen renderer does, keeps its earlier text to itself.'}
+        </Text>
       )}
       {files.some(f => f.phase !== 'failed') && <Tiles files={files.filter(f => f.phase !== 'failed')} onRemove={discard} />}
       {isHeld && (

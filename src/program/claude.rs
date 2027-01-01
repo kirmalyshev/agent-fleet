@@ -6,7 +6,7 @@ use super::screen::{
     Blocking, Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open,
     draft,
 };
-use super::start::{At, BeforeBrief, Coordinator, Old, SessionFile, Setup, Start, kept};
+use super::start::{At, BeforeBrief, Coordinator, Guard, Old, SessionFile, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, SignIn, TokenLog};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
@@ -60,6 +60,7 @@ pub(super) const CLAUDE: Program = Program {
         resume_word: "--resume",
         command_env: Some("CLAUDE_ENV_FILE"),
         coordinator: Coordinator::PromptFile,
+        guard: Guard::OnStart(None),
         strongest: &["fable", "opus", "sonnet", "haiku"],
         t3code: Some("claudeAgent"),
     },

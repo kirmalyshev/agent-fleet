@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use super::{Host, roots, silent};
 use crate::event::{AskRaised, AskWithdrawn, COORDINATOR, Known};
 use crate::mux::Mux;
-use crate::program::start::Coordinator;
 use crate::rotate::{self, Rotation, Vacancy};
 use crate::seat::{MayStart, may_start_coordinator};
 
@@ -245,7 +244,7 @@ impl Host {
             let root = s.root_coordinator_holder();
             let can = |kind: &str| {
                 let p = crate::program::Program::of(kind);
-                p.is_some_and(|p| !matches!(p.start.coordinator, Coordinator::No))
+                p.is_some_and(|p| p.start.coordinator.before_the_rule())
             };
             let kind = match vacancy {
                 None if can(&seen.kind) => seen.kind.as_str(),

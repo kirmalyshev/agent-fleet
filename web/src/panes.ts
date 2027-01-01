@@ -122,7 +122,7 @@ export const paneUrl = (page: {protocol: string; host: string}, agent: string, l
 /** One socket's state. */
 export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why: string; isFinal?: boolean} | {state: 'lost'};
 
-export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string; n?: number; blocked?: boolean; from?: number; fate?: string} | {type: 'answers'} | {type: 'composes'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string; isFinal?: boolean} | {type: 'machine'; why: string; isTyping: boolean} | {type: 'fit'; on: boolean} | {type: 'reads'} | {type: 'scrolled'; isBack: boolean} | {type: 'newline'; text: string}
+export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string; noneAbove: boolean} | {type: 'refused'; why: string; n?: number; blocked?: boolean; from?: number; fate?: string} | {type: 'answers'} | {type: 'composes'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string; isFinal?: boolean} | {type: 'machine'; why: string; isTyping: boolean} | {type: 'fit'; on: boolean} | {type: 'reads'} | {type: 'scrolled'; isBack: boolean} | {type: 'newline'; text: string}
   /** Another computer's clock, each second, on a view that types there: a key says the newest it had. */
   | {type: 'beat'; at: number}
   /** Of a page that gives its name (#2879). */
@@ -137,7 +137,7 @@ export function heard(text: string): Heard | null {
   if (m.type === 'probed' || m.type === 'typed' || m.type === 'last') return {type: m.type, n: m.n};
   if (m.type === 'newline') return {type: m.type, text: m.text};
   if (m.type === 'fit') return {type: 'fit', on: m.on};
-  if (m.type === 'history') return {type: 'history', text: m.text ?? ''};
+  if (m.type === 'history') return {type: 'history', text: m.text ?? '', noneAbove: m.none_above === true};
   if (m.type === 'beat') return typeof m.at === 'number' ? {type: m.type, at: m.at} : null;
   if (m.type === 'refused') return {type: m.type, why: m.reason, ...(m.n !== undefined && {n: m.n}), ...(m.blocked && {blocked: true}), ...(m.from !== undefined && {from: m.from}), ...(m.fate !== undefined && {fate: m.fate})};
   if (m.type === 'scrolled') return {type: m.type, isBack: m.back === true};
