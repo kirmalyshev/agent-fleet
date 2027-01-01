@@ -12,7 +12,7 @@ use super::account::{Account, Endpoint, Gate, Quota, QuotaFile, Sessions, ts};
 use super::screen::{
     Blocking, Lines, ProgramScreen, Screen, StateReader, USUAL, bottom, draft, prompt_glyph_shows,
 };
-use super::start::{At, BeforeBrief, Coordinator, Guard, Old, Setup, Start, kept};
+use super::start::{At, BeforeBrief, Coordinator, Guard, Old, SessionFile, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
@@ -47,6 +47,13 @@ pub(super) const CODEX: Program = Program {
         setup: Setup::Codex,
         home: Some(("CODEX_HOME", ".codex")),
         before_brief: BeforeBrief::NoBlockingScreen,
+        first_message: Some(&["--", "{line}"]),
+        session_file: Some(SessionFile {
+            env: "CODEX_HOME",
+            dot: ".codex",
+            folders: session_folders,
+            said: user_said,
+        }),
         args: Some(args),
         proof: Some(crate::program::start::Proof {
             env: &guard::ENV,
@@ -448,6 +455,26 @@ fn quota(host: &str, tail: &str) -> Option<AgentQuota> {
         }
     }
     None
+}
+
+/// `sessions/<year>/<month>/<day>`, by the local day: the start's, and today's after midnight.
+fn session_folders(root: &Path, _: &str, since: DateTime<Utc>) -> Vec<PathBuf> {
+    let day = |at: DateTime<Utc>| {
+        let day = at
+            .with_timezone(&chrono::Local)
+            .format("%Y/%m/%d")
+            .to_string();
+        root.join("sessions").join(day)
+    };
+    let mut days = vec![day(since), day(Utc::now())];
+    days.dedup();
+    days
+}
+
+fn user_said(entry: &serde_json::Value) -> Option<&serde_json::Value> {
+    let said = &entry["payload"];
+    (entry["type"] == "response_item" && said["type"] == "message" && said["role"] == "user")
+        .then(|| &said["content"])
 }
 
 #[cfg(test)]

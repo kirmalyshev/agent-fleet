@@ -176,6 +176,7 @@ installers goes there.
 | `src/scan_held.rs` | #2399: the worktrees that hold this host's scan time still, kept by its scan (`scan-held.json` in the data dir) and named by `doctor` there. |
 | `src/update_restart.rs`, `src/host/behind_restart.rs` | #1968: whether an agent that is behind would be restarted, and why not: idle and untyped an hour, the version installed 4 h, what `restart` itself refuses, one at a time. A dry line so far, in the host log and `doctor` (`restart-dry.json` in the data dir). |
 | `src/behind.rs` | Whether an agent's program runs an older version than the one installed for it (#1968): which paths tell a version is `Program::version_of`, the process's executable and `PATH` are asked of the platform, the agent is found by its herdr pane. The host's scan puts it on each `agent.usage`; `doctor` asks it for its own machine. |
+| `src/guards.rs` | Whether the guard of each claude running here can be found, asked by the host's scan and `doctor`. |
 | `src/state/ci.rs` | How long each repository's checks take, from the `ci` of its `pr.state`s, and whether they got slower (#2012): the last 10 heads against the 100 before, a baseline that stands while it is slow. `doctor` says it (`slow-ci`). |
 | `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
 | `src/store.rs` | The append-only SQLite log. |
@@ -184,6 +185,7 @@ installers goes there.
 | `src/host_start.rs` | How long a host's last start took and in which part, for `doctor` (#3019). |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/service_unit.rs` | The systemd user units of `setup --service`: their names and folder, and whether tmux's unit is on its way or down while its server does not answer. |
+| `src/scratch_files.rs` | What keeps an agent's scratch folder (#3235): the one rule for a `keep`. Reads only; std only, below its callers. |
 | `src/seat.rs` | The coordinator's seat (#2227): the data-dir file that says it sits in a T3 Code chat, the states of the move and their one table, and whether the fleet may start a coordinator itself. |
 | `src/ended/unproved.rs` | The data-dir list of earlier coordinators whose end is not proved (#2409): no second one is started while one may still run; `coordinator forget` is a person's way out. |
 | `src/seat_move.rs` | What the host does next with a coordinator's move, a pure function of the facts; the move's notes and its log. |
@@ -232,6 +234,7 @@ installers goes there.
 | `src/host/vacancy.rs` | #3163: while no coordinator runs, the look each minute whether one may start, and the start in a workspace of its own. |
 | `src/host/vacancy/card.rs` | #3163: the operator's one card while this host's coordinator is gone, in whatever way. |
 | `src/host/starts.rs` | The host's side of the start record: kept right on each scan, its session proved as soon as it is seen (#2215), and made for an agent already up that is proved the fleet's. |
+| `src/host/guards.rs` | The host's word about a claude whose guard is gone: one tell per lead, or a card. |
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
 | `src/host/tokens.rs` | The host's token counts loop (#1721): once a minute it reads what is new in this machine's claude transcripts and Codex rollout files and writes the `tokens.used` totals that changed. |
@@ -298,6 +301,7 @@ installers goes there.
 | `src/work_ended.rs` | What ends the work of an agent for the cleanup and its lead's `retire`: a task, its own merged PR, or a task that is another's now |
 | `src/release_wait.rs` | #3185: whether an agent may go while its own pull request stays open, as far as the state shows it, and which open tasks link a pull request. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
+| `src/ci_mark.rs` | #1563: fixed marks beside the moving one of `ci_time`, from a repository's `.agent-fleet/ci.toml` (a file of its own: an older binary would refuse a new key of `fleet.toml`). The coordinator tick times a PR's checks and jobs of the default branch against them and reads the Rust cache's warning; each is told once to who is up (lead of CI, the named one, the repository's lead, the last named), again only after it was back under. What was told is kept in `ci-mark.json` of that host. |
 | `src/ci_time.rs` | #2012: the coordinator tick reads how long each all-green head's checks took into its `pr.state`, with the required names kept a day in `ci-required.json`, and owes the CI lead the tell when they got slower. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
 | `src/stuck.rs` | Why a stuck agent is stuck, read off its screen (and, for agy and devin, off the program's own log: `agy_logs`, `devin_logs`), and the once-per-episode actions. The host's `stuck` pass (stall pushes and escalations, worn-out and lead handoffs) and its never-started pass `handoffs`. |
@@ -368,12 +372,14 @@ installers goes there.
 | `src/fleet_config/project.rs` | What a project's `fleet.toml` sets for the work in it: `[slow]` and `[chores]`. |
 | `src/brief.rs` | What a brief is made of: its template filled in, the issue it is about (`gh_issue`), and which task a spawn works on, by id and title. |
 | `src/spawn.rs` | The host's spawn executor (`serve`, one pass over the requests). |
-| `src/spawn/pane.rs` | Driving a spawn's pane: the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`). |
+| `src/spawn/pane.rs` | Driving a spawn's pane: the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`) or the wait for the turn of a first message that names it. |
+| `src/first_turn.rs` | Whether a session file holds the first message that named an agent's brief (#3290): where each program writes it is `Start::session_file`. |
 | `src/pane_shell.rs` | What is typed into a pane's shell and how it is known to have arrived: a line, ctrl-c and the proof after it, whether a started program is there and whether the shell is bare before a key, the screen's last lines without a brief's. |
 | `src/pane_setup.rs` | The pane's shell set up before a program starts, at a spawn and a recovery: the readiness probe, confirmed lines, variables and key files, the link that makes a word start one checked file, the out-of-memory order. |
 | `src/rejects.rs` | The failed spawn answers a host process still owes: one state per request and its table of moves. |
 | `src/spawn/programs.rs` | Two steps of a spawn that a program may ask for in `src/program/<kind>.rs`: the wait for its input box, and a log file of its own. |
 | `src/lean.rs` | The lean start: the settings, hooks, MCP servers and flags an agent program starts with in place of the operator's own, and which folders claude trusts. |
+| `src/lean/guard.rs` | The `hook bash` entry of a claude the fleet starts: its line, the path in it, and whether the guard can be found, for a start, the host and `doctor`. |
 | `src/spawn/routing.rs` | Which profile and host a spawn takes: `decide`, the rule match, the host's load, disk, memory and quota limits, the target and name checks. |
 | `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |
 | `agents/coordinator.md` | The generic coordinator agent `init` installs. Public: no project, host or person names. |

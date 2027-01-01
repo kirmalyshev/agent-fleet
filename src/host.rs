@@ -39,6 +39,7 @@ mod failures;
 mod files;
 mod force;
 pub(crate) mod gate_green;
+mod guards;
 pub(crate) mod handover;
 mod late;
 pub(crate) mod orphans;
@@ -288,6 +289,8 @@ pub(crate) struct Host {
     force_said: Mutex<HashSet<(String, &'static str)>>,
     /// The agents a program was started for since the start records were last looked at.
     programs_started: Mutex<std::collections::BTreeSet<String>>,
+    /// The agents whose guard the last scan did not find.
+    guards_gone: Mutex<std::collections::BTreeSet<String>>,
     proofs: starts::Proofs,
     /// Guarded work a restart does not stop (a detached gate being followed, #1412).
     parked: Mutex<std::collections::BTreeSet<String>>,
@@ -796,6 +799,7 @@ impl Host {
             power: Mutex::default(),
             freeing: Mutex::default(),
             programs_started: Mutex::default(),
+            guards_gone: Mutex::default(),
             proofs: Default::default(),
             parked: Mutex::default(),
             typing: Default::default(),
@@ -1879,6 +1883,7 @@ impl Host {
             .scan_agents(&list, &panes, &procs, &before, gap, prev)
             .await;
         self.restart_dry(&procs).await;
+        self.watch_guards(&procs).await;
         // Hogs are judged by ownership, never command names: every descendant of a herdr pane
         // shell is an agent's work; a merge/build gate is the tree of the lock holder. An
         // `agent-fleet` process itself holds the merge gate lock, so its tree is owned too.

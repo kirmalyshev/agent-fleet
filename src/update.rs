@@ -1110,6 +1110,44 @@ async fn reports(new: &Path, head: &str) -> Result<()> {
             said.trim()
         );
     }
+    guards(new).await
+}
+
+/// The time a new build's guard has for one harmless call.
+const GUARD: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+/// Fails unless the guard of the build at `new` lets a harmless command pass: every agent asks it
+/// before each Bash, and one that fails refuses them all. It runs in an empty home and is told of
+/// no hub, token or pane, so nothing of it reaches the fleet.
+async fn guards(new: &Path) -> Result<()> {
+    use std::io::{Seek, Write};
+    let home = tempfile::tempdir().context("a folder for the build's guard")?;
+    let mut call = tempfile::tempfile().context("a call for the build's guard")?;
+    call.write_all(br#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#)?;
+    call.rewind()?;
+    let mut c = tokio::process::Command::new(new);
+    c.args(["hook", "bash"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .current_dir(home.path());
+    for key in [
+        "HOME",
+        "AGENT_FLEET_HOME",
+        "AGENT_FLEET_CONFIG_DIR",
+        "TMPDIR",
+    ] {
+        c.env(key, home.path());
+    }
+    let out = crate::kill::limited_fed(c, call.into(), GUARD)
+        .await
+        .context("the build's guard gave no answer; the old binary is kept")?;
+    if !out.status.success() {
+        bail!(
+            "the build's guard failed on `ls` ({}): {}; the old binary is kept",
+            out.status,
+            tail(&String::from_utf8_lossy(&out.stderr)).trim()
+        );
+    }
     Ok(())
 }
 
@@ -2937,18 +2975,20 @@ where
     Ok(())
 }
 
+/// Whether `p` is a program as the shell sees it: a file with an execute bit.
+pub(crate) fn runs(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// Every `agent-fleet` file on `path`, in PATH order, each once (a directory listed twice, or a
 /// link to a file already seen, is one).
 pub fn on_path(path: &std::ffi::OsStr) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     std::env::split_paths(path)
         .map(|d| d.join("agent-fleet"))
-        // As the shell sees it: a file without an execute bit is passed over.
-        .filter(|p| {
-            use std::os::unix::fs::PermissionsExt;
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .filter(|p| runs(p))
         .filter(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
         .collect()
 }
@@ -3657,6 +3697,56 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(left.len(), 2, "no build dir, no .prev: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_guard_fails_or_hangs_is_never_installed() {
+        for (guard, said) in [
+            ("echo boom >&2; exit 101", "boom"),
+            ("exit 2", "failed on `ls`"),
+            ("sleep 30", "gave no answer"),
+        ] {
+            let ok = builds(r#""$(git -C "$src" rev-parse HEAD)""#);
+            let asks = format!(
+                "echo 'if [ \"$1\" = hook ]; then {guard}; fi' >> \"$root/bin/agent-fleet\"\n"
+            );
+            let (_t, origin, clone, exe) = fixture_with(&format!("{ok}{asks}"));
+            newer(&origin);
+            let err = format!("{:#}", update(&clone, &exe, None).await.unwrap_err());
+            assert!(err.contains(said) && err.contains("is kept"), "{err}");
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        }
+    }
+
+    /// The guard of a build is asked about `ls`, and told of nothing that leads to the fleet.
+    #[tokio::test]
+    async fn a_builds_guard_is_asked_apart_from_the_fleet() {
+        let d = tempfile::tempdir().unwrap();
+        let (new, seen) = (d.path().join("new"), d.path().join("seen"));
+        let body = format!(
+            "#!/bin/sh\n{{ echo \"$*\"; cat; echo; env; }} > '{}'\n",
+            seen.display()
+        );
+        crate::write_script(&new, &body);
+        guards(&new).await.unwrap();
+        let seen = std::fs::read_to_string(&seen).unwrap();
+        assert!(
+            seen.starts_with("hook bash\n") && seen.contains("\"ls\""),
+            "{seen}"
+        );
+        for key in [
+            "AGENT_FLEET_HUB=",
+            "TOKEN",
+            "HERDR",
+            "TMUX",
+            "AGENT_FLEET_HOST=",
+        ] {
+            assert!(!seen.contains(key), "{key}: {seen}");
+        }
+        let home = seen
+            .lines()
+            .find_map(|l| l.strip_prefix("AGENT_FLEET_HOME="));
+        assert!(!Path::new(home.unwrap()).exists(), "it is gone after it");
     }
 
     #[tokio::test]

@@ -3995,6 +3995,7 @@ mod tests {
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         });
         let mut answer = event("host:h", ago(10), answer).re(&theirs.id);
         answer.actor.kind = ActorKind::Host;

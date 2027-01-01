@@ -100,7 +100,7 @@ echo '[]'
 GH
 root sh -c 'cat >/home/u/.local/bin/claude; chmod +x /home/u/.local/bin/claude' <<'CLAUDE'
 #!/bin/bash
-# On tmux the brief is typed. The coordinator takes its role at its first one and starts an agent.
+# The coordinator takes its role at its first brief and starts an agent.
 case "$*" in
   "auth status") echo '{"loggedIn": true}'; exit 0 ;;
   --version) echo "1.0.0 (stand-in)"; exit 0 ;;
@@ -112,14 +112,30 @@ first() {
   /usr/local/bin/agent-fleet spawn o/r --title "First agent"
 }
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
+# A first message may name the brief's file (#3290): as the real one, it reads that file and
+# keeps the line in its session file.
+briefed() {
+  case $1 in 'The file '*' is the brief the fleet gives you'*) ;; *) return 1 ;; esac
+  brief=${1#The file }; brief=${brief%% is the brief the fleet gives you*}
+  [ -r "$brief" ] || return 1
+  sessions=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | /usr/bin/tr -c 'A-Za-z0-9\n' '-')
+  /usr/bin/mkdir -p "$sessions" && printf '{"type":"user","timestamp":"%s","message":{"role":"user","content":"%s"}}\n' \
+    "$(/usr/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$sessions/stand-in.jsonl"
+}
+for message; do :; done
+turn() {
+  /usr/bin/clear; printf '%s\n' "$1" '✻ Working… (esc to interrupt)'; box
+  case " $args " in *" --name coordinator "*) first >>"$HOME/coordinator.log" 2>&1 & ;; esac
+  /usr/bin/sleep 2; /usr/bin/clear; printf '%s\n' "$1"; box
+}
+args=$*
 box
+briefed "$message" && turn "$message"
 while IFS= read -r line; do
   # The bash of a Mac (3.2) refuses a fraction: it would take a long prompt line by line.
   pause=0.2; [ "${BASH_VERSINFO[0]}" -ge 4 ] || pause=1
   while IFS= read -r -t "$pause" more; do line=$more; done
-  /usr/bin/clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box
-  case " $* " in *" --name coordinator "*) first >>"$HOME/coordinator.log" 2>&1 & ;; esac
-  /usr/bin/sleep 2; /usr/bin/clear; printf '%s\n' "$line"; box
+  turn "$line"
 done
 CLAUDE
 

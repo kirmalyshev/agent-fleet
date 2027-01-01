@@ -1214,6 +1214,10 @@ pub struct DecisionNoted {
     /// written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing: Option<bool>,
+    /// Whether `words` are the person's own words, not a summary of them (#2584); absent: not said.
+    /// Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<bool>,
 }
 
 /// The person strikes out the note `re` names. It is not deleted.
@@ -2743,6 +2747,10 @@ pub struct AskWithdrawn {
     /// written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing: Option<bool>,
+    /// Whether `answer` is the person's own words, not a summary of them (#2584); absent: not said.
+    /// Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<bool>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, saved at the press and not sent yet
@@ -3299,6 +3307,10 @@ pub struct SpawnResult {
     /// (`<branch>-2`, #1219). `None` otherwise, and on a failed answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The model the host started the agent with, as the start named it; of its profile, this
+    /// alone is told. Read now, written once the hub and every host read it (#3258).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// The host began the `spawn.requested` named by `re` and will run it. Written before the host
@@ -5476,6 +5488,27 @@ mod tests {
         let r: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
         assert!(r.mcp.is_empty());
         assert_eq!(serde_json::to_value(&r).unwrap(), old);
+    }
+
+    #[test]
+    fn a_note_and_an_answer_told_in_chat_read_quoted_and_keep_the_old_shape() {
+        fn reads<T>(old: serde_json::Value, quoted: fn(&T) -> Option<bool>)
+        where
+            T: Serialize + serde::de::DeserializeOwned,
+        {
+            let read: T = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(quoted(&read), None);
+            assert_eq!(serde_json::to_value(&read).unwrap(), old);
+            let mut new = old;
+            new["quoted"] = serde_json::json!(true);
+            let read: T = serde_json::from_value(new.clone()).unwrap();
+            assert_eq!(quoted(&read), Some(true));
+            assert_eq!(serde_json::to_value(&read).unwrap(), new);
+        }
+        let note = serde_json::json!({ "words": "w", "said": "chat" });
+        reads::<DecisionNoted>(note, |d| d.quoted);
+        let back = serde_json::json!({ "reason": "r", "answer": "a" });
+        reads::<AskWithdrawn>(back, |d| d.quoted);
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub(super) const PROGRAM: Program = Program {
         // `NoBlockingScreen` once `screen.blocking` names a screen; `InputBox` when its box is
         // told apart from every dialog.
         before_brief: BeforeBrief::Nothing,
+        first_message: None,
+        session_file: None,
         // Mostly the flag or the settings entry that trusts a fresh tree.
         args: None,
         proof: None,
@@ -201,6 +203,8 @@ fn the_template_answers_as_an_unknown_program_does() {
         setup,
         home,
         before_brief: before,
+        first_message,
+        session_file,
         args,
         proof,
         log_flag,
@@ -215,7 +219,8 @@ fn the_template_answers_as_an_unknown_program_does() {
     } = start;
     assert!(setup == setup_of(none) && before == before_brief(none));
     assert!(home.is_none() && args.is_none() && log_flag.is_none() && t3code.is_none());
-    assert!(command_env.is_none() && proof.is_none());
+    assert!(command_env.is_none() && proof.is_none() && first_message.is_none());
+    assert!(session_file.is_none());
     assert!(resume.is_none() && resume_args(none, "s", &[]).is_none());
     assert_eq!(resume_command(none, "s"), format!("{none} {resume_word} s"));
     assert!(matches!(coordinator, Coordinator::ByPath(_)) && matches!(guard, Guard::No));
