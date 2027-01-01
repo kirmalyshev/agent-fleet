@@ -14,7 +14,6 @@ pub(super) const PROPOSED: &str = "Proposed by agents";
 pub(super) struct Suggestion {
     /// Of the row.
     id: String,
-    name: String,
     pub(super) by: String,
     project: String,
     pub(super) text: String,
@@ -32,7 +31,6 @@ pub(super) fn suggestions(s: &State) -> Vec<Suggestion> {
     (shown.iter())
         .map(|(name, p)| Suggestion {
             id: format!("proposal {name}"),
-            name: (*name).clone(),
             by: p.by.clone(),
             project: p.project.clone(),
             text: p.text.clone(),
@@ -88,7 +86,7 @@ impl Suggestion {
         let line = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect();
         let lines: Vec<String> = lines.iter().map(line).collect();
         Output {
-            title: format!("{PROPOSED}: {}", self.name),
+            title: PROPOSED.into(),
             text: lines.join("\n"),
             then: None,
         }

@@ -1957,7 +1957,7 @@ async fn proposed_work_stands_last_and_is_not_counted() {
     keys(&mut app, &hub, "⏎").await;
     let shown = drawn(&app, &hub, 80, 24);
     for want in [
-        "Proposed by agents: idea-3",
+        "Proposed by agents",
         "Cache the pages at the edge",
         "Gain pages open sooner",
         "Cost two days",
