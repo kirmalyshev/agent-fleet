@@ -3150,7 +3150,7 @@ mod tests {
     #[tokio::test]
     async fn a_restart_is_a_start_and_is_recorded() {
         let args = settings_args();
-        let file = Path::new(&args[1]);
+        let file = Path::new(&args[3]);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, "{}").unwrap();
         let f = fx(|f| f.args = args.clone()).await;
