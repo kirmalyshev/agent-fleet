@@ -2472,6 +2472,20 @@ phone the pane opens as **Read**, the last 200 lines brought up to date about ev
 page is in sight; **Screen** is the exact terminal, and dragging up there reads back all 2000. An
 Orca pane has no read-back.
 
+**A pane with nothing to read back.** A program that draws on the terminal's alternate screen keeps
+its earlier text to itself, so the multiplexer holds only the screen and History cannot show more.
+Claude Code's [fullscreen renderer](https://code.claude.com/docs/en/fullscreen) draws so; its
+classic renderer does not. This holds for every pane, spawned, adopted or the coordinator's. History
+says that nothing is kept above the screen where the multiplexer tells: tmux says when a program is
+on the alternate screen, and History then leaves out the lines from before the program took it;
+herdr says only that no row is above, which is also so for a pane that has printed no more than a
+screen. Scroll such a program in its own terminal.
+
+Which renderer a Claude Code uses follows its own rules: its environment variables, its `tui`
+setting, and else when you first used it. A spawned claude and the coordinator do not read your user
+settings, so your `tui` setting there does not reach them; it reaches one you started yourself and
+then adopted.
+
 In the light theme the terminal is light: the colours programs send are rewritten for a light
 background, so that text meets WCAG AA contrast. The dark theme shows them as sent.
 

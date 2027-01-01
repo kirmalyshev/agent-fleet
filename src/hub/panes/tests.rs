@@ -32,6 +32,8 @@ struct Mux {
     calls: Vec<(String, Value)>,
     /// How far the pane is scrolled back, and whether `pane.scroll` is refused.
     scrolled: (u64, bool),
+    /// The rows herdr keeps above the screen; `None` says none of it, as an older herdr.
+    above: Option<u64>,
     /// How many calls of a method are acted on and get no answer.
     lost: BTreeMap<&'static str, u32>,
     /// This call is acted on, and herdr hangs from there for as long as it is named here.
@@ -118,7 +120,7 @@ async fn answer(conn: tokio::net::UnixStream, mux: Arc<Mutex<Mux>>) {
         match method.as_str() {
             // Asked with every check, so it is not among the writes a test counts.
             "pane.get" => {
-                json!({ "result": { "pane": { "terminal_id": mux.terminal, "scroll": { "offset_from_bottom": mux.scrolled.0 } } } })
+                json!({ "result": { "pane": { "terminal_id": mux.terminal, "scroll": { "offset_from_bottom": mux.scrolled.0, "max_offset_from_bottom": mux.above } } } })
             }
             // The look before a held key; a history is read with another source.
             "pane.read" if req["params"]["source"] == "visible" => {
@@ -257,6 +259,7 @@ esac
         ),
     );
     let mux = Arc::new(Mutex::new(Mux {
+        above: None,
         late: BTreeMap::new(),
         cols: 80,
         slow: Duration::ZERO,
@@ -911,6 +914,23 @@ async fn a_prompt_that_comes_up_during_the_paste_gets_no_enter() {
     .await;
     assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 2}));
     assert_eq!(rig.calls().len(), 3);
+}
+
+/// #3253: herdr keeps nothing above the screen of a program that draws on the alternate screen, so
+/// what is read back is the screen again. The page is told, to say why.
+#[tokio::test]
+async fn a_history_with_nothing_above_the_screen_says_so() {
+    let rig = rig().await;
+    let mut socket = rig.pane(LEAD).await;
+    for (above, told) in [
+        (Some(0), json!(true)),
+        (Some(40), Value::Null),
+        (None, Value::Null),
+    ] {
+        rig.mux.lock().unwrap().above = above;
+        say(&mut socket, json!({"type": "history"})).await;
+        assert_eq!(said(&mut socket).await["none_above"], told, "{above:?}");
+    }
 }
 
 /// A phone's Read asks for less than the whole history.

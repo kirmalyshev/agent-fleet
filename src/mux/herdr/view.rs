@@ -261,14 +261,21 @@ impl View {
         Ok(text.context("herdr gave no screen")?.into())
     }
 
-    pub(crate) async fn history(&self, lines: u32) -> Result<String, String> {
+    /// The last `lines`, and whether herdr keeps none above the screen: a program that draws on
+    /// the alternate screen leaves nothing there (#3253). Not told, as by an older herdr: false.
+    pub(crate) async fn history(&self, lines: u32) -> Result<(String, bool), String> {
         let params = json!({
             "pane_id": self.pane, "source": "recent", "lines": lines,
             "format": "ansi", "strip_ansi": false,
         });
-        match herdr_call(&self.mux, "pane.read", params).await {
-            Ok(v) => Ok(v["read"]["text"].as_str().unwrap_or_default().into()),
-            Err(_) => Err("herdr could not read the pane".into()),
-        }
+        let Ok(read) = herdr_call(&self.mux, "pane.read", params).await else {
+            return Err("herdr could not read the pane".into());
+        };
+        let text = read["read"]["text"].as_str().unwrap_or_default().into();
+        let params = json!({ "pane_id": self.pane });
+        let got = herdr_call(&self.mux, "pane.get", params).await;
+        let above = got.ok();
+        let above = above.and_then(|v| v["pane"]["scroll"]["max_offset_from_bottom"].as_u64());
+        Ok((text, above == Some(0)))
     }
 }

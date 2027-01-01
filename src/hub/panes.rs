@@ -743,7 +743,14 @@ impl Typist for Own {
     async fn take(&self, input: Input, beat: Option<u64>, held: &Held) -> Took {
         match input {
             Input::History { lines } => Took::Answer(match self.pane.target.history(lines).await {
-                Ok(text) => json!({ "type": "history", "text": text }).to_string(),
+                Ok((text, none_above)) => {
+                    let mut said = json!({ "type": "history", "text": text });
+                    // Said only when known, so the page says nothing of it else.
+                    if none_above {
+                        said["none_above"] = true.into();
+                    }
+                    said.to_string()
+                }
                 Err(why) => refused(&why),
             }),
             // Sizes are the pane's processes' owner's, not typing.

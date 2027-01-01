@@ -464,9 +464,16 @@ impl View {
             .await
     }
 
-    pub(crate) async fn history(&self, lines: u32) -> Result<String, String> {
+    /// The last `lines`, and whether none are the program's above the screen: on the alternate
+    /// screen tmux keeps nothing of it there (#3253), and what stands above is from before it, so
+    /// that is left out.
+    pub(crate) async fn history(&self, lines: u32) -> Result<(String, bool), String> {
         self.row().await?;
-        let from = format!("-{lines}");
+        let could_not = |_| "tmux could not read the pane".to_string();
+        let on = ["display-message", "-p", "-t", &self.pane, "#{alternate_on}"];
+        let alternate = self.tmux.run(&on).await.map_err(could_not)?.trim() == "1";
+        // `-S 0` is the screen's first row.
+        let from = format!("-{}", if alternate { 0 } else { lines });
         let args = [
             "-u",
             "capture-pane",
@@ -477,10 +484,8 @@ impl View {
             "-t",
             &self.pane,
         ];
-        match self.tmux.run(&args).await {
-            Ok(text) => Ok(text.trim_end_matches('\n').into()),
-            Err(_) => Err("tmux could not read the pane".into()),
-        }
+        let text = self.tmux.run(&args).await.map_err(could_not)?;
+        Ok((text.trim_end_matches('\n').into(), alternate))
     }
 }
 

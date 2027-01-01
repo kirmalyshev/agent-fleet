@@ -27,14 +27,14 @@ const frame = (cols: number, rows: number) => {
 /** Panes, on the coordinator, with one live pane of 223 × 30, whose size the buttons change as the hub does. A Fit gives it
  * fewer columns and more rows, where xterm shifts the screen. */
 async function live(page: Page) {
-  const pane = {said: [] as unknown[], send: (_: string) => {}, close: () => {}};
+  const pane = {said: [] as unknown[], send: (_: string) => {}, close: () => {}, noneAbove: false};
   await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
     pane.send = message => socket.send(message);
     pane.close = () => void socket.close();
     socket.onMessage(said => {
       const input = JSON.parse(String(said));
       pane.said.push(input);
-      if (input.type === 'history') socket.send(JSON.stringify({type: 'history', text: HISTORY}));
+      if (input.type === 'history') socket.send(JSON.stringify({type: 'history', text: HISTORY, ...(pane.noneAbove && {none_above: true})}));
       if (input.type !== 'fit' && input.type !== 'release') return;
       socket.send(JSON.stringify({type: 'fit', on: input.type === 'fit'}));
       socket.send(input.type === 'fit' ? frame(input.cols, input.rows) : frame(223, 30));
@@ -138,6 +138,21 @@ async function drag(page: Page, at: Locator, by: number) {
   await touch('touchEnd');
   await session.detach();
 }
+
+test('History of a pane that keeps nothing above its screen says so (#3253)', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    const said = page.getByText('Nothing is kept above this screen.');
+    await page.getByRole('button', {name: 'History'}).click();
+    await page.getByText('history line 200').waitFor();
+    assert.equal(await said.count(), 0);
+    await page.getByRole('button', {name: 'Jump to live'}).click();
+    pane.noneAbove = true;
+    await page.getByRole('button', {name: 'History'}).click();
+    await said.waitFor();
+    await page.getByRole('button', {name: 'Jump to live'}).click();
+    await said.waitFor({state: 'detached'});
+  }));
 
 test('on a phone a finger drag scrolls History', () =>
   hub.open('#tab=kanban&token=good', {...PHONE, viewport: {width: 390, height: 500}}, async page => {
