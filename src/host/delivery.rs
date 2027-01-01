@@ -1259,6 +1259,22 @@ impl Host {
         kind.is_some_and(|k| self.prompt_seen(to, k, rung, true, Some(bell)))
     }
 
+    /// Whether `agent`'s program (`kind`) reported a prompt since its start at `since`: a
+    /// spawn's own question about its first message. The program may stand as `?` there: the
+    /// hook asks the multiplexer what is in the pane, and it may not know that early (#3290). A
+    /// doorbell's proof (`prompt_seen`) takes the named program only.
+    pub(crate) fn reported_prompt(&self, agent: &str, kind: &str, since: DateTime<Utc>) -> bool {
+        self.view().is_ok_and(|v| {
+            // The whole log: a signal is spooled first, so a newer one can stand before an older.
+            v.events.iter().rev().any(|e| {
+                matches!(&e.body, Body::Known(Known::AgentSignal(d))
+                    if d.agent == agent && d.signal == "prompt"
+                        && (d.program == kind || d.program == "?"))
+                    && e.ts >= since
+            })
+        })
+    }
+
     /// After a ring at `rung`: whether `to`'s program (`kind`) reported the turn it started
     /// (`prompt`), waiting up to `PROMPT_WAIT`. Only an agent whose program has reported a
     /// `prompt` under that name before is asked — a pane's name outlives a program swapped in

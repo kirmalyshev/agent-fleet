@@ -18,6 +18,7 @@ import {type Board, type Given} from './board.ts';
 import {settling, type Item} from './inbox.ts';
 import {NEW_TASK, SETUP, answers, dismissTask, setCard, taskArrived, useAnswers, useKept} from './inboxStore.ts';
 import {ArrowRight} from 'lucide-react';
+import {ReportEnd} from './ReportEnd.tsx';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {taskSays} from './started.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
@@ -267,7 +268,7 @@ export function GiveTask({
 }
 
 /** The tasks handed in, from the board and from chats, last on the Inbox. */
-export function SentTasks({given, skew, hasHosts, under}: {given: NonNullable<Board['given']>; skew: number; hasHosts: boolean; /** What more stands under a sent text. */ under?: (given: Given) => ReactNode}) {
+export function SentTasks({given, token, skew, hasHosts, under}: {given: NonNullable<Board['given']>; token: string; skew: number; hasHosts: boolean; /** What more stands under a sent text. */ under?: (given: Given) => ReactNode}) {
   const mine = useAnswers()[NEW_TASK];
   // Cleared here: the line goes at the press. A reason: the hub did not take it, and it is back.
   const [cleared, setCleared] = useState<Readonly<Record<string, string | null>>>({});
@@ -302,6 +303,7 @@ export function SentTasks({given, skew, hasHosts, under}: {given: NonNullable<Bo
           skew={skew}
           hasHosts={hasHosts}
           onClear={(button, isKeys) => clear(line.id, button, isKeys)}
+          end={<ReportEnd given={line.id} card={line.card} says={given.says} token={token} skew={skew} />}
           under={line.given && under?.(line.given)}
         />
       ))}

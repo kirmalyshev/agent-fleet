@@ -1460,7 +1460,7 @@ fn says_refused(detail: &str) -> bool {
 
 /// Whether nobody above `id` would hear of its stop: no lead of the fleet tree that is not down
 /// and no root coordinator, `id` itself not counted (a tell would start its next turn).
-fn nobody_above(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+pub(crate) fn nobody_above(s: &State, id: &str, now: DateTime<Utc>) -> bool {
     use crate::presence::Life::{Down, Gone, Retired};
     crate::doctor::escalate(s, id)
         .filter(|l| s.in_tree(l))
