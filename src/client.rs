@@ -552,10 +552,20 @@ const SPOOL_LINES: [&str; 4] = [
     "spool.verdicts.jsonl",
 ];
 
+/// The folders of an instance's folder that hold its agents' notes: the context snapshots
+/// (`context_snapshot::context_file`), and the read cursors and turn marks of `signal`.
+const AGENT_NOTES: [&str; 2] = ["claude-context", "said"];
+
 /// Whether `dir` holds nothing but a spool with no line in it: what a CLI leaves in the folder of
 /// an instance that never was one, or is over (#2623). A line that waits, or was refused, means
 /// somebody wrote there for real; so does anything else, or a folder that cannot be listed.
 pub(crate) fn only_a_drained_spool(dir: &Path) -> bool {
+    drained_spool_and(dir, &[])
+}
+
+/// [`only_a_drained_spool`], but for the `folders` named: a file or a link of such a name is not
+/// one of them.
+fn drained_spool_and(dir: &Path, folders: &[&str]) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
@@ -565,14 +575,20 @@ pub(crate) fn only_a_drained_spool(dir: &Path) -> bool {
         let is = |names: &[&str]| names.iter().any(|n| name == *n);
         is(&SPOOL_LOCKS)
             || is(&SPOOL_LINES) && e.metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+            || is(folders) && e.file_type().is_ok_and(|t| t.is_dir())
     })
 }
 
-/// Removes `dir` if [`only_a_drained_spool`] holds it: under the spool's lock, and not while a
-/// replay runs. Whether it is gone.
-pub(crate) fn remove_drained_spool(dir: &Path) -> bool {
+/// Removes the folder of a released instance that holds nothing but a drained spool and its
+/// agents' notes (#1290): under the spool's lock, and not while a replay runs. No link is
+/// followed, `dir` included. Whether it is gone.
+pub(crate) fn remove_released_instance(dir: &Path) -> bool {
+    let may_go = || {
+        std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+            && drained_spool_and(dir, &AGENT_NOTES)
+    };
     // Asked first: the locks are not made in a folder that stays.
-    if !only_a_drained_spool(dir) {
+    if !may_go() {
         return false;
     }
     let held = crate::lock::lock_blocking(&dir.join(SPOOL_LOCKS[0]));
@@ -580,8 +596,11 @@ pub(crate) fn remove_drained_spool(dir: &Path) -> bool {
     let (Ok(_held), Ok(Some(_flusher))) = (held, flusher) else {
         return false;
     };
-    if !only_a_drained_spool(dir) {
+    if !may_go() {
         return false;
+    }
+    for name in AGENT_NOTES {
+        let _ = std::fs::remove_dir_all(dir.join(name));
     }
     for name in SPOOL_LINES.iter().chain(&SPOOL_LOCKS) {
         let _ = std::fs::remove_file(dir.join(name));
@@ -712,6 +731,30 @@ pub(crate) enum HubSays {
     Foreign,
     /// A hub that answers with an error, or a state this binary cannot read.
     Error(String),
+}
+
+/// The hub's words for a press it did not take.
+fn refused(status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
+    let message = body["error"].as_str().unwrap_or("").to_string();
+    Refused { status, message }.into()
+}
+
+/// One answer pressed on an Inbox card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Press {
+    /// Made once per press and sent again on a retry, so the hub takes it once.
+    pub id: String,
+    pub text: String,
+    pub approve: bool,
+    /// The card sent back (#2881): "the asker should have answered this".
+    pub avoidable: bool,
+}
+
+/// An answer the hub holds: what an Undo names, and how long it may still be taken back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    pub held: String,
+    pub left: Duration,
 }
 
 /// A non-success answer from the hub. On POST it is a verdict on the event (400, 403, 409, 413,
@@ -1636,27 +1679,75 @@ impl Client {
         Ok(state)
     }
 
-    /// Answers an Inbox ask as the board does (`POST /board/answer`, the shared token only).
-    /// Returns the `ask.answered` id.
-    pub async fn answer(&self, ask: &str, answer: &str, approve: bool) -> Result<String> {
+    /// Answers an Inbox ask as the board does (`POST /board/answer`, the shared token only): the
+    /// hub saves it and sends it after its Undo time. `None`: it is sent, by a hub that holds
+    /// none or because the answer in force already says this.
+    pub async fn answer(&self, ask: &str, press: &Press) -> Result<Option<Held>> {
+        let mut body = serde_json::json!({ "ask": ask, "answer": press.text,
+            "approve": press.approve, "hold": true, "press": press.id });
+        if press.avoidable {
+            body["avoidable"] = true.into();
+        }
+        let body = self.board_post("/board/answer", &body).await?;
+        let held = body["held"].as_str();
+        let time = |k: &str| {
+            body[k]
+                .as_str()?
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .ok()
+        };
+        // By the hub's clock alone.
+        let left = time("until")
+            .zip(time("now"))
+            .and_then(|(u, n)| (u - n).to_std().ok());
+        Ok(held.zip(left).map(|(held, left)| Held {
+            held: held.to_string(),
+            left,
+        }))
+    }
+
+    /// Takes back a held answer (`POST /board/undo`). Also `Ok` where no answer stands any
+    /// more, as when another device took it back: nothing of it was sent.
+    pub async fn undo(&self, ask: &str, held: &str) -> Result<()> {
+        let body = serde_json::json!({ "ask": ask, "held": held });
+        let (status, body) = self.board_reply("/board/undo", &body).await?;
+        // A proxy's 409 says nothing of the answer: only the hub's own null does.
+        let none_stands = status == reqwest::StatusCode::CONFLICT
+            && body.get("answer").is_some_and(Value::is_null);
+        match status.is_success() || none_stands {
+            true => Ok(()),
+            false => Err(refused(status, &body)),
+        }
+    }
+
+    async fn board_post(&self, path: &str, body: &Value) -> Result<Value> {
+        let (status, body) = self.board_reply(path, body).await?;
+        match status.is_success() {
+            true => Ok(body),
+            false => Err(refused(status, &body)),
+        }
+    }
+
+    async fn board_reply(&self, path: &str, body: &Value) -> Result<(reqwest::StatusCode, Value)> {
         let res = self
             .send(|hub| {
                 self.http
-                    .post(format!("{hub}/board/answer"))
+                    .post(format!("{hub}{path}"))
                     .timeout(Duration::from_secs(10))
-                    .json(&serde_json::json!({ "ask": ask, "answer": answer, "approve": approve }))
+                    .json(body)
             })
             .await?;
-        let status = res.status();
-        let body: Value = res.json().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(Refused {
-                status,
-                message: body["error"].as_str().unwrap_or("").to_string(),
-            }
-            .into());
-        }
-        Ok(body["id"].as_str().unwrap_or("").to_string())
+        Ok((res.status(), res.json().await.unwrap_or_default()))
+    }
+
+    /// Who the board's "Send it back" names on the card of `ask`. `None`: the board has no such
+    /// button there, as on every card of a hub older than the button.
+    pub async fn send_back(&self, ask: &str) -> Result<Option<String>> {
+        let limit = Duration::from_secs(10);
+        let board: Value = (self.get_within("/board", limit).await?).json().await?;
+        let cards = board["inbox"].as_array().into_iter().flatten();
+        let card = cards.into_iter().find(|c| c["id"] == ask);
+        Ok(card.and_then(|c| c["send_back"].as_str()).map(String::from))
     }
 
     pub async fn stats(&self, since_s: i64) -> Result<Value> {

@@ -48,6 +48,7 @@ pub(super) const DEVIN: Program = Program {
         log_flag: None,
         resume: None,
         resume_word: "--resume",
+        says_late: false,
         command_env: None,
         coordinator: Coordinator::USUAL,
         guard: Guard::ByHand,

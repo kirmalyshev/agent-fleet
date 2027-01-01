@@ -31,7 +31,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
 use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
-use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, State};
+use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, SENT_BACK, SENT_BACK_FOR, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -54,6 +54,7 @@ mod said;
 mod say;
 mod unread;
 mod wait;
+mod words;
 
 /// How many recent timings of a posted event the hub keeps for its percentiles.
 const TIMINGS: usize = 1000;
@@ -730,6 +731,7 @@ impl Hub {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
+        self.refuses_close(&e)?;
         self.refuses_mark(&e)?;
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
@@ -1137,13 +1139,11 @@ impl Hub {
             }
         };
         let coordinator = self.state.coordinator() == Some(writer);
-        // Line breaks and runs of spaces are not words.
-        let spaced = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match went_to {
             Some((to, said)) if coordinator || self.state.recipient(&to) == Some(writer) => {
                 // Not the line under them: a title is not what the person wrote there.
-                let said = spaced(say::words_of(&said));
-                if words.all(|w| said.contains(&spaced(w))) {
+                let said = say::words_of(&said);
+                if words.all(|w| words::stands_in(said, w)) {
                     return Ok(());
                 }
                 Err(Reject::Conflict(format!(
@@ -2321,13 +2321,6 @@ impl Hub {
 fn host_of(ask: &crate::state::Ask) -> Option<&str> {
     ask.by.strip_prefix("host:")
 }
-
-/// What "Send it back: the lead decides" answers (#2881); `web/src/inbox.ts` writes the same.
-const SENT_BACK: &str = "Decide this yourself";
-
-/// How the answer of a question passed on begins when its card is sent back: "Sent back: <name>
-/// decides". `web/src/inbox.ts` reads the same.
-const SENT_BACK_FOR: &str = "Sent back: ";
 
 /// The last part of an agent's id.
 fn short_name(agent: &str) -> &str {

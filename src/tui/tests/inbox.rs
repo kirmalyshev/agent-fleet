@@ -12,6 +12,16 @@ pub(super) struct Hub {
     pub(super) state: std::sync::Mutex<State>,
     pub(super) got: std::sync::Mutex<Vec<(String, String, bool)>>,
     pub(super) refuses: std::sync::Mutex<Option<anyhow::Error>>,
+    /// Each press as it arrived, and each Undo, by the held answer it named.
+    pub(super) presses: std::sync::Mutex<Vec<Press>>,
+    pub(super) undone: std::sync::Mutex<Vec<String>>,
+    /// How long it holds an answer; `None`: a hub that holds none.
+    pub(super) holds: std::sync::Mutex<Option<Duration>>,
+    /// The board's "Send it back"; `None`: a hub with no such button.
+    pub(super) offers: std::sync::Mutex<Option<String>>,
+    /// How often it was asked for the board, and whether it refuses that.
+    pub(super) asked: std::sync::Mutex<usize>,
+    pub(super) board_fails: std::sync::Mutex<bool>,
     /// The pages handed to a browser, and whether there is one and it takes them.
     pub(super) pages: std::sync::Mutex<Vec<String>>,
     pub(super) browser: std::sync::Mutex<Option<bool>>,
@@ -23,6 +33,12 @@ impl Hub {
             state: std::sync::Mutex::new(state),
             got: Default::default(),
             refuses: Default::default(),
+            presses: Default::default(),
+            undone: Default::default(),
+            holds: Default::default(),
+            offers: Default::default(),
+            asked: Default::default(),
+            board_fails: Default::default(),
             pages: Default::default(),
             browser: Default::default(),
         }]
@@ -46,15 +62,33 @@ impl Fleet for Hub {
     async fn tell(&self, _: &str, _: &str) -> Result<String> {
         unreachable!()
     }
-    async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String> {
+    async fn answer(&self, ask: &str, press: &Press) -> Result<Option<Held>> {
         self.got
             .lock()
             .unwrap()
-            .push((ask.into(), text.into(), approve));
+            .push((ask.into(), press.text.clone(), press.approve));
+        self.presses.lock().unwrap().push(press.clone());
         match self.refuses.lock().unwrap().take() {
             Some(e) => Err(e),
-            None => Ok("e1".into()),
+            None => Ok(self.holds.lock().unwrap().map(|left| Held {
+                held: "h1".into(),
+                left,
+            })),
         }
+    }
+    async fn undo(&self, _: &str, held: &str) -> Result<()> {
+        self.undone.lock().unwrap().push(held.into());
+        match self.refuses.lock().unwrap().take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    async fn send_back(&self, _: &str) -> Result<Option<String>> {
+        *self.asked.lock().unwrap() += 1;
+        if *self.board_fails.lock().unwrap() {
+            anyhow::bail!("refused");
+        }
+        Ok(self.offers.lock().unwrap().clone())
     }
     fn open_page(&self, address: &str) -> Option<mpsc::Receiver<bool>> {
         self.pages.lock().unwrap().push(address.into());
@@ -264,9 +298,17 @@ pub(super) async fn keys(app: &mut App, hub: &[Hub; 1], keys: &str) {
 
 /// Sends what is under way, as the main loop does between keys.
 pub(super) async fn send(app: &mut App, hub: &[Hub; 1]) {
-    let (ask, text, approves) = question::sending(app).expect("an answer under way");
-    let got = hub[0].answer(&ask, &text, approves).await;
-    question::answered(app, got);
+    let job = question::job(app).expect("a write under way");
+    let got = question::run(&hub[0], job).await;
+    question::done(app, got);
+}
+
+/// Asks the hub about the button, as the main loop does after a key.
+pub(super) async fn offer(app: &mut App, hub: &[Hub; 1]) {
+    if let Some(job) = question::to_offer(app) {
+        let got = question::run(&hub[0], job).await;
+        question::done(app, got);
+    }
 }
 
 pub(super) async fn started() -> (App, [Hub; 1]) {
@@ -307,12 +349,13 @@ async fn it_opens_on_what_waits_and_says_how_much() {
             "1  Yearly first · the saving is shown next to the price   recommended",
             "For: Visitors see what a plan costs in a year",
             "Enter open and answer",
-            "A approve",
             "? keys",
             "q quit",
         ] {
             assert!(shown.contains(want), "{w}x{h} lacks {want:?}\n{shown}");
         }
+        // The chosen question is no merge card.
+        assert!(!shown.contains("A approve"), "{shown}");
         assert!(
             !shown.contains("alarm") && !shown.contains("demo"),
             "{shown}"
@@ -380,7 +423,7 @@ async fn an_option_goes_out_in_three_presses_and_once() {
     assert!(drawn(&app, &hub, 80, 24).contains("Sending to prices-lead"));
     send(&mut app, &hub).await;
     keys(&mut app, &hub, "y1yyw").await;
-    assert!(question::sending(&app).is_none());
+    assert!(question::job(&app).is_none());
     assert!(drawn(&app, &hub, 80, 24).contains("Sent to prices-lead."));
     let sent = "Yearly first — the saving is shown next to the price";
     assert_eq!(hub[0].got(), [(sent.to_string(), false)]);
@@ -603,7 +646,9 @@ async fn only_what_is_typed_after_a_approves() {
     assert!(matches!(step(&app), At::Writing(_)), "nothing to ask back");
     keys(&mut app, &hub, "yes, go⏎").await;
     let shown = drawn(&app, &hub, 80, 24);
-    let want = "Approve, and tell prices-lead “yes, go”?   y approve   any other key do not send";
+    // Wrapped at 80 columns, and whole.
+    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    let want = "Approve the merge, and tell prices-lead “yes, go”? y approve any other key: no";
     assert!(shown.contains(want), "{shown}");
     keys(&mut app, &hub, "n").await;
     assert!(drawn(&app, &hub, 80, 24).contains("Approve: yes, go█"));
@@ -647,7 +692,11 @@ async fn words_are_only_ever_in_the_field_they_were_typed_for() {
             "Other — say what",
             "Something else — say what to change",
         ];
-        let two = [PLAN, BUTTON].map(|q| Known::AskRaised(ask(q, &options)));
+        let merge = |q| AskRaised {
+            rule: Some("merge approval".into()),
+            ..ask(q, &options)
+        };
+        let two = [PLAN, BUTTON].map(|q| Known::AskRaised(merge(q)));
         let events = two.map(|body| event("prices-lead", 5, body, None));
         Hub::new(State::fold(&events))
     };
@@ -728,11 +777,16 @@ async fn under_all_the_instance_is_named_where_an_answer_is_asked_back_and_sent(
             busy: vec![],
         })
         .into();
+    let merge = id_of(&app.state, MERGE);
+    assert!(app.choose(Tab::Inbox, &merge));
     keys(&mut app, &hub, "⏎Ayes").await;
     line(&app, "demo: Approve: yes█");
     keys(&mut app, &hub, "⏎").await;
-    line(&app, "demo: Approve, and tell prices-lead “yes”?");
-    keys(&mut app, &hub, "n⎋1").await;
+    line(&app, "demo: Approve the merge, and tell prices-lead “yes”?");
+    keys(&mut app, &hub, "n⎋⎋").await;
+    let plan = id_of(&app.state, PLAN);
+    assert!(app.choose(Tab::Inbox, &plan));
+    keys(&mut app, &hub, "⏎1").await;
     line(&app, "demo: Send “Yearly first” to prices-lead?");
     keys(&mut app, &hub, "y").await;
     line(&app, "demo: Sending to prices-lead …");
@@ -783,7 +837,10 @@ async fn options_with_one_label_are_asked_back_whole_and_line_ends_are_spaces() 
     }
     // What goes out is the option as the asker wrote it.
     keys(&mut app, &hub, "2y").await;
-    let (_, sent, _) = question::sending(&app).unwrap();
+    let Some(question::Job::Answer(_, press)) = question::job(&app) else {
+        panic!("an answer under way");
+    };
+    let sent = press.text;
     assert_eq!(sent, "Yes — merge\nB");
 }
 
@@ -802,7 +859,7 @@ async fn y_sends_only_what_can_be_read() {
                 let whole = format!("Send“{said}”toprices-lead?ysend").replace(' ', "");
                 let read = flat.contains(&whole);
                 keys(&mut app, &hub, "y").await;
-                let goes = question::sending(&app).is_some();
+                let goes = question::job(&app).is_some();
                 assert_eq!(goes, read, "{w}x{h}\n{shown}");
                 if goes {
                     some += 1
@@ -820,7 +877,7 @@ async fn y_sends_only_what_can_be_read() {
         keys(&mut app, &hub, &format!("⏎{typed}")).await;
         drawn(&app, &hub, 80, 24);
         keys(&mut app, &hub, "y").await;
-        assert!(question::sending(&app).is_some());
+        assert!(question::job(&app).is_some());
     }
 }
 
@@ -995,7 +1052,7 @@ async fn an_answer_given_or_a_question_taken_back_meanwhile_stops_the_send() {
         let shown = drawn(&app, &hub, 80, 24);
         assert!(shown.contains(PLAN), "the same question stays\n{shown}");
         keys(&mut app, &hub, "y").await;
-        assert!(question::sending(&app).is_none(), "{want}");
+        assert!(question::job(&app).is_none(), "{want}");
         let shown = drawn(&app, &hub, 80, 24);
         assert!(shown.contains(want), "{want}\n{shown}");
         assert!(hub[0].got().is_empty());
@@ -1071,7 +1128,7 @@ async fn nothing_opens_over_a_question() {
     finished(&mut app, done);
     assert!(matches!(app.mode, Mode::Normal) && app.jobs.is_empty());
     keys(&mut app, &hub, "y").await;
-    assert!(app.jobs.is_empty() && question::sending(&app).is_some());
+    assert!(app.jobs.is_empty() && question::job(&app).is_some());
 }
 
 #[tokio::test]
@@ -1102,6 +1159,10 @@ fn the_steps_of_an_answer() {
         (app, a)
     };
     drop(app);
+    let undo = question::Undo {
+        held: "h1".into(),
+        until: Instant::now(),
+    };
     let moves = || {
         [
             Move::Pick(a.clone()),
@@ -1109,27 +1170,25 @@ fn the_steps_of_an_answer() {
             Move::Say(a.clone()),
             Move::Yes,
             Move::No,
-            Move::Sent,
+            Move::Sent(None),
             Move::Failed,
+            Move::Undo,
+            Move::Undone,
+            Move::Late,
         ]
     };
     for (from, takes) in [
-        (At::Reading, [true, true, false, false, false, false, false]),
-        (
-            At::Writing(question::For::Own),
-            [false, false, true, false, true, false, false],
-        ),
-        (
-            At::Asking(a.clone()),
-            [false, false, false, true, true, false, false],
-        ),
-        (
-            At::Sending(a.clone()),
-            [false, false, false, false, false, true, true],
-        ),
-        (At::Sent(a.clone()), [false; 7]),
+        (At::Reading, &[0, 1][..]),
+        (At::Writing(question::For::Own), &[2, 4]),
+        (At::Asking(a.clone()), &[3, 4]),
+        (At::Sending(a.clone()), &[5, 6]),
+        (At::Sent(a.clone(), None), &[]),
+        (At::Sent(a.clone(), Some(undo.clone())), &[7]),
+        (At::Undoing(a.clone(), undo.clone()), &[6, 8, 9]),
     ] {
-        let taken = moves().map(|m| from.next(m).is_some());
+        let taken: Vec<usize> = (moves().map(|m| from.next(m).is_some()).iter().enumerate())
+            .filter_map(|(at, yes)| yes.then_some(at))
+            .collect();
         assert_eq!(taken, takes, "{from:?}");
     }
 }
@@ -1661,4 +1720,355 @@ async fn a_process_the_fleet_only_reports_is_a_persons_to_end() {
         let why = format!("The fleet may not stop it. A person can, on {on}: kill 42");
         assert_eq!(app.fresh_note(), Some(&*why));
     }
+}
+
+/// `b` is there only where the hub's board has the button, and sends what that button sends.
+#[tokio::test]
+async fn b_sends_a_card_back_only_where_the_board_has_the_button() {
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "⏎").await;
+    // A hub older than the button names nobody.
+    offer(&mut app, &hub).await;
+    for size in SIZES {
+        let shown = drawn(&app, &hub, size.0, size.1);
+        assert!(!shown.contains("Send it back"), "{shown}");
+    }
+    keys(&mut app, &hub, "b").await;
+    assert_eq!(*step(&app), At::Reading);
+
+    *hub[0].offers.lock().unwrap() = Some(agent("prices-lead"));
+    keys(&mut app, &hub, "⎋⏎").await;
+    offer(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(
+        shown.contains("  b  Send it back: prices-lead decides"),
+        "{shown}"
+    );
+    keys(&mut app, &hub, "b").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    let asked = "Send it back: prices-lead decides?   y send   any other key do not send";
+    assert!(shown.contains(asked), "{shown}");
+    assert!(hub[0].got().is_empty(), "nothing goes before y");
+    keys(&mut app, &hub, "y").await;
+    send(&mut app, &hub).await;
+    let press = hub[0].presses.lock().unwrap()[0].clone();
+    assert_eq!(
+        (press.text.as_str(), press.approve, press.avoidable),
+        ("Decide this yourself", false, true)
+    );
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Sent back: prices-lead decides"), "{shown}");
+}
+
+#[tokio::test]
+async fn words_typed_go_with_a_card_sent_back() {
+    let (mut app, hub) = started().await;
+    *hub[0].offers.lock().unwrap() = Some(agent("prices-lead"));
+    keys(&mut app, &hub, "⏎").await;
+    offer(&mut app, &hub).await;
+    keys(&mut app, &hub, "wkeep it cheap⎋b").await;
+    let shown = drawn(&app, &hub, 120, 40);
+    let asked = "Send it back: prices-lead decides, with “keep it cheap”?";
+    assert!(shown.contains(asked), "{shown}");
+    keys(&mut app, &hub, "y").await;
+    send(&mut app, &hub).await;
+    assert_eq!(
+        hub[0].got(),
+        [("Decide this yourself — keep it cheap".to_string(), false)]
+    );
+}
+
+/// A merge card has no such button, so the hub is not even asked for one.
+#[tokio::test]
+async fn a_merge_card_has_no_send_back() {
+    let (mut app, hub) = started().await;
+    *hub[0].offers.lock().unwrap() = Some(agent("prices-lead"));
+    let merge = id_of(&app.state, MERGE);
+    assert!(app.choose(Tab::Inbox, &merge));
+    keys(&mut app, &hub, "⏎").await;
+    assert!(question::to_offer(&mut app).is_none());
+    keys(&mut app, &hub, "b").await;
+    assert_eq!(*step(&app), At::Reading);
+}
+
+#[tokio::test]
+async fn a_card_that_was_sent_back_says_so() {
+    let mut log = events();
+    let ask = id_of(&State::fold(&log), PLAN);
+    let mut back = event(
+        "prices-lead",
+        1,
+        Known::AskAnswered(AskAnswered {
+            answer: "Decide this yourself".into(),
+            approve: false,
+            approves: None,
+            msg: "m1".into(),
+            rule: None,
+            why: None,
+            avoidable: Some(true),
+        }),
+        None,
+    );
+    back.re = Some(ask.clone());
+    // Only the board writes as the person.
+    back.actor = Actor {
+        kind: ActorKind::Human,
+        id: crate::event::BOARD_ACTOR.into(),
+    };
+    log.push(back);
+    let hub = Hub::new(with_agents(State::fold(&log)));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    assert!(app.choose(Tab::Inbox, &ask));
+    keys(&mut app, &hub, "⏎").await;
+    for size in SIZES {
+        let shown = drawn(&app, &hub, size.0, size.1);
+        assert!(shown.contains("Sent back: prices-lead decides"), "{shown}");
+        assert!(!shown.contains("Decide this yourself"), "{shown}");
+    }
+}
+
+/// An answer the hub holds can be taken back; the same words pressed again are a new press.
+#[tokio::test]
+async fn u_takes_back_an_answer_the_hub_holds() {
+    let (mut app, hub) = started().await;
+    *hub[0].holds.lock().unwrap() = Some(Duration::from_secs(60));
+    keys(&mut app, &hub, "⏎1y").await;
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Sent.   u undo"), "{shown}");
+
+    // The Undo that does not arrive leaves the key.
+    *hub[0].refuses.lock().unwrap() = Some(away().await);
+    keys(&mut app, &hub, "u").await;
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 120, 40);
+    assert!(shown.contains("Undo not confirmed"), "{shown}");
+    assert!(shown.contains("u undo"), "{shown}");
+
+    keys(&mut app, &hub, "u").await;
+    assert!(drawn(&app, &hub, 80, 24).contains("Taking it back"));
+    send(&mut app, &hub).await;
+    assert_eq!(*step(&app), At::Reading);
+    assert_eq!(*hub[0].undone.lock().unwrap(), ["h1", "h1"]);
+    assert!(drawn(&app, &hub, 80, 24).contains("Taken back: nothing was sent."));
+    keys(&mut app, &hub, "1y").await;
+    send(&mut app, &hub).await;
+    let presses = hub[0].presses.lock().unwrap();
+    assert_ne!(presses[0].id, presses[1].id);
+}
+
+#[tokio::test]
+async fn an_undo_that_came_too_late_says_what_went() {
+    let (mut app, hub) = started().await;
+    *hub[0].holds.lock().unwrap() = Some(Duration::from_secs(60));
+    keys(&mut app, &hub, "⏎1y").await;
+    send(&mut app, &hub).await;
+    *hub[0].refuses.lock().unwrap() = Some(
+        crate::client::Refused {
+            status: reqwest::StatusCode::CONFLICT,
+            message: "too late to undo".into(),
+        }
+        .into(),
+    );
+    keys(&mut app, &hub, "u").await;
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 120, 40);
+    let late = "Undo came too late: “Yearly first” was already sent.";
+    assert!(shown.contains(late), "{shown}");
+    assert!(!shown.contains("u undo"), "{shown}");
+}
+
+#[tokio::test]
+async fn an_answer_whose_time_is_over_offers_no_undo() {
+    let (mut app, hub) = started().await;
+    *hub[0].holds.lock().unwrap() = Some(Duration::ZERO);
+    keys(&mut app, &hub, "⏎1y").await;
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Sent to prices-lead."), "{shown}");
+    assert!(!shown.contains("u undo"), "{shown}");
+    keys(&mut app, &hub, "u").await;
+    assert!(question::job(&app).is_none());
+}
+
+/// The same words after a lost reply are the same press: the hub takes it once.
+#[tokio::test]
+async fn a_lost_reply_is_sent_again_as_the_same_press() {
+    let (mut app, hub) = started().await;
+    *hub[0].refuses.lock().unwrap() = Some(anyhow::Error::new(crate::client::Refused {
+        status: reqwest::StatusCode::BAD_GATEWAY,
+        message: String::new(),
+    }));
+    keys(&mut app, &hub, "⏎1y").await;
+    send(&mut app, &hub).await;
+    keys(&mut app, &hub, "1y").await;
+    send(&mut app, &hub).await;
+    let presses = hub[0].presses.lock().unwrap();
+    assert_eq!(presses[0].id, presses[1].id);
+}
+
+/// `A` is left only on a merge card that marks no yes: nothing else can approve that one.
+#[tokio::test]
+async fn a_stands_only_on_a_merge_card_without_a_marked_yes() {
+    let (mut app, hub) = started().await;
+    keys(&mut app, &hub, "A").await;
+    assert!(app.open.is_none(), "the plan is no merge card");
+    keys(&mut app, &hub, "⏎A").await;
+    assert_eq!(*step(&app), At::Reading);
+    assert!(!drawn(&app, &hub, 80, 24).contains("A approve"));
+    keys(&mut app, &hub, "⎋").await;
+    let merge = id_of(&app.state, MERGE);
+    assert!(app.choose(Tab::Inbox, &merge));
+    assert!(drawn(&app, &hub, 80, 24).contains("A approve"));
+}
+
+/// The newest three proposals stand last in the Inbox and are not counted.
+#[tokio::test]
+async fn proposed_work_stands_last_and_is_not_counted() {
+    let mut log = events();
+    for (n, text) in [
+        "Oldest idea",
+        "Older idea",
+        "Newer idea",
+        "Cache the pages at the edge",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let made = crate::event::ProposalMade {
+            proposal: format!("idea-{n}"),
+            project: "shop".into(),
+            text: (*text).into(),
+            gain: Some("pages open sooner".into()),
+            cost: Some("two days".into()),
+        };
+        let at = 100 - n as i64;
+        log.push(event("prices-lead", at, Known::ProposalMade(made), None));
+    }
+    let hub = Hub::new(with_agents(State::fold(&log)));
+    let mut app = App::new();
+    refresh(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 120, 40);
+    assert!(shown.contains(" 1 Inbox 4 "), "{shown}");
+    assert!(shown.contains("4 wait for you"), "{shown}");
+    assert!(shown.contains("Proposed by agents"), "{shown}");
+    assert!(!shown.contains("Oldest idea"), "{shown}");
+    let last = app.ids(Tab::Inbox).pop().unwrap();
+    assert_eq!(last, "proposal idea-1");
+    assert!(app.choose(Tab::Inbox, "proposal idea-3"));
+    for size in SIZES {
+        let shown = drawn(&app, &hub, size.0, size.1);
+        for want in ["Enter read", "o on the board", "p its pane"] {
+            assert!(shown.contains(want), "{want}\n{shown}");
+        }
+    }
+    keys(&mut app, &hub, "⏎").await;
+    let shown = drawn(&app, &hub, 80, 24);
+    for want in [
+        "Proposed by agents",
+        "Cache the pages at the edge",
+        "Gain pages open sooner",
+        "Cost two days",
+        "1 more in shop",
+    ] {
+        assert!(shown.contains(want), "{want}\n{shown}");
+    }
+    keys(&mut app, &hub, "⎋gA").await;
+    assert!(app.open.is_none() && app.tab == Tab::Inbox);
+    assert!(hub[0].got().is_empty());
+}
+
+/// A hub that refuses the board at once is not asked for it at every turn of the loop.
+#[tokio::test]
+async fn a_board_that_fails_is_asked_again_only_at_the_next_refresh() {
+    let (mut app, hub) = started().await;
+    *hub[0].board_fails.lock().unwrap() = true;
+    keys(&mut app, &hub, "⏎").await;
+    let turns = |app: &App| {
+        let o = app.open.as_ref().unwrap();
+        o.ask_again
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    };
+    for _ in 0..50 {
+        offer(&mut app, &hub).await;
+    }
+    assert_eq!(*hub[0].asked.lock().unwrap(), 1);
+    let wait = turns(&app).expect("asked again later");
+    assert!(wait > REFRESH / 2 && wait <= REFRESH, "{wait:?}");
+    // The wait is over.
+    app.open.as_mut().unwrap().ask_again = Some(Instant::now());
+    *hub[0].board_fails.lock().unwrap() = false;
+    *hub[0].offers.lock().unwrap() = Some(agent("prices-lead"));
+    for _ in 0..50 {
+        offer(&mut app, &hub).await;
+    }
+    assert_eq!(*hub[0].asked.lock().unwrap(), 2);
+    assert!(drawn(&app, &hub, 80, 24).contains("Send it back"));
+}
+
+/// A typed answer taken back is in its field again, and it says that nothing was sent; the next
+/// press says nothing of it.
+#[tokio::test]
+async fn a_typed_answer_taken_back_says_so_over_its_field() {
+    let (mut app, hub) = started().await;
+    *hub[0].holds.lock().unwrap() = Some(Duration::from_secs(60));
+    keys(&mut app, &hub, "⏎wlater⏎y").await;
+    send(&mut app, &hub).await;
+    keys(&mut app, &hub, "u").await;
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Taken back: nothing was sent."), "{shown}");
+    assert!(shown.contains("Your words: later█"), "{shown}");
+    keys(&mut app, &hub, "⏎y").await;
+    send(&mut app, &hub).await;
+    let shown = drawn(&app, &hub, 80, 24);
+    assert!(shown.contains("Sent.   u undo"), "{shown}");
+    assert!(!shown.contains("Taken back"), "{shown}");
+}
+
+/// An answer held from before is taken back while a new one goes out: the late reply moves
+/// nothing of the new one, whatever it says.
+#[tokio::test]
+async fn the_reply_of_an_older_undo_leaves_the_answer_on_its_way_alone() {
+    for fails in [false, true] {
+        let mut log = events();
+        let ask = id_of(&State::fold(&log), PLAN);
+        let until = Utc::now() + chrono::Duration::seconds(60);
+        let held = serde_json::json!({"answer": "Yearly first", "approve": false,
+            "press": "p1", "until": until});
+        let held = Known::AnswerHeld(serde_json::from_value::<AnswerHeld>(held).unwrap());
+        let mut held = event("prices-lead", 0, held, None);
+        held.re = Some(ask.clone());
+        held.actor = Actor {
+            kind: ActorKind::Human,
+            id: crate::event::BOARD_ACTOR.into(),
+        };
+        log.push(held);
+        let hub = Hub::new(with_agents(State::fold(&log)));
+        let mut app = App::new();
+        refresh(&mut app, &hub).await;
+        assert!(app.choose(Tab::Inbox, &ask));
+        keys(&mut app, &hub, "⏎u").await;
+        let undo = question::job(&app).expect("an Undo under way");
+        // The fleet reads as open before the reply is back, and the next answer is pressed.
+        *hub[0].state.lock().unwrap() = with_agents(State::fold(&events_of(&log, &ask)));
+        refresh(&mut app, &hub).await;
+        keys(&mut app, &hub, "1y").await;
+        assert!(matches!(step(&app), At::Sending(_)), "{:?}", step(&app));
+        if fails {
+            *hub[0].refuses.lock().unwrap() = Some(away().await);
+        }
+        let got = question::run(&hub[0], undo).await;
+        question::done(&mut app, got);
+        assert!(matches!(step(&app), At::Sending(_)), "{:?}", step(&app));
+        send(&mut app, &hub).await;
+        assert!(matches!(step(&app), At::Sent(..)), "{:?}", step(&app));
+    }
+}
+
+/// The log as it was before the held answer on `ask`.
+fn events_of(log: &[Event], ask: &str) -> Vec<Event> {
+    let before = log.iter().filter(|e| e.re.as_deref() != Some(ask));
+    before.cloned().collect()
 }
