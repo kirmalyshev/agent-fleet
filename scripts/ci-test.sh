@@ -49,7 +49,9 @@ tests=$!
 tail -n +1 -f --pid="$tests" "$log" | tee "$shown"
 wait "$tests" || failed=1
 # `tail` can end with its process gone and the last line unread (#1563): what it did not show.
-tail -n +"$(($(wc -l <"$shown") + 1))" "$log"
+tail -c +"$(($(wc -c <"$shown") + 1))" "$log"
+# A run killed in the middle of a line: what is said next starts its own.
+[ -z "$(tail -c 1 "$log")" ] || echo
 if [ -n "$(ls -A "$left")" ]; then
     level=error
     if [ "${GITHUB_EVENT_NAME:-}" = push ]; then level=warning; fi
