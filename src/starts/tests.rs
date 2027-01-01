@@ -280,6 +280,7 @@ fn the_lean_starts_own_arguments_are_all_the_fleets() {
         mcp: &[],
         connectors: false,
         checkout: None,
+        ..Default::default()
     };
     let args = crate::lean::root_args(d.path(), &keep).unwrap();
     let own = Own {

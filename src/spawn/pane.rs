@@ -172,9 +172,25 @@ pub(super) async fn brief_send(
     loop {
         match state {
             Brief::Waiting => {
-                wait(&["idle", "done"], 120_000)
-                    .await
-                    .context("the agent never went idle or done")?;
+                // In slices, so that a dialog the fleet knows is named at once, not when the
+                // whole wait has run out.
+                let mut slices = 12;
+                let mut dialog = None;
+                while let Err(e) = wait(&["idle", "done"], 10_000).await {
+                    let shown = screen_text(sock, pane).await.unwrap_or_default();
+                    dialog = blocking_screen(Some(kind), &shown);
+                    slices -= 1;
+                    if dialog.is_some() {
+                        break;
+                    }
+                    if slices == 0 || !format!("{e:#}").contains("timeout") {
+                        return Err(e.context("the agent never went idle or done"));
+                    }
+                }
+                if let Some(cause) = dialog {
+                    state = Brief::Blocked { cause };
+                    continue;
+                }
                 // A blocking startup screen takes keys as answers: the brief must never land
                 // on it, so a screen that cannot be read is no go either.
                 if gate == BeforeBrief::NoBlockingScreen {

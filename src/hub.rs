@@ -31,7 +31,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
 use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
-use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, State};
+use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, SENT_BACK, SENT_BACK_FOR, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -2320,13 +2320,6 @@ impl Hub {
 fn host_of(ask: &crate::state::Ask) -> Option<&str> {
     ask.by.strip_prefix("host:")
 }
-
-/// What "Send it back: the lead decides" answers (#2881); `web/src/inbox.ts` writes the same.
-const SENT_BACK: &str = "Decide this yourself";
-
-/// How the answer of a question passed on begins when its card is sent back: "Sent back: <name>
-/// decides". `web/src/inbox.ts` reads the same.
-const SENT_BACK_FOR: &str = "Sent back: ";
 
 /// The last part of an agent's id.
 fn short_name(agent: &str) -> &str {

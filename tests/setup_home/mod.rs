@@ -193,6 +193,16 @@ impl Home {
         })
     }
 
+    /// A port for this home whose next one is its own too: a printed command may name that one.
+    pub fn hold_the_next_port(&mut self) {
+        loop {
+            if let Some(next) = hold_port(&port_locks(), self.port + 1) {
+                return self.ports.push(next);
+            }
+            self.port = self.another_port();
+        }
+    }
+
     /// Another port for this home, not the one it has.
     pub fn another_port(&mut self) -> u16 {
         self.ports.push(free_port());
@@ -281,13 +291,17 @@ pub fn lock_opened(file: PathBuf, opened: std::fs::File, number: u16) -> Option<
     })
 }
 
-/// A port for the hub that the system gives to nobody by itself (it hands out 32768 and up): one
-/// it gave and took back could be an outgoing connection's before the hub listens there.
-pub fn free_port() -> Port {
+fn port_locks() -> PathBuf {
     // SAFETY: getuid only reads.
     let uid = unsafe { libc::getuid() };
     // Not in TMPDIR: each test run may have one of its own.
-    let locks = PathBuf::from(format!("/tmp/agent-fleet-test-ports-{uid}"));
+    PathBuf::from(format!("/tmp/agent-fleet-test-ports-{uid}"))
+}
+
+/// A port for the hub that the system gives to nobody by itself (it hands out 32768 and up): one
+/// it gave and took back could be an outgoing connection's before the hub listens there.
+pub fn free_port() -> Port {
+    let locks = port_locks();
     std::iter::repeat_with(|| {
         let mut b = [0; 2];
         getrandom::fill(&mut b).unwrap();
