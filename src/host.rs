@@ -1657,6 +1657,8 @@ impl Host {
                 at: Instant::now(),
             };
             let leaves_out = report.leaves_out(listed);
+            // Here and not in the report below: a lock read there is held across an await.
+            let rotate_refused = self.rotate_refused().await;
             let health = self.presence(Known::HostHealth(Box::new(HostHealth {
                 host: self.cfg.host.clone(),
                 disk_free,
@@ -1690,7 +1692,7 @@ impl Host {
                 heavy: heavy_queue(self.cfg.heavy_root.clone()).await,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
-                rotate_refused: self.rotate_refused().await,
+                rotate_refused,
                 programs: Some(programs()),
             })));
             let accepted = matches!(
