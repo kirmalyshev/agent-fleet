@@ -94,6 +94,11 @@ pub fn dir(agent: &str) -> Option<PathBuf> {
     dir_in(&base()?, agent)
 }
 
+/// The agent's own folder of links to programs, first on the `PATH` of its pane.
+pub(crate) fn bin(agent: &str) -> Option<PathBuf> {
+    Some(dir(agent)?.join("bin"))
+}
+
 /// Shell line for the agent's pane: make `dir` and point TMPDIR/TMP/TEMP at it.
 pub fn export_line(dir: &Path) -> String {
     let q = format!("'{}'", dir.display().to_string().replace('\'', r"'\''"));

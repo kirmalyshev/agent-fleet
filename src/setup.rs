@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::fleet_config::{
     MuxKind, coordinator_config, coordinator_model, coordinator_rules, registered, repos_of,
 };
+pub(crate) use crate::program::start::on;
 use crate::program::start::{Coordinator, coordinator_args};
 use crate::program::{self, Offer, Program};
 use anyhow::{Context, Result, bail};
@@ -31,14 +32,6 @@ fn version_of(program: &Path) -> std::process::Command {
         .stdin(std::process::Stdio::null())
         .env("GROK_DISABLE_AUTOUPDATER", "1");
     c
-}
-
-/// `path`'s `name`, the one a shell would start.
-pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
 }
 
 /// A program the fleet needs that this machine lacks, or a `gh` that cannot do its work: its

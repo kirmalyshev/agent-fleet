@@ -1900,9 +1900,14 @@ show each tell twice.
   line and for that run only: nothing is written into the checkout or into `~/.codex`. The
   fleet confirms exactly this one hook in your place, and no other: a hook of anybody else still
   waits for your review, and the ones you trusted run beside it. It sees what codex runs in its shell tool, not its other tools. The host asks codex
-  before each start whether it runs the guard, and a codex that does not say yes is not started: one
-  older than about 0.130 (update it), or one whose config, or the repository's, switches hooks off. A
-  restart asks again. In the `args` of a codex profile use `-c key=value` in place of `--profile`,
+  before each start whether it runs the guard, and a codex that does not say yes is not started, as
+  one whose config, or the repository's, switches hooks off. An agent also needs a codex that knows
+  `--no-daemon`, 0.156 or newer: an older one may work in a server in the background that has no
+  guard, so it is refused (`codex update`; one before 0.126 has no such command, install it anew).
+  A codex agent that runs while you update the fleet goes on, and meets this at its next start. A
+  restart asks again before it closes anything. The codex that is asked is the one that starts: if a
+  start-up file of the host's shell makes `codex` an alias, a function or another program, the
+  spawn is refused and says which. In the `args` of a codex profile use `-c key=value` in place of `--profile`,
   which cannot be asked about. On
   [T3 Code](#run-on-t3-code) the fleet hands codex no arguments, so it runs without the guard there.
 - `hook mail` hands a busy agent that takes no typed input (Devin CLI) the tells that arrived

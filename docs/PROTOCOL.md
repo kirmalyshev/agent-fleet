@@ -5202,15 +5202,25 @@ and in place: `-c hooks.PreToolUse=[…]` with one hook for codex's shell tool (
 bash`, any failure a refusal) and `-c hooks.state={…}` with the hash of exactly that hook as its
 trust. So codex runs it with no review, while any other unreviewed hook still waits for the person,
 whose own trusted hooks run beside it. No file is written. Codex skips a hook whose hash it does
-not take, and runs on, so the host asks it last before the start: the codex on the profile's PATH,
+not take, and runs on, so the host asks it last before the start: the very file that then starts,
 in the same folder and environment, with each `-c`, `--enable` and `--disable` of the start in its
 order (the trust of the folder too, so a repository's config counts), and no model: `codex
 app-server`, method `hooks/list`. Only an answer that names the guard
-as `trusted` and enabled starts codex. Every other one (no answer in 20 s, a codex that does not
+as `trusted` and enabled starts codex. Before that the host reads `codex --help`: codex can run its
+screen in a server of its own in the background, whose hooks are not those of this start, and
+`--no-daemon` keeps it off that server. A codex that names the switch gets it, once; one that does
+not (older than 0.156, by codex's source), or gives no help, is refused with its version and
+`codex update`. No version is compared. The file that is asked is the one that starts: the host
+looks it up on the profile's PATH, else its own, links it as found, `codex` in `bin` of the agent's
+scratch folder, puts that folder first on the pane's `PATH` and lets the pane's shell prove by
+`command -v` that the word means the link (the same step as grok's). An alias, a function or another
+`PATH` of a start-up file fails the spawn, which says what the word means there. Every other one (no answer in 20 s, a codex that does not
 know the question, hooks or this hook switched off in a config) fails the spawn with its reason, and
 so does a profile that gives `hooks` by `-c` itself (the fleet's would replace them) or a switch the
 question cannot carry or the fleet does not know (`--profile`, `--cd`). A restart asks the same
-before `/exit`, and a no refuses it with nothing closed. Codex passes a
+before `/exit` and adds the switch, and a no refuses it with nothing closed; it asks the agent's
+link, and for an agent from before the link the first codex on the `PATH` of the running one. Codex
+passes a
 call whose hook runs over its limit of 60 s, so the guard refuses by itself after 20 s
 (`AGENT_FLEET_HOOK_SECS`). An agent resumed with the arguments of an older start has no guard until
 its next spawn. When an agent never goes

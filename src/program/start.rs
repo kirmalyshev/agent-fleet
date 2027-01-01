@@ -2,7 +2,7 @@
 //! share, and the questions the fleet asks by `kind`; an unknown kind gets the answer that stands
 //! here.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -33,8 +33,9 @@ pub(crate) struct Start {
     /// brief.
     pub args: Option<StartArgs>,
     /// What must be true of a start before the program runs, asked of its final arguments: at a
-    /// spawn and at every resume. An `Err` keeps it from starting.
-    pub proof: Option<fn(&Final) -> Result<()>>,
+    /// spawn and at every resume. It gives the arguments this version needs beside them; an `Err`
+    /// keeps it from starting.
+    pub proof: Option<Proof>,
     /// The flag that names its log file, for a program that writes a failure only there: the
     /// host gives each agent a file it can watch, and a profile may not choose one.
     pub log_flag: Option<&'static str>,
@@ -74,6 +75,8 @@ pub(crate) struct At<'a> {
     pub given: bool,
 }
 
+pub(crate) type Proof = fn(&Final) -> Result<Vec<String>>;
+
 /// A start as it will be: what `Start::proof` may look at.
 pub(crate) struct Final {
     /// Every argument, in its order.
@@ -82,39 +85,72 @@ pub(crate) struct Final {
     /// What is set and taken out on top of this process's environment.
     pub env: std::collections::BTreeMap<String, String>,
     pub unset: Vec<String>,
-    /// Where the program is looked for.
-    pub path: std::ffi::OsString,
+    /// The very file that will start. `None`: none was found.
+    pub program: Option<PathBuf>,
 }
 
-/// Runs the program's `proof`, on a thread of its own: it may wait for the program's answer.
-pub(crate) async fn proved(
-    kind: &str,
-    args: &[String],
-    folder: &str,
-    env: &std::collections::BTreeMap<String, String>,
-    unset: &[String],
-) -> Result<()> {
-    let Some(proof) = Program::of(kind).and_then(|p| p.start.proof) else {
-        return Ok(());
-    };
-    // A test's start asks its own stand-in, never the machine's program.
-    let (path, home) = if cfg!(test) {
+/// `path`'s `name`, the one a shell would start.
+pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path).map(|d| d.join(name)).find(|p| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// The file a shell with `env` on top of this process's environment starts for `kind`. Where
+/// `bin`, the agent's own folder of links, is on that `PATH`, it is the link in it, also when a
+/// wrapper that runs by now put another folder before it.
+pub(crate) fn found(kind: &str, env: &Env, bin: Option<&Path>) -> Option<PathBuf> {
+    let word = Program::of(kind)?.process;
+    let (own, home) = machine();
+    let path = full(env, home.as_deref()).remove("PATH").map(Into::into);
+    let path: std::ffi::OsString = path.or(own)?;
+    match bin.filter(|b| std::env::split_paths(&path).any(|d| d == *b)) {
+        Some(bin) => Some(bin.join(word)),
+        None => on(&path, word),
+    }
+}
+
+type Env = std::collections::BTreeMap<String, String>;
+
+/// This process's `PATH` and the home folder. A test's start finds its own stand-in, never the
+/// machine's program.
+fn machine() -> (Option<std::ffi::OsString>, Option<PathBuf>) {
+    if cfg!(test) {
         let base = crate::tmpdir::base();
         (base.as_ref().map(|b| b.join("bin").into()), base)
     } else {
         (std::env::var_os("PATH"), crate::tmpdir::home())
-    };
-    let full = |v: &String| match (v.strip_prefix("~/"), &home) {
+    }
+}
+
+/// `env` with each `~/` at the start of a value written out.
+fn full(env: &Env, home: Option<&Path>) -> Env {
+    let full = |v: &String| match (v.strip_prefix("~/"), home) {
         (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => v.clone(),
     };
-    let env: std::collections::BTreeMap<_, _> =
-        env.iter().map(|(k, v)| (k.clone(), full(v))).collect();
+    env.iter().map(|(k, v)| (k.clone(), full(v))).collect()
+}
+
+/// Runs the program's `proof` of `program`, the file that will start, on a thread of its own: it
+/// may wait for the program's answer. What it returns goes behind `args`.
+pub(crate) async fn proved(
+    kind: &str,
+    program: Option<PathBuf>,
+    args: &[String],
+    folder: &str,
+    env: &Env,
+    unset: &[String],
+) -> Result<Vec<String>> {
+    let Some(proof) = Program::of(kind).and_then(|p| p.start.proof) else {
+        return Ok(Vec::new());
+    };
     let start = Final {
         args: args.to_vec(),
         folder: folder.into(),
-        path: env.get("PATH").map(Into::into).or(path).unwrap_or_default(),
-        env,
+        program,
+        env: full(env, machine().1.as_deref()),
         unset: unset.to_vec(),
     };
     tokio::task::spawn_blocking(move || proof(&start)).await?
