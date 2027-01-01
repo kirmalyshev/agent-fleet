@@ -153,7 +153,7 @@ test('an answer the hub refuses while the next question is open: its line says s
     await line.getByRole('button', {name: 'Try again'}).waitFor();
   }, /500/));
 
-test('a goal's press refused while the next line is open: the reason is in view, and Close folds it', () =>
+test('a goal\'s press refused while the next line is open: the reason is in view, and Close folds it', () =>
   at('goals/order', COMPUTER, async tab => {
     let refuse = () => {};
     let posts = 0;
