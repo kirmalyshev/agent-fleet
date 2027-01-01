@@ -1719,11 +1719,14 @@ impl Host {
             }
             all
         });
+        let cfg = &self.cfg;
+        let kept = crate::leftovers::kept(&cfg.data_dir, &state, &others, &cfg.host);
         Some(crate::worktree::Ownership::new(
             state,
             others,
             attribution,
             checkouts,
+            kept,
         ))
     }
 

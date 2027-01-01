@@ -2298,11 +2298,13 @@ pub fn ownerless_findings(s: &State, host: &str, others: &crate::worktree::Other
                 .map_or_else(String::new, |a| format!("; likely maker by its name: {a}"));
             let lock = crate::lockowner::owner_of(path, up)
                 .map_or_else(String::new, |o| format!("; {}", o.said()));
+            let put_back = crate::sweep::deletions::PutBack::said(&w.state.path)
+                .map_or_else(String::new, |said| format!("; {said}"));
             finding(
                 "ownerless",
                 k,
                 format!(
-                    "no owner, {at_least}{}; holds: {held}{maker}{lock}",
+                    "no owner, {at_least}{}; holds: {held}{maker}{lock}{put_back}",
                     mb(bytes / 1024)
                 ),
             )

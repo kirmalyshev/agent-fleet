@@ -210,6 +210,8 @@ pub(crate) struct Ownership {
     attribution: Result<crate::sweep::Attribution>,
     /// The checkout of every connected repository, of any instance.
     checkouts: Result<Vec<PathBuf>>,
+    /// The trees a person answered "keep" for, to any instance (`scan::real`).
+    kept: Result<BTreeSet<String>>,
 }
 
 impl Ownership {
@@ -218,12 +220,14 @@ impl Ownership {
         others: Others,
         attribution: Result<crate::sweep::Attribution>,
         checkouts: Result<Vec<PathBuf>>,
+        kept: Result<BTreeSet<String>>,
     ) -> Self {
         Self {
             state,
             others,
             attribution,
             checkouts,
+            kept,
         }
     }
 }
@@ -236,8 +240,10 @@ pub(crate) async fn ownership(fleet: &impl Fleet) -> Result<(Ownership, Option<S
         read => read?,
     };
     let others = fleet.other_states().await;
+    let (attribution, checkouts) = (fleet.attribution(), fleet.checkouts());
+    let kept = fleet.kept(&state, &others);
     Ok((
-        Ownership::new(state, others, fleet.attribution(), fleet.checkouts()),
+        Ownership::new(state, others, attribution, checkouts, kept),
         note,
     ))
 }
@@ -613,7 +619,12 @@ pub(crate) const IDLE: std::time::Duration = std::time::Duration::from_secs(3 * 
 #[derive(Debug)]
 pub(crate) enum Idle {
     /// Every proof holds: it may go. `unseen` are the processes nothing could be read of.
-    Ready { tip: String, unseen: Vec<u32> },
+    /// `landed`: its changed files are all on the default branch, and this puts them back first.
+    Ready {
+        tip: String,
+        unseen: Vec<u32>,
+        landed: Option<Box<crate::sweep::deletions::Proof>>,
+    },
     /// Every proof holds but the idle time: it may go from `until` on.
     Waits {
         until: chrono::DateTime<chrono::Utc>,
@@ -628,7 +639,8 @@ pub(crate) enum Idle {
 
 /// The one rule for removing a linked worktree nobody owns, whatever its branch (#1229), shared
 /// by the disk sweep and `dev ls`/`clean`: listed and linked, not a checkout the fleet needs, no
-/// other worktree below it, not locked, no owner in any instance, no process in it, no unique work, idle for `IDLE`. What cannot be read keeps it.
+/// other worktree below it, not locked, no owner in any instance, no "keep" of a person's, no
+/// process in it, no unique work, idle for `IDLE`. What cannot be read keeps it.
 pub(crate) async fn idle_tree(
     repo: &Path,
     path: &str,
@@ -694,6 +706,14 @@ pub(crate) async fn idle_by(
     if let Some(why) = crate::sweep::before_fleet(path).filter(|_| !old_too) {
         return Idle::Keep(why);
     }
+    // The card about a tree from before the fleet leaves out what was answered, and its "Delete"
+    // is the later word.
+    if let Err(why) = kept_by_answer(own, &real).or_else(|why| match old_too {
+        true => Ok(()),
+        false => Err(why),
+    }) {
+        return Idle::Keep(why);
+    }
     let seen = match probe(tree).await {
         Ok(seen) => seen,
         Err(e) => return Idle::Keep(Keep::unproven(e)),
@@ -705,8 +725,9 @@ pub(crate) async fn idle_by(
     }
     let marked = crate::scan::marked_agent(path);
     let reviewed = |sha: &str| own.state.reviewed_prs(marked.as_deref(), sha);
-    let tip = match crate::sweep::vet_reviewed(tree, pr_head, reviewed).await {
-        Ok(tip) => tip,
+    // The card about the trees from before the fleet says that all of a tree is committed.
+    let (tip, landed) = match crate::sweep::vet_reviewed(tree, pr_head, reviewed, !old_too).await {
+        Ok(vetted) => vetted,
         Err(why) => return Idle::Keep(why),
     };
     // Nested repositories in ignored directories, and the HEAD reflog that goes with the tree.
@@ -726,7 +747,21 @@ pub(crate) async fn idle_by(
         Idle::Ready {
             tip,
             unseen: seen.unseen,
+            landed: landed.map(Box::new),
         }
+    }
+}
+
+/// Whether a person answered "keep" about the tree at `real` (#3301).
+fn kept_by_answer(own: &Ownership, real: &str) -> Result<(), Keep> {
+    let kept = own.kept.as_ref().map_err(|e| {
+        Keep::unproven(format!(
+            "what a person answered \"keep\" for is unreadable: {e:#}"
+        ))
+    })?;
+    match kept.contains(real) {
+        true => Err(Keep::quiet(crate::sweep::Phrase::KeptByAnswer.text())),
+        false => Ok(()),
     }
 }
 
@@ -1368,8 +1403,12 @@ pub(crate) async fn reap_by(
         .map_err(|e| Idle::Keep(Keep::plain(format!("{e:#}; nothing removed"))))?;
     let old_too = yes.is_some();
     let judged = idle_by(repo, path, own, host, now, probe, pr_head, old_too).await;
-    let (tip, unseen) = match judged {
-        Idle::Ready { tip, unseen } => (tip, unseen),
+    let (tip, unseen, landed) = match judged {
+        Idle::Ready {
+            tip,
+            unseen,
+            landed,
+        } => (tip, unseen, landed),
         kept => return Err(kept),
     };
     if let Some(yes) = yes {
@@ -1391,24 +1430,68 @@ pub(crate) async fn reap_by(
             left = Some(look.look(tree).await.map_err(Idle::Keep)?);
         }
     }
-    if let Some(script) = by {
-        let note = crate::retire::run_caller_script(repo, path, script, &held)
+    if let (Some(script), Some(_)) = (by, &landed) {
+        // What would refuse the script is asked while the tree is still as it was.
+        crate::retire::script_may_run(repo, path, script, false).map_err(Idle::Keep)?;
+    }
+    if by.is_none() {
+        crate::dev::release(Path::new(path)).map_err(|e| {
+            Idle::Keep(Keep::plain(format!(
+                "could not release its dev slot: {e:#}"
+            )))
+        })?;
+    }
+    if let Some(proof) = &landed {
+        put_back(Path::new(path), proof, probe).await?;
+    }
+    let gone = match by {
+        Some(script) => crate::retire::run_caller_script(repo, path, script, &held)
             .await
             .map_err(|n| match n.ran_past {
                 true => Idle::RanPast(n.why),
                 false => Idle::Keep(n.why),
-            })?;
-        return Ok((unseen, note));
+            }),
+        None => crate::sweep::remove_tree(Path::new(path), &tip)
+            .await
+            .map(|()| left)
+            .map_err(|e| Idle::Keep(e.remove_failed())),
+    };
+    let Some(proof) = landed else {
+        return gone.map(|note| (unseen, note));
+    };
+    match gone {
+        Ok(note) => {
+            let notes: Vec<String> = [Some(proof.said()), note].into_iter().flatten().collect();
+            Ok((unseen, Some(notes.join("; "))))
+        }
+        Err(why) => {
+            if let Some(said) = crate::sweep::deletions::PutBack::said(path) {
+                eprintln!("agent-fleet: {path} stays: {said}");
+            }
+            Err(why)
+        }
     }
-    crate::dev::release(Path::new(path)).map_err(|e| {
-        Idle::Keep(Keep::plain(format!(
-            "could not release its dev slot: {e:#}"
-        )))
-    })?;
-    crate::sweep::remove_tree(Path::new(path), &tip)
+}
+
+/// Makes the tree at `path` clean, the last step before its removal: nobody came into it since it
+/// was judged, and it is still what `proof` says.
+async fn put_back(
+    path: &Path,
+    proof: &crate::sweep::deletions::Proof,
+    probe: crate::sweep::Prober,
+) -> Result<(), Idle> {
+    let seen = probe(path)
         .await
-        .map_err(|e| Idle::Keep(e.remove_failed()))?;
-    Ok((unseen, left))
+        .map_err(|e| Idle::Keep(Keep::unproven(e)))?;
+    if let Some(&pid) = seen.holders.first() {
+        return Err(Idle::Keep(Keep::in_use_by(pid, "")));
+    }
+    let (at, proof) = (path.to_path_buf(), proof.clone());
+    tokio::task::spawn_blocking(move || crate::sweep::deletions::clear(&at, &proof))
+        .await
+        .map_err(|e| Idle::Keep(Keep::unproven(e)))?
+        .map_err(|stopped| Idle::Keep(Keep::plain(stopped.why)))?;
+    Ok(())
 }
 
 /// `dev ls` (`clean` false) or `dev clean`, over `repos`; the report.
@@ -2509,7 +2592,8 @@ mod tests {
     struct Stub(std::sync::Mutex<Option<State>>, bool);
 
     fn alone(state: State) -> Ownership {
-        Ownership::new(state, Ok(vec![]), Ok(Default::default()), Ok(vec![]))
+        let none = Ok(Default::default());
+        Ownership::new(state, Ok(vec![]), none, Ok(vec![]), Ok(BTreeSet::new()))
     }
 
     impl Fleet for Stub {
@@ -2641,6 +2725,7 @@ mod tests {
                 Ok(vec![("two".into(), state)]),
                 Ok(Default::default()),
                 Ok(vec![]),
+                Ok(BTreeSet::new()),
             )
         };
         let mut up = state_with("/w/x", "/w/x");
@@ -3223,6 +3308,7 @@ mod tests {
                 Ok(vec![]),
                 Ok(Default::default()),
                 checkouts,
+                Ok(BTreeSet::new()),
             )
         };
         let own = with(Ok(vec![PathBuf::from(&tree)]));
@@ -3269,7 +3355,8 @@ mod tests {
             })],
         );
         let with = |others: Result<Vec<(String, Result<State>)>>| {
-            Ownership::new(State::default(), others, Ok(Default::default()), Ok(vec![]))
+            let (none, kept) = (Ok(Default::default()), Ok(BTreeSet::new()));
+            Ownership::new(State::default(), others, none, Ok(vec![]), kept)
         };
         for (own, want) in [
             (alone(owned()), "it has an owner"),
@@ -3290,6 +3377,7 @@ mod tests {
                     Ok(vec![]),
                     Err(anyhow::anyhow!("bad")),
                     Ok(vec![]),
+                    Ok(BTreeSet::new()),
                 ),
                 "attributed trees unreadable",
             ),
@@ -3300,7 +3388,8 @@ mod tests {
         let attributed = |state: State, agent: &str| {
             let trees = BTreeSet::from([tree.clone()]);
             let attr = BTreeMap::from([(agent.to_string(), trees)]);
-            Ownership::new(state, Ok(vec![]), Ok(attr), Ok(vec![]))
+            let kept = Ok(BTreeSet::new());
+            Ownership::new(state, Ok(vec![]), Ok(attr), Ok(vec![]), kept)
         };
         let up = state_with("/w/x", "/w/x");
         let own = attributed(up, "agent:h/s/c-1");

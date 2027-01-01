@@ -93,6 +93,14 @@ pub trait Fleet {
     fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
         Ok(Vec::new())
     }
+    /// The trees a person answered "keep" for, to any instance on this machine.
+    fn kept(
+        &self,
+        _own: &State,
+        _others: &crate::worktree::Others,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        Ok(Default::default())
+    }
     /// Positive proof this machine never had a fleet, so an unreadable state hides no agent.
     fn never_had_fleet(&self) -> bool {
         false

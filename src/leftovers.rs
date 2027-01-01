@@ -6,7 +6,7 @@
 mod card;
 pub(crate) mod old;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration as Wait, Instant, SystemTime};
@@ -113,7 +113,8 @@ pub struct Tree {
     pub old: bool,
     /// A person or a running program locked it: nobody is asked while that lock is on (#2965).
     pub locked: bool,
-    /// Settled: nobody is asked, and it leaves the card. Running: nothing is asked anew.
+    /// Settled: nobody is asked, and it leaves the card. Landed: it leaves the card too, but its
+    /// maker and lead are asked. Running: nothing is asked anew.
     pub look: Look,
 }
 
@@ -179,7 +180,7 @@ pub fn plan(
         .trees
         .retain(|p, s| *s == Stage::Kept || trees.iter().any(|t| t.path == *p));
     let answered = apply_answer(&mut ledger, card, now);
-    let asked = |t: &&Tree| t.look == Look::Unsettled && !t.locked;
+    let asked = |t: &&Tree| matches!(t.look, Look::Unsettled | Look::Landed) && !t.locked;
     for t in trees.iter().filter(asked) {
         let due = |at: &DateTime<Utc>| now - *at >= ANSWER_IN;
         let lead = || {
@@ -219,6 +220,10 @@ pub fn plan(
         let Some((stage, ask)) = next else {
             continue;
         };
+        // It waits where it is (#3100): once a file differs, the step to the card is due.
+        if t.look == Look::Landed && matches!(stage, Stage::Card { .. }) {
+            continue;
+        }
         if ledger.put(&t.path, stage)
             && let Some((to, lead)) = ask
         {
@@ -232,7 +237,7 @@ pub fn plan(
     let open = card.filter(|c| c.open);
     let on_card = open.map(|c| listed(&c.question)).unwrap_or_default();
     let lists = |t: &Tree| match t.look {
-        Look::Settled => false,
+        Look::Settled | Look::Landed => false,
         Look::Unsettled => true,
         Look::Running => on_card.contains(&t.path),
     };
@@ -306,7 +311,7 @@ fn may_on_record(
     caller: Option<&str>,
 ) -> Result<bool, String> {
     let tree = crate::scan::real(path);
-    let file = data_dir.join("ownerless.json");
+    let file = data_dir.join(LEDGER);
     let mut ledger: Ledger = std::fs::read_to_string(&file)
         .map_err(|e| e.to_string())
         .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
@@ -635,19 +640,32 @@ fn reviewed_by_name(s: &State, path: &str) -> crate::retire::reviewed::Prs {
 /// the HEAD is saved in the repository of a pull request that was reviewed, and nothing else in
 /// the tree is unique. The cleanup takes it by its own rules. For a question only: a removal
 /// proves it again. The caller's loop waits, for all of them together, until `until`.
+/// With `landed` also which hold only what the default branch has (#3100), as git here knows it:
+/// GitHub is asked nothing for that. A lock that stops the cleanup leaves the tree on the card, or
+/// nobody would hear of it.
 /// One that goes only on a person's yes is never settled: the cleanup leaves it (#2968).
 pub(crate) async fn settles(
     s: &State,
     host: &str,
     trees: &[(&str, &str)],
     until: tokio::time::Instant,
+    landed: bool,
 ) -> Vec<Look> {
+    let bases = match landed {
+        true => default_branches(s, host, trees).await,
+        false => BTreeMap::new(),
+    };
     let mut wanted = Vec::new();
     let mut asked = Vec::new();
     for &(path, head) in trees {
         let who = crate::scan::marked_agent(path).or_else(|| maker_of(s, path));
         let reviewed = s.reviewed_prs(who.as_deref(), head);
-        let look = !reviewed.is_empty() && crate::retire::old_here(s, host, path).is_none();
+        let base = bases
+            .get(path)
+            .cloned()
+            .filter(|_| stopping_lock(path).is_none());
+        let look = (!reviewed.is_empty() || base.is_some())
+            && crate::retire::old_here(s, host, path).is_none();
         asked.push(look);
         if !look {
             continue;
@@ -656,9 +674,25 @@ pub(crate) async fn settles(
         wanted.push(Wanted {
             path: path.to_string(),
             head: head.to_string(),
+            base: base.clone(),
             look: Box::new(move || {
-                proven(&at, &reviewed).is_ok_and(|p| p.clean())
-                    && crate::retire::repos_pushed_in_pass(&at).is_ok()
+                let settled =
+                    !reviewed.is_empty() && proven(&at, &reviewed).is_ok_and(|p| p.clean());
+                let on_default = || {
+                    let now = SystemTime::now();
+                    base.is_some()
+                        && crate::sweep::deletions::prove_default(&at, now, &|_| Some(false))
+                            .is_ok()
+                };
+                let look = match settled {
+                    true => Look::Settled,
+                    false if on_default() => Look::Landed,
+                    false => return Look::Unsettled,
+                };
+                match crate::retire::repos_pushed_in_pass(&at) {
+                    Ok(()) => look,
+                    Err(_) => Look::Unsettled,
+                }
             }),
         });
     }
@@ -670,6 +704,32 @@ pub(crate) async fn settles(
         false => Look::Unsettled,
     };
     asked.into_iter().map(of).collect()
+}
+
+/// The default branch of each of `trees` whose repository has one, by the tree's path. One look
+/// a repository.
+async fn default_branches(
+    s: &State,
+    host: &str,
+    trees: &[(&str, &str)],
+) -> BTreeMap<String, String> {
+    let repo = |path: &str| {
+        let w = s.worktrees.get(&crate::state::worktree_key(host, path))?;
+        Some((path.to_string(), w.state.repo.clone()))
+    };
+    let of: Vec<(String, String)> = trees.iter().filter_map(|(p, _)| repo(p)).collect();
+    let look = move || {
+        let mut known: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut out = BTreeMap::new();
+        for (path, repo) in of {
+            let base = known.entry(repo).or_insert_with_key(|repo| {
+                crate::sweep::deletions::default_branch(Path::new(repo))
+            });
+            out.extend(base.clone().map(|base| (path, base)));
+        }
+        out
+    };
+    tokio::task::spawn_blocking(look).await.unwrap_or_default()
 }
 
 /// The end of a pass's wait that begins now.
@@ -852,8 +912,18 @@ fn ask_text(path: &str, host: &str, lead: bool) -> String {
     }
 }
 
+/// What a walk for the card finds of one tree.
+#[derive(Debug, Default, Clone)]
+struct Walked {
+    bytes: u64,
+    /// All of it was read.
+    exact: bool,
+    /// The files that are not on the default branch, when they alone keep it from going (#3100).
+    differs: Option<String>,
+}
+
 /// The card: what to answer, then one line a tree with its size, age, likely maker and contents.
-fn question(s: &State, host: &str, paths: &[String], sizes: &[(u64, bool)]) -> String {
+fn question(s: &State, host: &str, paths: &[String], walked: &[Walked]) -> String {
     let mut out = format!(
         "Worktrees on {host} that no agent claimed. Keep or give up each: a tree given up is \
          removed with `agent-fleet retire --worktree <path> --give-up` (from another machine add \
@@ -861,7 +931,11 @@ fn question(s: &State, host: &str, paths: &[String], sizes: &[(u64, bool)]) -> S
          `keep 1, 3; give up 2`."
     );
     for (i, path) in paths.iter().enumerate() {
-        let (bytes, exact) = sizes.get(i).copied().unwrap_or_default();
+        let Walked {
+            bytes,
+            exact,
+            differs,
+        } = walked.get(i).cloned().unwrap_or_default();
         let at_least = if exact { "" } else { "at least " };
         let age = crate::sweep::made_at(path)
             .and_then(|m| m.elapsed().ok())
@@ -873,8 +947,11 @@ fn question(s: &State, host: &str, paths: &[String], sizes: &[(u64, bool)]) -> S
             .map_or_else(|| "maker unknown".to_string(), |m| format!("maybe {m}'s"));
         let inside = crate::doctor::holds(s, host, path);
         let lock = stopping_lock(path).map_or_else(String::new, |o| format!("; {}", o.said()));
+        let differs = differs.map_or_else(String::new, |files| {
+            format!("; not on the default branch: {files}")
+        });
         out += &format!(
-            "\n{}. {path} | {at_least}{} MB, {age}, {maker}; {inside}{lock}",
+            "\n{}. {path} | {at_least}{} MB, {age}, {maker}; {inside}{differs}{lock}",
             i + 1,
             bytes >> 20
         );
@@ -882,14 +959,21 @@ fn question(s: &State, host: &str, paths: &[String], sizes: &[(u64, bool)]) -> S
     out
 }
 
-/// Each tree's bytes and whether all of it was read, walked off the host's loop.
-async fn sizes(paths: Vec<String>) -> Vec<(u64, bool)> {
-    let walk = move || {
-        paths
-            .iter()
-            .map(|p| crate::tmpdir::size_known(Path::new(p)))
-            .collect()
+/// Each tree's size and what in it is not on the default branch, read off the host's loop.
+async fn walk(paths: Vec<String>) -> Vec<Walked> {
+    let one = |p: &String| {
+        let (bytes, exact) = crate::tmpdir::size_known(Path::new(p));
+        let now = SystemTime::now();
+        let proof = crate::sweep::deletions::prove_default(Path::new(p), now, &|_| Some(true));
+        Walked {
+            bytes,
+            exact,
+            differs: proof
+                .err()
+                .and_then(|why| crate::sweep::deletions::what_differs(&why)),
+        }
     };
+    let walk = move || paths.iter().map(one).collect();
     tokio::task::spawn_blocking(walk).await.unwrap_or_default()
 }
 
@@ -953,6 +1037,69 @@ fn asked_about<'a>(s: &'a State, host: &str) -> Vec<&'a Worktree> {
         .collect()
 }
 
+const LEDGER: &str = "ownerless.json";
+
+/// The trees a person answered "keep" for on the card of any fleet on this machine, as
+/// `scan::real` writes them (#3301): those on the fleets' records, and those of an answer no pass
+/// has put there yet. `dir` is this fleet's data dir, `own` and `others` are the states. A record
+/// that is missing keeps nothing; `Err`: one is there and cannot be read.
+pub(crate) fn kept(
+    dir: &Path,
+    own: &State,
+    others: &Others,
+    host: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    // A test's fleet has no other beside it: those of the machine it runs on are not its.
+    let dirs = match cfg!(test) {
+        true => Some(Vec::new()),
+        false => crate::client::Paths::instance_dirs(),
+    };
+    let dirs = dirs.ok_or_else(|| anyhow::anyhow!("the instances cannot be listed"))?;
+    let dirs = dirs.into_iter().map(|(_, dir)| PathBuf::from(dir));
+    let dirs: Vec<PathBuf> = dirs.chain([dir.to_path_buf()]).collect();
+    let others = others.iter().flatten().filter_map(|(_, s)| s.as_ref().ok());
+    let states: Vec<&State> = others.chain([own]).collect();
+    kept_in(&dirs, &states, host).map_err(anyhow::Error::msg)
+}
+
+fn kept_in(dirs: &[PathBuf], states: &[&State], host: &str) -> Result<BTreeSet<String>, String> {
+    let mut kept = BTreeSet::new();
+    let mut applied = BTreeSet::new();
+    for dir in dirs {
+        let ledger = read_ledger(&dir.join(LEDGER))?;
+        let of_it = ledger.trees.iter().filter(|(_, s)| **s == Stage::Kept);
+        kept.extend(of_it.map(|(p, _)| crate::scan::real(p)));
+        applied.extend(ledger.applied);
+    }
+    for s in states {
+        // Another fleet may name this machine otherwise.
+        let hosts: BTreeSet<&str> = s.hosts.keys().map(String::as_str).chain([host]).collect();
+        let cards = hosts.into_iter().filter_map(|host| card_of(s, host));
+        for card in cards.filter(|c| !applied.contains(&c.id)) {
+            let said = verdicts(
+                card.answer.as_deref().unwrap_or_default(),
+                &listed(&card.question),
+            );
+            let keeps = said.into_iter().filter(|(_, keep)| *keep);
+            kept.extend(keeps.map(|(p, _)| crate::scan::real(&p)));
+        }
+    }
+    Ok(kept)
+}
+
+/// `doctor`: the record of what was asked is gone though a card was raised from it. What a person
+/// answered "keep" for is then held by nothing. A fleet that never asked has none, and is well.
+pub(crate) fn findings(s: &State, host: &str, dir: &Path) -> Vec<crate::doctor::Finding> {
+    let file = dir.join(LEDGER);
+    if card_of(s, host).is_none() || !matches!(file.try_exists(), Ok(false)) {
+        return Vec::new();
+    }
+    let text = "the record of the worktrees nobody owns is gone, though a card was raised from it: \
+                a \"keep\" on an earlier card no longer holds its tree. `git worktree lock` keeps one";
+    let subject = format!("{host}:{}", file.display());
+    vec![crate::doctor::finding("ownerless", subject, text.into())]
+}
+
 /// The record at `file`; empty while there is none.
 fn read_ledger(file: &Path) -> Result<Ledger, String> {
     let text = match std::fs::read_to_string(file) {
@@ -972,20 +1119,21 @@ fn forget_gone(ledger: &mut Ledger) {
 /// Walk the trees at `paths` and raise their card. A task of its own: the walk is long, and the
 /// host's loop does not wait for it.
 async fn raise(host: Arc<Host>, paths: Vec<String>) {
-    let sizes = sizes(paths.clone()).await;
+    let walked = walk(paths.clone()).await;
     let name = host.cfg.host.as_str();
     let view = match host.view() {
         Ok(view) => view,
         Err(err) => return eprintln!("agent-fleet host: replica: {err}"),
     };
     let card = host.presence(Known::AskRaised(AskRaised {
-        question: question(&view.state, name, &paths, &sizes),
+        question: question(&view.state, name, &paths, &walked),
         options: options(paths.len()),
         recommendation: None,
         context: None,
         cause: Some(cause(name)),
         note_options: vec![],
-        not_urgent: false,
+        // Nobody's work waits for it.
+        not_urgent: true,
         lead: None,
         reference: None,
         rule: Some("only a person decides on work nobody owns".into()),
@@ -1018,7 +1166,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     seen.at = Some(Instant::now());
     let now = Utc::now();
     let name = host.cfg.host.as_str();
-    let file = host.cfg.data_dir.join("ownerless.json");
+    let file = host.cfg.data_dir.join(LEDGER);
     let before = match read_ledger(&file) {
         Ok(ledger) => ledger,
         // Unread, it would ask everyone again.
@@ -1067,7 +1215,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             (t.path.as_str(), w.map_or("", |w| w.state.head.as_str()))
         })
         .collect();
-    let found = settles(s, name, &heads, until).await;
+    let found = settles(s, name, &heads, until, true).await;
     for (t, look) in trees.iter_mut().zip(found) {
         t.look = look;
     }
@@ -1317,7 +1465,7 @@ mod tests {
     fn a_lock_that_is_nobodys_answer_leaves_the_tree_on_the_card_and_is_named() {
         let (_d, _root, path, s) = nobodys_tree();
         let lock = crate::scan::worktree_gitdir(&path).unwrap().join("locked");
-        let line = || question(&s, "h", std::slice::from_ref(&path), &[(1, true)]);
+        let line = || question(&s, "h", std::slice::from_ref(&path), &[]);
         let kept = |path: &str| kept_by_lock(&s, &Ok(Vec::new()), path);
         assert!(!kept(&path) && !line().contains("locked"));
         let me = std::process::id();
@@ -1404,8 +1552,9 @@ mod tests {
         git(&tree, &["commit", "-q", "--allow-empty", "-m", "the PR"]);
         let head = crate::worktree::git(&tree, &["rev-parse", "HEAD"]).unwrap();
         let head = head.trim();
-        let look =
-            async |s: &State, head: &str| settles(s, "h", &[(&path, head)], pass_limit()).await;
+        let look = async |s: &State, head: &str| {
+            settles(s, "h", &[(&path, head)], pass_limit(), false).await
+        };
         assert_eq!(
             look(&s, head).await,
             [Look::Unsettled],
@@ -2246,7 +2395,7 @@ mod tests {
     #[test]
     fn the_card_read_back_is_this_hosts_latest_with_the_trees_it_was_written_with() {
         let paths: Vec<String> = ["/w/a b", "/w/c"].map(String::from).into();
-        let text = question(&State::default(), "h", &paths, &[(1, true), (1, false)]);
+        let text = question(&State::default(), "h", &paths, &walked);
         assert_eq!(listed(&text), paths, "{text}");
 
         let mut s = State::default();

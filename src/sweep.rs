@@ -915,6 +915,7 @@ pub(crate) enum Phrase {
     SessionLive,
     FreshLeftovers,
     KeptByName,
+    KeptByAnswer,
     BeforeFleet,
     BeforeProject,
     NotConnected,
@@ -945,6 +946,7 @@ impl Phrase {
             Self::SessionLive => "its session is live",
             Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
             Self::KeptByName => "a person keeps it: it holds a `keep`",
+            Self::KeptByAnswer => "a person keeps it: they answered \"keep\" on the card about it",
             Self::BeforeFleet => "from before the fleet, or of unknown age",
             Self::BeforeProject => "from before its project was connected, or of unknown age",
             Self::NotConnected => "its repository is not connected",
@@ -1236,16 +1238,20 @@ fn submodule_work() -> Keep {
 
 /// `judge`'s git half: the HEAD of a tree that holds no unique work, or why it stays.
 pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
-    vet_reviewed(tree, pr_head, |_| Vec::new()).await
+    let vetted = vet_reviewed(tree, pr_head, |_| Vec::new(), false).await;
+    vetted.map(|(tip, _)| tip)
 }
 
 /// `vet`, where the HEAD may also be saved in the repository of a pull request that was reviewed
-/// (#2882): `reviewed` names those on record for a commit.
+/// (#2882): `reviewed` names those on record for a commit. With `landed` changed files keep no
+/// tree when the default branch has them all (#3100): then with the proof, which says what
+/// `deletions::clear` must put back before the tree is removed.
 pub(crate) async fn vet_reviewed(
     tree: &Path,
     pr_head: PrHead,
     reviewed: impl Fn(&str) -> crate::retire::reviewed::Prs,
-) -> Result<String, Keep> {
+    landed: bool,
+) -> Result<(String, Option<deletions::Proof>), Keep> {
     if kept_by_name(tree) {
         return Err(Keep::quiet(Phrase::KeptByName.text()));
     }
@@ -1259,14 +1265,27 @@ pub(crate) async fn vet_reviewed(
         return Err(Keep::work(Phrase::Rebase.text()));
     }
     // Named flags: a `status.showUntrackedFiles=no` must not hide work.
+    let mut proof = None;
     if !ask(tree, &STATUS).await?.trim().is_empty() {
-        let why = Keep::work(Phrase::Dirty.text());
-        return Err(match named_changes(tree, Submodules::Moved).await? {
-            Some(files) => why.seen_now(&files),
-            None => why,
-        });
+        if landed {
+            let t = tree.to_path_buf();
+            // Whether HEAD is saved is asked below, as of any other tree.
+            let prove = move || deletions::prove_default(&t, SystemTime::now(), &|_| Some(true));
+            let proved = tokio::task::spawn_blocking(prove).await;
+            proof = proved.map_err(Keep::unproven)?.ok();
+        }
+        if proof.is_none() {
+            let why = Keep::work(Phrase::Dirty.text());
+            return Err(match named_changes(tree, Submodules::Moved).await? {
+                Some(files) => why.seen_now(&files),
+                None => why,
+            });
+        }
     }
     let tip = ask(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    if proof.as_ref().is_some_and(|p| p.tip != tip) {
+        return Err(Keep::plain("HEAD moved since the proof"));
+    }
     if ask(tree, &["branch", "-r", "--contains", &tip])
         .await?
         .trim()
@@ -1294,7 +1313,7 @@ pub(crate) async fn vet_reviewed(
         return Err(submodule_work());
     }
     tree_hides_nothing(tree).await?;
-    Ok(tip)
+    Ok((tip, proof))
 }
 
 /// `Ok` when `dir` has no change that `git status` does not show (#2960). `Err` names the files,

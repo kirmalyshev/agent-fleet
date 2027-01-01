@@ -9,11 +9,19 @@
 //! A give-up (#2441) also counts as nothing to lose a changed or new file that the default
 //! branch or a merged PR head holds as it is here ([`prove_landed`]); [`clear`] puts it back to
 //! `HEAD` or removes it.
+//!
+//! The cleanup, and the host's question before a card, ask the same with nobody's word on the tree
+//! ([`prove_default`], #3100), so they ask for more: every changed file is on the default branch
+//! of the remote, now or in one of its commits since the tree's base; one that is deleted is gone
+//! there too; no folder passes as build output; and what the tree ignores, `HEAD` ignores as well.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Component, Path};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
 
 /// How long ago the last commit of a tree that is not clean must be.
 pub(crate) const UNTOUCHED: Duration = Duration::from_secs(3600);
@@ -29,8 +37,22 @@ pub(crate) struct Proof {
     pub built: Vec<String>,
     /// Changed or untracked files that one of `landed` holds as they are here (#2441).
     pub merged: Vec<Merged>,
-    /// The commits whose content counts as merged: the default branch and merged PR heads.
+    /// Tracked files whose deletion is staged; the newest default branch has none of them either.
+    /// Only with [`By::Nobody`].
+    pub unstaged: Vec<String>,
+    /// The commits whose content counts as merged: the default branch and merged PR heads; with
+    /// [`By::Nobody`] the default branch's alone, the newest first.
     pub landed: Vec<String>,
+    by: By,
+}
+
+/// On whose word a tree is judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// Somebody gave it up, or it is a gate's own.
+    GiveUp,
+    /// Nobody said anything about it (#3100).
+    Nobody,
 }
 
 /// A file with nothing of its own: what it holds is on the remote already.
@@ -39,11 +61,32 @@ pub(crate) struct Merged {
     pub path: String,
     /// `HEAD` has no such file and nor has the index: it is removed, else put back.
     pub untracked: bool,
+    /// The commit that holds it as it is here.
+    pub held: String,
 }
 
 impl Proof {
     pub fn clean(&self) -> bool {
-        self.deleted.is_empty() && self.built.is_empty() && self.merged.is_empty()
+        self.deleted.is_empty()
+            && self.built.is_empty()
+            && self.merged.is_empty()
+            && self.unstaged.is_empty()
+    }
+
+    /// What of the tree was not `HEAD`'s, for the log: how many files the default branch has as
+    /// they were here, and how many of them only in an earlier commit.
+    pub fn said(&self) -> String {
+        let newest = self.landed.first();
+        let all = self.merged.len() + self.deleted.len() + self.unstaged.len();
+        let older = (self.merged.iter())
+            .filter(|m| Some(&m.held) != newest)
+            .count();
+        let files = if all == 1 { "file was" } else { "files were" };
+        format!(
+            "{all} changed {files} already on the default branch, {older} of them only in an \
+             earlier commit; last commit {}",
+            self.tip
+        )
     }
 }
 
@@ -55,9 +98,27 @@ thread_local! {
 
 /// git in `tree`, untrusted, fed `input`: its stdout as it came.
 fn git(tree: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    fed(crate::git::untrusted(tree, args), args, input)
+}
+
+fn fed(cmd: std::process::Command, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    let out = answer(cmd, input)?;
+    match out.status.success() {
+        true => Ok(out.stdout),
+        false => Err(failed(args, &out)),
+    }
+}
+
+fn failed(args: &[&str], out: &std::process::Output) -> String {
+    let said = String::from_utf8_lossy(&out.stderr);
+    format!("git {}: {}", args.join(" "), said.trim())
+}
+
+/// What `cmd` answers to `input`, all of which it must have read.
+fn answer(mut cmd: std::process::Command, input: &[u8]) -> Result<std::process::Output, String> {
     #[cfg(test)]
     GITS.with(|c| c.set(c.get() + 1));
-    let mut child = crate::git::untrusted(tree, args)
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -73,12 +134,10 @@ fn git(tree: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
     })
     .map_err(|e| format!("git: {e}"))?;
     match fed {
-        Some(Ok(())) if out.status.success() => Ok(out.stdout),
-        _ => Err(format!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
+        Some(Ok(())) => Ok(out),
+        // It ended before it read all of it, and says why.
+        _ if !out.status.success() => Ok(out),
+        _ => Err("git did not read all it was asked".into()),
     }
 }
 
@@ -94,39 +153,63 @@ fn holds_work(tree: &Path) -> String {
 /// How many of the files that differ a refusal names.
 const NAMED: usize = 3;
 
-/// The tracked file or link `path` of `at` (`HEAD`, a commit; `""`: the index), as `<mode> <oid>`.
-fn entry(tree: &Path, at: &str, path: &str) -> Result<Option<String>, String> {
-    let out = match at {
-        "" => text(tree, &["--literal-pathspecs", "ls-files", "-s", "--", path])?,
-        _ => text(tree, &["--literal-pathspecs", "ls-tree", at, "--", path])?,
-    };
-    // `<mode> <oid> <stage>` and `<mode> blob <oid>`, then a tab.
-    let Some((meta, _)) = out.split_once('\t') else {
-        return Ok(None);
-    };
-    let mut meta = meta.split(' ');
-    let mode = meta.next().unwrap_or_default();
-    let oid = meta.find(|w| w.len() >= 40).unwrap_or_default();
-    Ok(Some(format!("{mode} {oid}")))
+/// How many paths one git is given: its arguments have a limit.
+const PATHS: usize = 200;
+
+/// The tracked files and links among `paths` of `at` (`HEAD`, a commit; `""`: the index), each as
+/// `<mode> <oid>`. One git for [`PATHS`] of them.
+fn entries(tree: &Path, at: &str, paths: &[&str]) -> Result<BTreeMap<String, String>, String> {
+    let mut got = BTreeMap::new();
+    for paths in paths.chunks(PATHS) {
+        let what = match at {
+            "" => &["--literal-pathspecs", "ls-files", "-s", "-z", "--"][..],
+            _ => &["--literal-pathspecs", "ls-tree", "-z", at, "--"],
+        };
+        let out = git(tree, &[what, paths].concat(), b"")?;
+        let out = String::from_utf8(out).map_err(|_| holds_work(tree))?;
+        for line in out.split('\0').filter(|l| !l.is_empty()) {
+            // `<mode> <oid> <stage>` and `<mode> blob <oid>`, then a tab.
+            let (meta, path) = line.split_once('\t').ok_or_else(|| holds_work(tree))?;
+            let mut meta = meta.split(' ');
+            let mode = meta.next().unwrap_or_default();
+            let oid = meta.find(|w| w.len() >= 40).unwrap_or_default();
+            got.entry(path.to_string())
+                .or_insert_with(|| format!("{mode} {oid}"));
+        }
+    }
+    Ok(got)
 }
 
 /// How many commits holding a file's bytes are asked for its mode: past them, doubt keeps it.
 const MODES: usize = 8;
 
-/// `cat-file --batch-check` over `names`, one answer each.
-fn batch(tree: &Path, names: &[String]) -> Result<Vec<String>, String> {
+/// `cat-file --batch-check` over `names`, one answer each. `By::Nobody` is asked each hour, of
+/// many commits: what a partial clone left at the remote is not fetched for it, and counts as
+/// not there.
+fn batch(tree: &Path, names: &[String], by: By) -> Result<Vec<String>, String> {
     let mut input = names.join("\n");
     input.push('\n');
-    let out = git(tree, &["cat-file", "--batch-check"], input.as_bytes())?;
+    let args = ["cat-file", "--batch-check"];
+    let mut cmd = crate::git::untrusted(tree, &args);
+    if by == By::Nobody {
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+    }
+    let out = fed(cmd, &args, input.as_bytes())?;
     let out = String::from_utf8_lossy(&out);
     Ok(out.lines().map(str::to_string).collect())
 }
 
-/// Which of `paths` are, byte for byte and in their executable bit, what one of `landed` holds
-/// there, with nothing third in the index: a staged version that is neither `HEAD`'s nor that one
-/// is work of its own. One git reads all of `landed` for all of `paths`.
-fn on_the_remote(tree: &Path, paths: &[&str], landed: &[String]) -> Result<Vec<bool>, String> {
-    let mut got = vec![false; paths.len()];
+/// For each of `paths` the first of `landed` that holds it as it is here, byte for byte and in
+/// its executable bit, with nothing third in the index: a staged version that is neither `HEAD`'s
+/// nor that one is work of its own. `None`: none does. The gits do not grow with the paths (but
+/// by [`PATHS`]), only with the commits the files are found in.
+fn on_the_remote(
+    tree: &Path,
+    paths: &[&str],
+    landed: &[String],
+    by: By,
+) -> Result<Vec<Option<String>>, String> {
+    let mut got = vec![None; paths.len()];
     if landed.is_empty() {
         return Ok(got);
     }
@@ -143,42 +226,92 @@ fn on_the_remote(tree: &Path, paths: &[&str], landed: &[String]) -> Result<Vec<b
         let exec = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0;
         #[cfg(not(unix))]
         let exec = false;
-        // No clean filter: one that drops content would call two different files equal.
-        let oid = text(tree, &["hash-object", "--no-filters", "--", path])?;
-        here.push((n, if exec { "100755" } else { "100644" }, oid));
+        here.push((n, if exec { "100755" } else { "100644" }));
     }
     if here.is_empty() {
         return Ok(got);
     }
+    // No clean filter: one that drops content would call two different files equal. The `./`
+    // keeps git from reading a name that begins with a quote as a quoted one.
+    let input: String = (here.iter())
+        .map(|(n, _)| format!("./{}\n", paths[*n]))
+        .collect();
+    let args = ["hash-object", "--no-filters", "--stdin-paths"];
+    let oids = String::from_utf8_lossy(&git(tree, &args, input.as_bytes())?).into_owned();
+    let oids: Vec<&str> = oids.lines().collect();
     let names: Vec<String> = here
         .iter()
-        .flat_map(|(n, _, _)| landed.iter().map(|at| format!("{at}:{}", paths[*n])))
+        .flat_map(|(n, _)| landed.iter().map(|at| format!("{at}:{}", paths[*n])))
         .collect();
-    let answers = batch(tree, &names)?;
-    if answers.len() != names.len() {
+    let answers = batch(tree, &names, by)?;
+    if oids.len() != here.len() || answers.len() != names.len() {
         return Err(holds_work(tree));
     }
-    for ((n, mode, oid), answers) in here.into_iter().zip(answers.chunks(landed.len())) {
-        let entry_here = format!("{mode} {oid}");
-        let fits = landed
-            .iter()
-            .zip(answers)
-            .filter(|(_, a)| a.split(' ').next() == Some(oid.as_str()));
-        for (at, _) in fits.take(MODES) {
-            if entry(tree, at, paths[n])?.as_deref() == Some(entry_here.as_str()) {
-                let index = entry(tree, "", paths[n])?;
-                got[n] = index == entry(tree, "HEAD", paths[n])?
-                    || index.as_deref() == Some(entry_here.as_str());
-                break;
+    // Each file: its entry here, and the commits with its bytes, whose mode is still to be read.
+    let mut open = Vec::new();
+    for (((n, mode), oid), answers) in here.iter().zip(oids).zip(answers.chunks(landed.len())) {
+        let fits: Vec<usize> = (answers.iter().enumerate())
+            .filter(|(_, a)| a.split(' ').next() == Some(oid))
+            .map(|(at, _)| at)
+            .take(MODES)
+            .collect();
+        if !fits.is_empty() {
+            open.push((*n, format!("{mode} {oid}"), fits));
+        }
+    }
+    if open.is_empty() {
+        return Ok(got);
+    }
+    let of: Vec<&str> = open.iter().map(|(n, ..)| paths[*n]).collect();
+    let (index, head) = (entries(tree, "", &of)?, entries(tree, "HEAD", &of)?);
+    for turn in 0..MODES {
+        let mut by_commit: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (k, (n, _, fits)) in open.iter().enumerate() {
+            if let Some(at) = fits.get(turn).filter(|_| got[*n].is_none()) {
+                by_commit.entry(*at).or_default().push(k);
             }
+        }
+        for (at, files) in by_commit {
+            let of: Vec<&str> = files.iter().map(|k| paths[open[*k].0]).collect();
+            let there = entries(tree, &landed[at], &of)?;
+            for k in files {
+                let (n, entry_here, _) = &open[k];
+                if there.get(paths[*n]) == Some(entry_here) {
+                    got[*n] = Some(landed[at].clone());
+                }
+            }
+        }
+    }
+    for (n, entry_here, _) in &open {
+        let staged = index.get(paths[*n]);
+        if staged != head.get(paths[*n]) && staged != Some(entry_here) {
+            got[*n] = None;
         }
     }
     Ok(got)
 }
 
+/// Those of `paths` that `at` has, as a file or as anything else.
+fn there(tree: &Path, at: &str, paths: &[String], by: By) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<String> = paths.iter().map(|p| format!("{at}:{p}")).collect();
+    let answers = batch(tree, &names, by)?;
+    // A name with a line break is two questions, and no answer to either.
+    if answers.len() != names.len() {
+        return Err(holds_work(tree));
+    }
+    let gone = |(name, answer): &(&String, &String)| **answer == format!("{name} missing");
+    Ok((paths.iter().zip(names.iter().zip(&answers)))
+        .filter(|(_, asked)| !gone(asked))
+        .map(|(p, _)| p.clone())
+        .collect())
+}
+
 /// The status of `tree` as deleted files, untracked ignored directories and files `landed` holds;
 /// anything else is work, and named.
-fn listing(tree: &Path, landed: &[String]) -> Result<Listing, String> {
+fn listing(tree: &Path, landed: &[String], by: By) -> Result<Listing, String> {
     // What status does not show is work, whoever else holds it (#2960).
     let hidden = crate::hidden::changed(tree).map_err(|e| format!("{}: {e}", tree.display()))?;
     if !hidden.is_empty() {
@@ -208,6 +341,8 @@ fn listing(tree: &Path, landed: &[String]) -> Result<Listing, String> {
         let (code, path) = line.split_at_checked(3).ok_or_else(|| holds_work(tree))?;
         if code == " D " {
             got.deleted.push(path.to_string());
+        } else if by == By::Nobody && code == "D  " {
+            got.unstaged.push(path.to_string());
         } else if code == "?? " && path.ends_with('/') {
             // New files of a folder `HEAD` does not ignore, each on its own.
             let inside = if landed.is_empty() {
@@ -222,32 +357,55 @@ fn listing(tree: &Path, landed: &[String]) -> Result<Listing, String> {
             let files = inside.split('\0').filter(|f| !f.is_empty());
             changed.extend(files.map(|f| (f.to_string(), true)));
             folders.push((path.to_string(), from..changed.len()));
-        } else if matches!(code, " M " | "M  " | "MM " | "?? ") {
+        } else if matches!(code, " M " | "M  " | "MM " | "?? ")
+            || (by == By::Nobody && code == "A  ")
+        {
             changed.push((path.to_string(), code == "?? "));
         } else {
             work.push(path.to_string());
         }
     }
     let paths: Vec<&str> = changed.iter().map(|(p, _)| p.as_str()).collect();
-    let same = on_the_remote(tree, &paths, landed)?;
+    let mut same = on_the_remote(tree, &paths, landed, by)?;
     let mut in_folder = vec![false; changed.len()];
     let mut taken = vec![false; changed.len()];
     for (folder, files) in folders {
         in_folder[files.clone()].fill(true);
-        match !files.is_empty() && same[files.clone()].iter().all(|s| *s) {
+        match !files.is_empty() && same[files.clone()].iter().all(Option::is_some) {
             true => taken[files].fill(true),
+            false if by == By::Nobody => work.push(folder),
             false => got.built.push(folder),
         }
     }
     for (n, (path, untracked)) in changed.into_iter().enumerate() {
-        if taken[n] || (!in_folder[n] && same[n]) {
-            got.merged.push(Merged { path, untracked });
-        } else if !in_folder[n] {
-            work.push(path);
+        match same[n].take() {
+            Some(held) if taken[n] || !in_folder[n] => got.merged.push(Merged {
+                path,
+                untracked,
+                held,
+            }),
+            _ if !in_folder[n] => work.push(path),
+            _ => {}
         }
     }
+    if let (By::Nobody, Some(newest)) = (by, landed.first()) {
+        let gone = [&got.deleted[..], &got.unstaged[..]].concat();
+        work.extend(there(tree, newest, &gone, by)?);
+        // Put back after its deletion was staged, it is a file again.
+        work.extend(
+            (got.unstaged.iter())
+                .filter(|p| tree.join(p).symlink_metadata().is_ok())
+                .cloned(),
+        );
+    }
     if !work.is_empty() {
-        return Err(differs(tree, &work));
+        return Err(match by {
+            By::GiveUp => differs(tree, &work),
+            By::Nobody => not_on_default(tree, &work),
+        });
+    }
+    if by == By::Nobody {
+        ignored_there_too(tree, &got)?;
     }
     if !got.built.is_empty() {
         ignored_at_head(tree, &got.built)?;
@@ -258,16 +416,62 @@ fn listing(tree: &Path, landed: &[String]) -> Result<Listing, String> {
 
 /// The refusal that names what keeps `tree`.
 fn differs(tree: &Path, work: &[String]) -> String {
+    format!(
+        "{}: {} differ from HEAD and from what is merged",
+        holds_work(tree),
+        named(work)
+    )
+}
+
+/// What the refusal of a tree nobody spoke for says after the tree's name.
+const DIFFERS: &str = " holds what the default branch does not: ";
+
+fn not_on_default(tree: &Path, work: &[String]) -> String {
+    format!("{}{DIFFERS}{}", tree.display(), named(work))
+}
+
+/// The files that keep a tree from being the default branch's, out of a refusal of
+/// [`prove_default`]. `None`: something else keeps it. One line, whatever a file is called.
+pub(crate) fn what_differs(why: &str) -> Option<String> {
+    let (_, files) = why.split_once(DIFFERS)?;
+    Some(files.replace(char::is_control, "?"))
+}
+
+/// The first [`NAMED`] of `work`, and how many more.
+fn named(work: &[String]) -> String {
     let named: Vec<&str> = work.iter().take(NAMED).map(String::as_str).collect();
     let more = match work.len().saturating_sub(NAMED) {
         0 => String::new(),
         n => format!(" and {n} more"),
     };
-    format!(
-        "{}: {}{more} differ from HEAD and from what is merged",
-        holds_work(tree),
-        named.join(", ")
-    )
+    format!("{}{more}", named.join(", "))
+}
+
+/// `Ok` when nothing `tree` ignores now shows once its `.gitignore` files are `HEAD`'s again: a
+/// folder only the default branch's rules ignore is on no remote, and no status names it here.
+fn ignored_there_too(tree: &Path, got: &Listing) -> Result<(), String> {
+    let changed = (got.merged.iter().map(|m| &m.path)).chain(&got.deleted);
+    let mut changed = changed.chain(&got.unstaged);
+    if !changed.any(|p| Path::new(p).file_name().is_some_and(|n| n == ".gitignore")) {
+        return Ok(());
+    }
+    let list = [
+        "ls-files",
+        "-z",
+        "-o",
+        "-i",
+        "--exclude-standard",
+        "--directory",
+    ];
+    let list = String::from_utf8(git(tree, &list, b"")?).map_err(|_| holds_work(tree))?;
+    let ignored: Vec<String> = (list.split('\0').filter(|p| !p.is_empty()))
+        .map(str::to_string)
+        .collect();
+    let shows = shows_at_head(tree, &ignored)?;
+    match shows.is_empty() {
+        true => Ok(()),
+        false => Err(not_on_default(tree, &shows)),
+    }
 }
 
 /// What [`listing`] finds.
@@ -276,11 +480,24 @@ struct Listing {
     deleted: Vec<String>,
     built: Vec<String>,
     merged: Vec<Merged>,
+    unstaged: Vec<String>,
 }
 
-/// `Ok` when every one of `dirs` is ignored by the `.gitignore` files `HEAD` holds, whatever
-/// the work tree has of them: they are laid out in an empty directory and asked there.
+/// `Ok` when every one of `dirs` is ignored by the `.gitignore` files `HEAD` holds.
 fn ignored_at_head(tree: &Path, dirs: &[String]) -> Result<(), String> {
+    match shows_at_head(tree, dirs)?.first() {
+        None => Ok(()),
+        Some(dir) => Err(differs(tree, std::slice::from_ref(dir))),
+    }
+}
+
+/// Those of `paths` (a folder with its final `/`) that the `.gitignore` files `HEAD` holds do not
+/// ignore, whatever the work tree has of them: they are laid out in an empty directory and asked
+/// there, all of `paths` in one git.
+fn shows_at_head(tree: &Path, paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     let io = |e: std::io::Error| format!("the ignore rules of HEAD: {e}");
     let gitdir =
         crate::scan::worktree_gitdir(&tree.to_string_lossy()).ok_or_else(|| holds_work(tree))?;
@@ -313,23 +530,37 @@ fn ignored_at_head(tree: &Path, dirs: &[String]) -> Result<(), String> {
     }
     let git_dir = format!("--git-dir={}", gitdir.display());
     let work_tree = format!("--work-tree={}", rules.path().display());
-    for dir in dirs {
-        if !inside(dir) {
+    for path in paths {
+        if !inside(path) {
             return Err(holds_work(tree));
         }
-        std::fs::create_dir_all(rules.path().join(dir)).map_err(io)?;
-        let args = [
-            &git_dir,
-            &work_tree,
-            "check-ignore",
-            "--no-index",
-            "-q",
-            "--",
-            dir,
-        ];
-        git(rules.path(), &args, b"").map_err(|_| differs(tree, std::slice::from_ref(dir)))?;
+        let at = rules.path().join(path);
+        // A rule such as `build/` holds for a folder alone.
+        let dir = match path.ends_with('/') {
+            true => Some(at.as_path()),
+            false => at.parent(),
+        };
+        std::fs::create_dir_all(dir.unwrap_or(rules.path())).map_err(io)?;
+        if !path.ends_with('/') && at.symlink_metadata().is_err() {
+            std::fs::write(&at, "").map_err(io)?;
+        }
     }
-    Ok(())
+    let args = [&git_dir, &work_tree, "check-ignore", "--no-index"];
+    let args = [&args[..], &["-z", "--stdin"]].concat();
+    let mut input = paths.join("\0");
+    input.push('\0');
+    let out = answer(crate::git::untrusted(rules.path(), &args), input.as_bytes())?;
+    // 1: it ignores none of them.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(failed(&args, &out));
+    }
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let ignored: BTreeSet<&str> = out.split('\0').collect();
+    Ok(paths
+        .iter()
+        .filter(|p| !ignored.contains(p.as_str()))
+        .cloned()
+        .collect())
 }
 
 /// `Ok` when the last commit of `tree` is at least [`UNTOUCHED`] old.
@@ -354,12 +585,12 @@ pub(crate) fn prove(tree: &Path, now: SystemTime) -> Result<Proof, String> {
 }
 
 /// Those of `shas` that are commits of this repository.
-fn here(tree: &Path, shas: Vec<String>) -> Result<Vec<String>, String> {
+fn here(tree: &Path, shas: Vec<String>, by: By) -> Result<Vec<String>, String> {
     if shas.is_empty() {
         return Ok(shas);
     }
     let names: Vec<String> = shas.iter().map(|s| format!("{s}^{{commit}}")).collect();
-    let answers = batch(tree, &names)?;
+    let answers = batch(tree, &names, by)?;
     Ok(shas
         .into_iter()
         .zip(answers)
@@ -396,6 +627,49 @@ pub(crate) fn prove_saved(
     landed: &[String],
     saved: &dyn Fn(&str) -> Option<bool>,
 ) -> Result<Proof, String> {
+    prove_by(tree, now, landed, saved, By::GiveUp)
+}
+
+/// How many commits of the default branch are looked through for a file: one that only an older
+/// one holds keeps its tree.
+const BACK: usize = 200;
+
+/// The default branch of `origin` and, newest first, its own commits (first parents) that the
+/// tree's `HEAD` does not have, [`BACK`] together. Read anew each time: after a forced rewrite the
+/// commits that are no longer in the branch are not in it.
+fn default_since_base(tree: &Path) -> Result<Vec<String>, String> {
+    let newest = default_branch(tree)
+        .ok_or_else(|| format!("{}: no default branch of a remote", tree.display()))?;
+    let most = format!("--max-count={BACK}");
+    // A replace ref must not make up the branch.
+    let args = ["--no-replace-objects", "rev-list", "--first-parent", &most];
+    let list = text(tree, &[&args[..], &[&newest, "--not", "HEAD"]].concat())?;
+    let older = (list.lines()).filter(|sha| *sha != newest);
+    Ok([newest.as_str()]
+        .into_iter()
+        .chain(older)
+        .map(str::to_string)
+        .collect())
+}
+
+/// [`prove`] for a tree nobody spoke for (#3100): all it holds is on the default branch of the
+/// remote, as last fetched, so neither a card nor a yes is needed. `saved` as in [`prove_saved`].
+pub(crate) fn prove_default(
+    tree: &Path,
+    now: SystemTime,
+    saved: &dyn Fn(&str) -> Option<bool>,
+) -> Result<Proof, String> {
+    let landed = default_since_base(tree)?;
+    prove_by(tree, now, &landed, saved, By::Nobody)
+}
+
+fn prove_by(
+    tree: &Path,
+    now: SystemTime,
+    landed: &[String],
+    saved: &dyn Fn(&str) -> Option<bool>,
+    by: By,
+) -> Result<Proof, String> {
     if crate::sweep::kept_by_name(tree) {
         return Err(format!("{}: a `keep` holds it", tree.display()));
     }
@@ -427,18 +701,21 @@ pub(crate) fn prove_saved(
             return Err(format!("{work}: {ahead} commit{s} on no remote{silent}"));
         }
     }
-    let landed = here(tree, landed.to_vec())?;
+    let landed = here(tree, landed.to_vec(), by)?;
     let Listing {
         deleted,
         built,
         merged,
-    } = listing(tree, &landed)?;
+        unstaged,
+    } = listing(tree, &landed, by)?;
     let proof = Proof {
         tip,
         deleted,
         built,
         merged,
+        unstaged,
         landed,
+        by,
     };
     if !proof.clean() {
         settled(tree, now)?;
@@ -453,6 +730,72 @@ pub(crate) fn prove_saved(
         }
     }
     Ok(proof)
+}
+
+/// What a [`clear`] nobody asked for put back in a tree, in the tree's own git dir, so it goes
+/// with the tree: while it is there, the removal that came after did not take the tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PutBack {
+    /// The last commit of the tree: each file is again as this has it.
+    pub tip: String,
+    /// Each changed or new file, and the commit of the default branch that holds it as it was.
+    pub files: BTreeMap<String, String>,
+    /// The files that were deleted: the default branch has none of them.
+    #[serde(default)]
+    pub deleted: Vec<String>,
+}
+
+const PUT_BACK: &str = "agent-fleet-put-back.json";
+
+impl PutBack {
+    fn of(proof: &Proof) -> Self {
+        let files = proof.merged.iter();
+        Self {
+            tip: proof.tip.clone(),
+            files: files.map(|m| (m.path.clone(), m.held.clone())).collect(),
+            deleted: [&proof.deleted[..], &proof.unstaged[..]].concat(),
+        }
+    }
+
+    /// Written whole or not at all.
+    fn write(&self, gitdir: &Path) -> Result<(), String> {
+        let io = |e: std::io::Error| format!("the record of what is put back: {e}");
+        let mut new = tempfile::NamedTempFile::new_in(gitdir).map_err(io)?;
+        let text = serde_json::to_vec_pretty(self).map_err(|e| io(e.into()))?;
+        new.write_all(&text).map_err(io)?;
+        new.as_file().sync_all().map_err(io)?;
+        new.persist(gitdir.join(PUT_BACK))
+            .map_err(|e| io(e.error))?;
+        Ok(())
+    }
+
+    /// What was put back in the tree at `path`, if anything was. An unreadable record says so.
+    pub(crate) fn said(path: &str) -> Option<String> {
+        let file = crate::scan::worktree_gitdir(path)?.join(PUT_BACK);
+        let text = match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            read => read.map_err(|e| e.to_string()),
+        };
+        let record = text.and_then(|t| serde_json::from_str::<Self>(&t).map_err(|e| e.to_string()));
+        let record = match record {
+            Ok(record) => record,
+            Err(e) => return Some(format!("{} cannot be read: {e}", file.display())),
+        };
+        let files = (record.files.iter()).map(|(f, at)| format!("{f} (in {})", short(at)));
+        let gone = (record.deleted.iter()).map(|f| format!("{f} (was deleted)"));
+        let all: Vec<String> = files.chain(gone).collect();
+        Some(format!(
+            "its cleanup put it back to its last commit {} and could not remove it then: {}; {} \
+             names all",
+            short(&record.tip),
+            named(&all).replace(char::is_control, "?"),
+            file.display()
+        ))
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
 }
 
 /// A [`clear`] that did not finish.
@@ -493,11 +836,14 @@ fn write(tree: &Path, proof: &Proof, say: &mut dyn FnMut(String)) -> Result<(), 
     // It may ask GitHub for a while, so it comes before the look: present files are written over.
     // A repository inside, a build directory's too, with work of its own.
     crate::retire::repos_pushed_in_pass(tree).map_err(|why| why.to_string())?;
-    let now = listing(tree, &proof.landed)?;
+    let now = listing(tree, &proof.landed, proof.by)?;
     if text(tree, &["rev-parse", "HEAD"])? != proof.tip
         || now.deleted != proof.deleted
         || now.built != proof.built
         || now.merged != proof.merged
+        || now.unstaged != proof.unstaged
+        // Rewritten or moved on since: the next pass proves it on the branch as it is then.
+        || (proof.by == By::Nobody && default_branch(tree).as_ref() != proof.landed.first())
     {
         return Err(changed());
     }
@@ -510,14 +856,18 @@ fn write(tree: &Path, proof: &Proof, say: &mut dyn FnMut(String)) -> Result<(), 
         ));
     }
     let merged: Vec<&str> = proof.merged.iter().map(|m| m.path.as_str()).collect();
-    if on_the_remote(tree, &merged, &proof.landed)?.contains(&false) {
+    if on_the_remote(tree, &merged, &proof.landed, proof.by)?.contains(&None) {
         return Err(changed());
+    }
+    if proof.by == By::Nobody {
+        PutBack::of(proof).write(&gitdir)?;
     }
     let tracked: Vec<&str> = proof
         .merged
         .iter()
         .filter(|m| !m.untracked)
         .map(|m| m.path.as_str())
+        .chain(proof.unstaged.iter().map(String::as_str))
         .collect();
     if !tracked.is_empty() {
         let args = [
@@ -552,7 +902,7 @@ fn write(tree: &Path, proof: &Proof, say: &mut dyn FnMut(String)) -> Result<(), 
         git(tree, &args, paths.as_bytes())?;
     }
     // Under the restored rules the ignored ones are gone from the list; the removal takes them.
-    let left = listing(tree, &[])?;
+    let left = listing(tree, &[], By::GiveUp)?;
     if !left.deleted.is_empty() || left.built.iter().any(|d| !proof.built.contains(d)) {
         return Err(changed());
     }
@@ -565,7 +915,7 @@ fn write(tree: &Path, proof: &Proof, say: &mut dyn FnMut(String)) -> Result<(), 
         // lint-allow(proof): an untracked build directory of a tree proven to hold nothing else
         std::fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    if listing(tree, &[])? != Listing::default() {
+    if listing(tree, &[], By::GiveUp)? != Listing::default() {
         return Err(changed());
     }
     Ok(())
@@ -890,5 +1240,272 @@ pub(crate) mod tests {
         std::fs::write(tree.join("src/a"), "x\nmine\n").unwrap();
         let landed = vec![default_branch(&tree).unwrap()];
         assert!(prove_landed(&tree, SystemTime::now(), &landed).is_err());
+    }
+
+    /// [`merged_tree`], where nobody spoke for the tree: its commits are `main`'s own.
+    fn landed(tree: &Path) -> Result<Proof, String> {
+        prove_default(tree, SystemTime::now(), &|_| Some(false))
+    }
+
+    /// Commits all of `co` and makes it the default branch of its remote.
+    pub(crate) fn publish(co: &Path) {
+        git_at(co, ago(7200), &["add", "-A"]);
+        git_at(
+            co,
+            ago(7200),
+            &["commit", "-q", "--allow-empty", "-m", "more"],
+        );
+        let to = ["update-ref", "refs/remotes/origin/main", "HEAD"];
+        git_at(co, ago(7200), &to);
+    }
+
+    fn write(at: &Path, file: &str, text: &str) {
+        std::fs::create_dir_all(at.join(file).parent().unwrap()).unwrap();
+        std::fs::write(at.join(file), text).unwrap();
+    }
+
+    /// #3100: what a tree nobody spoke for may hold, each beside two files the branch has.
+    #[test]
+    fn a_tree_that_holds_only_what_the_default_branch_has_is_put_back() {
+        type Make = fn(&Path, &Path);
+        let cases: [(&str, Make); 5] = [
+            ("as it is", |_, _| ()),
+            ("a staged change and a staged new file", |_, t| {
+                git_at(t, ago(0), &["add", "-A"]);
+            }),
+            ("a deleted file the branch lacks too", |co, t| {
+                std::fs::remove_file(co.join("app/b")).unwrap();
+                publish(co);
+                std::fs::remove_file(t.join("app/b")).unwrap();
+            }),
+            ("the same, staged", |co, t| {
+                std::fs::remove_file(co.join("app/b")).unwrap();
+                publish(co);
+                git_at(t, ago(0), &["rm", "-q", "app/b"]);
+            }),
+            ("the branch moved on since", |co, _| {
+                write(co, "src/a", "later\n");
+                publish(co);
+            }),
+        ];
+        for (what, make) in cases {
+            let (d, tree, _) = merged_tree();
+            make(&d.path().canonicalize().unwrap().join("co"), &tree);
+            let before = status(&tree);
+            let proof = landed(&tree).unwrap_or_else(|why| panic!("{what}: {why}"));
+            assert_eq!(status(&tree), before, "{what}: a proof writes nothing");
+            clear(&tree, &proof).unwrap();
+            assert_eq!(status(&tree), "", "{what}");
+            assert_eq!(std::fs::read_to_string(tree.join("src/a")).unwrap(), "x\n");
+            assert!(tree.join("app/b").exists() && !tree.join("new/deep/f").exists());
+            let older = usize::from(what == "the branch moved on since");
+            let said = format!("{older} of them only in an earlier commit");
+            assert!(proof.said().contains(&said), "{what}: {}", proof.said());
+        }
+    }
+
+    #[test]
+    fn a_tree_nobody_spoke_for_stays_for_one_thing_the_default_branch_lacks() {
+        type Make = fn(&Path, &Path);
+        let cases: [(&str, Make); 12] = [
+            ("app/b", |_, t| write(t, "app/b", "mine\n")),
+            ("notes.md", |_, t| write(t, "notes.md", "mine\n")),
+            ("new/", |_, t| write(t, "new/mine", "mine\n")),
+            // Staged, and then another version on disk.
+            ("new/deep/f", |_, t| {
+                write(t, "new/deep/f", "staged\n");
+                git_at(t, ago(0), &["add", "-A"]);
+                write(t, "new/deep/f", "x\n");
+            }),
+            ("src/a", |_, t| {
+                let exec = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+                std::fs::set_permissions(t.join("src/a"), exec).unwrap();
+            }),
+            // The branch still has it: deleting it is a change of its own.
+            ("app/b", |_, t| {
+                std::fs::remove_file(t.join("app/b")).unwrap()
+            }),
+            ("app/b", |_, t| git_at(t, ago(0), &["rm", "-q", "app/b"])),
+            ("app/", |_, t| {
+                git_at(t, ago(0), &["rm", "-q", "--cached", "app/b"]);
+            }),
+            // A link is not read, also where the branch has the very same one.
+            ("link", |co, t| {
+                for at in [co, t] {
+                    std::os::unix::fs::symlink("src/a", at.join("link")).unwrap();
+                }
+                publish(co);
+            }),
+            // Only a branch that was merged has it: no commit of the default branch itself.
+            ("src/a", |co, t| {
+                git_at(co, ago(7200), &["checkout", "-q", "-b", "side"]);
+                write(co, "src/a", "side\n");
+                git_at(co, ago(7200), &["commit", "-q", "-am", "side"]);
+                write(co, "src/a", "merged\n");
+                git_at(co, ago(7200), &["commit", "-q", "-am", "back"]);
+                git_at(co, ago(7200), &["checkout", "-q", "main"]);
+                git_at(
+                    co,
+                    ago(7200),
+                    &["merge", "-q", "--no-ff", "-m", "m", "side"],
+                );
+                publish(co);
+                write(t, "src/a", "side\n");
+            }),
+            // Build output is the cleanup's only under rules that `HEAD` has.
+            ("target/", |_, t| {
+                std::fs::remove_file(t.join(".gitignore")).unwrap();
+                write(t, "target/debug/bin", "x\n");
+            }),
+            // The branch's rules ignore `notes/`, `HEAD`'s do not: no status names it here, and
+            // putting `.gitignore` back would bring it up.
+            ("notes/", |co, t| {
+                let rules = "node_modules/\ntarget/\n.expo/\ngen/\n.env\nnotes/\n";
+                for at in [co, t] {
+                    write(at, ".gitignore", rules);
+                }
+                publish(co);
+                write(t, "notes/mine.md", "mine\n");
+            }),
+        ];
+        for (n, (name, make)) in cases.into_iter().enumerate() {
+            let (d, tree, _) = merged_tree();
+            assert!(landed(&tree).is_ok(), "{n}: before");
+            make(&d.path().canonicalize().unwrap().join("co"), &tree);
+            let why = landed(&tree).unwrap_err();
+            let named = what_differs(&why).unwrap_or_else(|| panic!("{n}: {why}"));
+            assert!(named.starts_with(name), "{n}, {name}: {why}");
+        }
+    }
+
+    /// New rules that ignore only what `HEAD`'s do keep nothing.
+    #[test]
+    fn what_both_rules_ignore_keeps_no_tree_nobody_spoke_for() {
+        let (d, tree, _) = merged_tree();
+        let co = d.path().canonicalize().unwrap().join("co");
+        for at in [&co, &tree] {
+            write(at, ".gitignore", "node_modules/\ntarget/\n.env\nnotes/\n");
+        }
+        publish(&co);
+        write(&tree, "target/debug/bin", "x\n");
+        write(&tree, ".env", "K=1\n");
+        let proof = landed(&tree).unwrap();
+        clear(&tree, &proof).unwrap();
+        assert_eq!(status(&tree), "");
+    }
+
+    #[test]
+    fn a_submodule_that_differs_keeps_a_tree_nobody_spoke_for() {
+        let (_d, co, tree) = tree_at("t", ago(7200));
+        let sub = co.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        git_at(&sub, ago(7200), &["init", "-q"]);
+        git_at(
+            &sub,
+            ago(7200),
+            &["commit", "-q", "--allow-empty", "-m", "s"],
+        );
+        publish(&co);
+        let at = tree.to_str().unwrap();
+        git_at(
+            &co,
+            ago(7200),
+            &["clone", "-q", "sub", &format!("{at}/sub")],
+        );
+        let why = landed(&tree).unwrap_err();
+        assert!(why.contains("sub"), "{why}");
+    }
+
+    /// The commits are read from the branch as it is now: a rewritten one takes them back, and a
+    /// removal proven before that stops.
+    #[test]
+    fn a_rewritten_default_branch_proves_nothing_of_what_it_had() {
+        let (d, tree, _) = merged_tree();
+        let co = d.path().canonicalize().unwrap().join("co");
+        let proof = landed(&tree).unwrap();
+        let back = ["update-ref", "refs/remotes/origin/main", "HEAD~1"];
+        git_at(&co, ago(7200), &back);
+        assert!(landed(&tree).is_err());
+        let stopped = clear(&tree, &proof).unwrap_err();
+        assert!(stopped.did.is_none(), "{stopped:?}");
+        assert!(tree.join("new/deep/f").exists());
+        assert_eq!(PutBack::said(tree.to_str().unwrap()), None);
+    }
+
+    /// Past [`BACK`] commits a file counts as unknown.
+    #[test]
+    fn only_so_many_commits_of_the_default_branch_are_looked_through() {
+        let (d, tree, _) = merged_tree();
+        let co = d.path().canonicalize().unwrap().join("co");
+        write(&co, "src/a", "later\n");
+        publish(&co);
+        let more = |n: usize| {
+            let mut stream = String::new();
+            for _ in 0..n {
+                stream += "commit refs/remotes/origin/main\ncommitter t <t@example.com> 1 +0000\n\
+                           data 1\nm\n";
+                if stream.matches("from ").count() == 0 {
+                    stream += "from refs/remotes/origin/main^0\n";
+                }
+                stream += "\n";
+            }
+            git(&co, &["fast-import", "--quiet"], stream.as_bytes()).unwrap();
+        };
+        // The commit with the file is the second: `BACK - 2` more put it on the last place.
+        more(BACK - 2);
+        assert!(landed(&tree).is_ok(), "{:?}", landed(&tree));
+        more(1);
+        assert!(landed(&tree).is_err());
+    }
+
+    #[test]
+    fn what_is_put_back_is_on_record_before_anything_is_written_or_nothing_is() {
+        let (_d, tree, _) = merged_tree();
+        let path = tree.to_str().unwrap();
+        let proof = landed(&tree).unwrap();
+        let record = crate::scan::worktree_gitdir(path).unwrap().join(PUT_BACK);
+        // No file can take the place of a folder.
+        std::fs::create_dir_all(record.join("x")).unwrap();
+        let stopped = clear(&tree, &proof).unwrap_err();
+        assert!(stopped.did.is_none(), "{stopped:?}");
+        assert!(tree.join("new/deep/f").exists());
+        std::fs::remove_dir_all(&record).unwrap();
+        clear(&tree, &proof).unwrap();
+        let said = PutBack::said(path).unwrap();
+        let held = short(&proof.landed[0]);
+        for part in [
+            &format!("src/a (in {held})"),
+            "new/deep/f",
+            short(&proof.tip),
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        // A give-up is somebody's word, and answers it: no record.
+        let (_d, tree, landed) = merged_tree();
+        let proof = prove_landed(&tree, SystemTime::now(), &landed).unwrap();
+        clear(&tree, &proof).unwrap();
+        assert_eq!(PutBack::said(tree.to_str().unwrap()), None);
+    }
+
+    /// The files of `tree` are `n` changed ones that `main` has.
+    pub(crate) fn many(co: &Path, tree: &Path, n: usize) {
+        for at in [co, tree] {
+            for k in 0..n {
+                write(at, &format!("many/{k}"), &format!("{k}\n"));
+            }
+        }
+        publish(co);
+    }
+
+    #[test]
+    fn the_gits_of_a_proof_do_not_grow_with_the_files() {
+        let gits = |n: usize| {
+            let (_d, co, tree) = tree_at("t", ago(7200));
+            many(&co, &tree, n);
+            let before = GITS.with(|c| c.get());
+            assert_eq!(landed(&tree).unwrap().merged.len(), n);
+            GITS.with(|c| c.get()) - before
+        };
+        assert_eq!(gits(2), gits(PATHS - 1));
     }
 }
