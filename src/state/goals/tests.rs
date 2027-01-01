@@ -347,6 +347,14 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
         outcome,
         id: "x3",
         at,
+        quoted: false,
+    };
+    let quoted = |re: Option<&'static str>, outcome| E::Close {
+        re,
+        outcome,
+        id: "x3",
+        at,
+        quoted: true,
     };
     // `c1` and `x1` are of an older attempt.
     let events = [
@@ -381,6 +389,11 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
         ("reach c2", close(Some("c2"), Reached)),
         ("drop c2", close(Some("c2"), Dropped)),
         ("late close", close(Some("c1"), Reached)),
+        ("reach quoted", quoted(None, Reached)),
+        ("drop quoted", quoted(None, Dropped)),
+        ("reach c2 quoted", quoted(Some("c2"), Reached)),
+        ("drop c2 quoted", quoted(Some("c2"), Dropped)),
+        ("late close quoted", quoted(Some("c1"), Reached)),
         ("reopen", E::Reopen { re: "x2" }),
         ("late reopen", E::Reopen { re: "x1" }),
     ];
@@ -410,6 +423,14 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
         ("closing", "reach c2", "reached", P),
         ("closing", "drop c2", "dropped", P),
         ("proposed", "drop", "dropped", PR),
+        ("proposed", "drop quoted", "dropped", PR),
+        // The coordinator, on the person's words.
+        ("open", "reach quoted", "reached", PR),
+        ("closing", "reach quoted", "reached", PR),
+        ("open", "drop quoted", "dropped", PR),
+        ("closing", "drop quoted", "dropped", PR),
+        ("closing", "reach c2 quoted", "reached", PR),
+        ("closing", "drop c2 quoted", "dropped", PR),
         ("reached", "reopen", "open", P),
         ("dropped", "reopen", "open", P),
     ];

@@ -769,6 +769,13 @@ pub const UNDO_TIME: chrono::Duration = chrono::Duration::seconds(5);
 /// typed, and the answered cards a goal's page shows, which have no time limit of their own.
 pub const LONG_OVER: chrono::Duration = chrono::Duration::minutes(10);
 
+/// What "Send it back: the lead decides" answers (#2881); `web/src/inbox.ts` writes the same.
+pub(crate) const SENT_BACK: &str = "Decide this yourself";
+
+/// How the answer of a question passed on begins when its card is sent back: "Sent back: <name>
+/// decides". `web/src/inbox.ts` reads the same.
+pub(crate) const SENT_BACK_FOR: &str = "Sent back: ";
+
 /// One Inbox row: a question from a lead or the root coordinator, open or answered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxItem {
