@@ -171,6 +171,9 @@ pub struct TaskWait {
     pub again: Option<DateTime<Utc>>,
     /// Its owner agent does not work, or it has none.
     pub idle: bool,
+    /// The task reads `waits` in place of `working`: a blocker or a task before it holds it, or
+    /// nobody works on it. An open question alone stops no agent.
+    pub holds: bool,
 }
 
 impl TaskWait {
@@ -1093,6 +1096,7 @@ impl State {
             timed: false,
             again: None,
             idle,
+            holds: idle,
         };
         let mut all = Vec::new();
         for x in self.asks.values() {
@@ -1125,7 +1129,12 @@ impl State {
             let on = on.strip_prefix("task:").unwrap_or(on);
             all.push(wait(TaskWaitKind::Inside, Some(on.to_string()), "", None));
         }
-        all.into_iter().min_by_key(|w| (w.kind, w.since))
+        let stopped = self.holding(id).next().is_some() || before.is_some();
+        let named = all.into_iter().min_by_key(|w| (w.kind, w.since))?;
+        Some(TaskWait {
+            holds: idle || stopped,
+            ..named
+        })
     }
 
     /// Who has to act on a blocker, from its `pid` and `owner` as typed.
@@ -3887,6 +3896,122 @@ mod tests {
         let text = of(&s, 52).unwrap().to_string();
         assert!(text.contains("no time is set to look again"), "{text}");
         assert!(!text.contains("outside"), "{text}");
+
+        // An open question alone, with its owner at work and at rest.
+        let mut asking = s.clone();
+        let q = serde_json::json!({"question": "which price?", "options": ["One", "Two"]});
+        put(
+            &mut asking,
+            &agent("theme-implementer"),
+            "ask.raised",
+            Some("task:acme/shop#58"),
+            1,
+            q,
+        );
+        let w = of(&asking, 58).unwrap();
+        assert!(w.kind == Operator && !w.holds, "{w:?}");
+        let listed = crate::ui::tasks(&asking, false, now);
+        let row = listed
+            .lines()
+            .find(|l| l.starts_with("task:acme/shop#58"))
+            .unwrap();
+        assert!(
+            row.contains("working") && listed.contains("Waits for the operator"),
+            "{listed}"
+        );
+        let shown = crate::ui::task(&asking, "task:acme/shop#58", now).unwrap();
+        assert!(shown.contains("state     working"), "{shown}");
+        let idle = serde_json::json!({"agent": agent("theme-implementer"), "state": "idle"});
+        put(&mut asking, "host:studio", "agent.state", None, 1, idle);
+        assert!(of(&asking, 58).unwrap().holds);
+        assert!(of(&s, 41).unwrap().holds);
+
+        // What the command line says, and that the stored state stays.
+        let listed = crate::ui::tasks(&s, false, now);
+        assert!(
+            listed.contains("waits") && listed.contains("Waits for catalogue-lead · since "),
+            "{listed}"
+        );
+        let shown = crate::ui::task(&s, "task:acme/shop#41", now).unwrap();
+        assert!(
+            shown.contains("state     waiting") && shown.contains("owner=Acme Pay support"),
+            "{shown}"
+        );
+        let under = crate::ui::waiting_tasks(&s, now);
+        assert!(under.starts_with("\nTASKS THAT WAIT\n"));
+        let mut queued = s.clone();
+        let made = serde_json::json!({"title": "later"});
+        put(
+            &mut queued,
+            "human:p",
+            "task.created",
+            Some("task:acme/shop#60"),
+            9,
+            made,
+        );
+        let after = serde_json::json!({"on": "task:acme/shop#44"});
+        put(
+            &mut queued,
+            "human:p",
+            "task.dep.added",
+            Some("task:acme/shop#60"),
+            8,
+            after,
+        );
+        assert!(of(&queued, 60).is_some());
+        assert_eq!(crate::ui::waiting_tasks(&queued, now), under);
+        assert_eq!(
+            s.tasks["task:acme/shop#41"].state(),
+            crate::event::TaskState::Working
+        );
+
+        // Of several blockers: the operator, else outside, else not said, else inside.
+        let mut more = s.clone();
+        let notes = agent("notes-writer");
+        let on = |owner: Option<&str>| serde_json::json!({"what": "more", "owner": owner});
+        put(
+            &mut more,
+            &notes,
+            "blocker.raised",
+            Some("task:acme/shop#52"),
+            3,
+            on(Some("search-implementer")),
+        );
+        assert_eq!(said(&more, 52), (NotSaid, None));
+        put(
+            &mut more,
+            &notes,
+            "blocker.raised",
+            Some("task:acme/shop#52"),
+            2,
+            on(Some("the printer")),
+        );
+        assert_eq!(said(&more, 52), (Outside, who("the printer")));
+        put(
+            &mut more,
+            &notes,
+            "blocker.raised",
+            Some("task:acme/shop#52"),
+            1,
+            on(Some("operator")),
+        );
+        assert_eq!(said(&more, 52), (Operator, None));
+
+        // An owner agent that is gone works on nothing; one named as the party stays inside.
+        let mut gone = s.clone();
+        gone.agents.remove(&agent("payments-implementer"));
+        gone.agents.remove(&agent("search-implementer"));
+        assert!(of(&gone, 41).unwrap().idle);
+        let on = serde_json::json!({"what": "its index", "owner": agent("search-implementer")});
+        put(
+            &mut gone,
+            &agent("notes-writer"),
+            "blocker.raised",
+            Some("task:acme/shop#58"),
+            1,
+            on,
+        );
+        assert_eq!(said(&gone, 58), (Inside, who("search-implementer")));
 
         // A task whose owner agent works is not said to have none.
         let working =

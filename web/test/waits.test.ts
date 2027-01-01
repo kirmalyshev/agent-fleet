@@ -2,13 +2,14 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Board} from '../src/board.ts';
+import {kanbanCards, type Fleet} from '../src/kanban.ts';
 import {taskChoices, taskRows} from '../src/tables.ts';
 import {NO_VIEW} from '../src/taskView.ts';
 import {waitWords, type TaskWait} from '../src/waits.ts';
 
 const now = new Date(2026, 5, 10, 15, 0).getTime();
 const at = (day: number, hour: number) => new Date(2026, 5, day, hour, 0).toISOString();
-const wait = (more: Partial<TaskWait>): TaskWait => ({kind: 'outside', who: 'Acme Pay support', what: 'a key', since: at(10, 11), timed: true, idle: true, ...more});
+const wait = (more: Partial<TaskWait>): TaskWait => ({kind: 'outside', who: 'Acme Pay support', what: 'a key', since: at(10, 11), timed: true, idle: true, holds: true, ...more});
 
 test('each kind says for whom, and only what helps', () => {
   assert.equal(waitWords(wait({again: at(10, 16)}), now), 'Waits for Acme Pay support, outside the fleet · since 11:00 · next look 16:00 · no agent works on it');
@@ -27,4 +28,12 @@ test('a task in work that waits is listed and filtered as waits; a hub from befo
   assert.deepEqual(states(board, ['waits']), ['task:shop/1 waits']);
   assert.deepEqual(states(board, ['working']), ['task:shop/2 working']);
   assert.deepEqual(states({...board, waits: undefined}, []), ['task:shop/1 working', 'task:shop/2 working']);
+  // A question to its lead or the operator while its agent works: the hub says it holds nothing.
+  assert.deepEqual(states({...board, waits: {'task:shop/1': wait({holds: false})}}, []), ['task:shop/1 working', 'task:shop/2 working']);
+});
+
+test('a Kanban card carries the wait, and none behind an older hub', () => {
+  const state = {agents: {}, tasks: {'task:shop/1': {phase: {kind: 'queued'}, since: at(10, 9)}}} as unknown as Fleet;
+  assert.equal(kanbanCards(state, now, {'task:shop/1': wait({})})[0].wait?.who, 'Acme Pay support');
+  assert.equal(kanbanCards(state, now)[0].wait, undefined);
 });

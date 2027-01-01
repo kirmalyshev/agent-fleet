@@ -335,11 +335,11 @@ pub fn ps(s: &State, now: DateTime<Utc>, checkouts: &crate::broadcast::Checkouts
     ps_in(s, now, checkouts, &[])
 }
 
-/// Under the agents of `ps`: the open tasks that wait, and for whom. `ui --text` leaves it out,
+/// Under the agents of `ps`: the tasks an agent holds that wait, and for whom. `ui --text` leaves it out,
 /// as its tasks say it.
 pub fn waiting_tasks(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
-    for (id, t) in &s.tasks {
+    for (id, t) in s.tasks.iter().filter(|(_, t)| t.owner().is_some()) {
         if let Some(w) = s.task_wait(id, t) {
             let _ = writeln!(out, "{id:<28} {}", visible(&w.short(now)));
         }
@@ -773,7 +773,7 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
             out,
             "{id:<28} {:<15} {:>7}  {:<36} {}{blocked}{due}",
             match (t.state(), &waits) {
-                (crate::event::TaskState::Working, Some(_)) => "waits".to_string(),
+                (crate::event::TaskState::Working, Some(w)) if w.holds => "waits".to_string(),
                 (state, _) => state_name(state),
             },
             ago(now, t.since),
@@ -1017,7 +1017,7 @@ pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     let _ = writeln!(out, "  project   {}", t.project);
     let waits = s.task_wait(id, t);
     let _ = match (t.state(), &waits) {
-        (crate::event::TaskState::Working, Some(_)) => {
+        (crate::event::TaskState::Working, Some(w)) if w.holds => {
             writeln!(out, "  state     waiting ({})", ago(now, t.since))
         }
         (state, _) => writeln!(

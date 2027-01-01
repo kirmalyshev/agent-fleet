@@ -10,6 +10,8 @@ export type TaskWait = {
   again?: string;
   /** Its owner agent does not work, or it has none. */
   idle: boolean;
+  /** The hub's word that a task in work reads `waits`: an open question alone does not make it. */
+  holds: boolean;
 };
 
 /** A time of today by the clock, of another day with its date too. */

@@ -250,7 +250,7 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let room = left_of(width, &columns);
     let rows = (all.iter())
         .map(|(id, t)| {
-            let wait = s.task_wait(id, t).map(|w| w.kind);
+            let wait = (s.task_wait(id, t)).filter(|w| w.holds).map(|w| w.kind);
             let (word, style) = match stands(s, id, t) {
                 Some(Stands::Blocked | Stands::InWork) if wait.is_some() => {
                     let word = match wait {

@@ -126,7 +126,7 @@ function everyTask(board: Board): TaskRow[] {
     // A task in work that waits is shown, filtered and sorted as `waits`; what is stored stays `working`.
     const wait = board.waits?.[id];
     const stored = taskState(t) ?? '';
-    return {id, state: wait && stored === 'working' ? 'waits' : stored, owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url, wait};
+    return {id, state: wait?.holds && stored === 'working' ? 'waits' : stored, owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url, wait};
   });
 }
 

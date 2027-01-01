@@ -3218,7 +3218,8 @@ each whether anybody has begun or who holds it. A yes on a card makes no task ye
 `agent-fleet task add <task> --queued --due <time>`.
 
 **When a task waits** (#3241), `task ls`, `ps`, `agent-fleet tui`, the board's Tasks and Kanban
-say for whom in place of plain `working`, and `task show` says it in a whole sentence. It is read
+say for whom, and `task show` says it in a whole sentence. The state reads `waits` in place of plain
+`working`, but for an open question while its agent works: a question stops no agent. It is read
 from what holds the task: an open question, a blocker, or a task before it. Name the party of a
 blocker with `--owner`:
 
@@ -3234,7 +3235,8 @@ agent-fleet block 7-release "a key for the test payments" --owner "Acme support"
 | none | `Waits, for whom is not said` |
 
 A mistyped name of an agent therefore reads as outside the fleet. Of several waits the task says
-one: the operator, else outside, else not said, else inside. The task's state and every ring stay
+one: the operator, else outside, else not said, else inside. `ps` lists the ones an agent holds;
+queued ones are in `task ls`. The task's state and every ring stay
 as they are.
 
 ## When an agent stops
