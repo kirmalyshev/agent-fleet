@@ -1721,9 +1721,20 @@ pub async fn check(
     let pays_by_key = quota_key
         .as_deref()
         .is_some_and(|k| k.starts_with(crate::fleet_config::KEY_ACCOUNT));
-    // With nobody above, how it pays does not matter: nobody else will hear of the refusal. One
-    // started by command has no profile to say it (#3260).
-    let unheard = refused_payment(s, id) && nobody_above(s, id, now);
+    // A key account's own way out goes first: `on_quota`, while a handoff can be made or is
+    // under way and none has failed.
+    let failed = matches!(eps.get(id), Some(Episode::Failed { retried: true, .. }))
+        || s.spawn_of(id)
+            .is_some_and(|sp| matches!(sp.handoff, crate::handoff::Handoff::Failed { .. }));
+    let moves = pays_by_key
+        && (replacement_open(s, id)
+            || !failed
+                && host.cfg.stuck_act
+                && s.in_tree(id)
+                && on_quota(host, s, id, now).is_some());
+    // With nobody above and no way out, how it pays does not matter: nobody else will hear of
+    // the refusal. One started by command has no profile to say it (#3260).
+    let unheard = refused_payment(s, id) && nobody_above(s, id, now) && !moves;
     // As devin's rule: only an agent that stopped inside the outage stopped for it.
     let broke = unheard
         || pays_by_key
@@ -1825,7 +1836,8 @@ pub async fn check(
         cause.until = prev.cause.until().or(cause.until);
     }
     // A refusal already told is not recorded again: a program that retries writes nothing here.
-    if cause.detail == REFUSED && !card_due(host, s, events, id) {
+    // Nor does one whose work is finished need anything paid.
+    if cause.detail == REFUSED && (task_closed(s, id) || !card_due(host, s, events, id)) {
         return Some((cause, last_n(&screen, 5)));
     }
     // A signal-written stop still owes the host's classified record (`recorded` unset), and a
@@ -6827,6 +6839,75 @@ profile = "work"
             assert!(s.agents.get(ROOT).is_none());
             pass(&host, &mut s, &mut seen).await;
             assert_eq!(!withdrawn(&host).is_empty(), gone, "{ago}");
+        }
+    }
+
+    /// With nobody above, a key account with `on_quota` still moves there and asks nobody; the
+    /// card is for one with no such way, or whose handoff failed, and for no finished agent.
+    #[tokio::test]
+    async fn a_refused_key_account_takes_on_quota_before_a_card() {
+        use crate::handoff::Handoff;
+        for (on_quota, then, asked, carded) in [
+            (true, "", 1, 0),
+            (false, "", 0, 1),
+            (true, "the handoff failed", 0, 1),
+            (false, "its task is closed", 0, 0),
+        ] {
+            let way = if on_quota { "on_quota = \"sub\"\n" } else { "" };
+            let cfg = format!(
+                "session = \"s\"\nbrief = \"b.md\"\n[profiles.or]\nkind = \"claude\"\n{way}env_file = {{ ANTHROPIC_AUTH_TOKEN = \"~/k\" }}\nprefix = \"or-\"\n[profiles.sub]\nkind = \"claude\"\n[[rules]]\nprofile = \"or\"\n"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), cfg).unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            let a = s.agents.get_mut("agent:h/s/a").unwrap();
+            a.kind = Some("claude".into());
+            let lead = a.clone();
+            s.agents.insert("agent:h/s/lead".into(), lead);
+            role(
+                &mut s,
+                "agent:h/s/lead",
+                Level::DomainLead,
+                Some("coordinator"),
+            );
+            let down = Known::AgentDown(AgentDown {
+                agent: "agent:h/s/lead".into(),
+                reason: None,
+                session: None,
+            });
+            happens(&host, &mut s, down, None).await;
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "a".into();
+            r.profile = "or".into();
+            r.issue = None;
+            r.worktree = Some(co.to_string_lossy().into_owned());
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            if then == "the handoff failed" {
+                let key = s.spawn_entry_of("agent:h/s/a").unwrap().0.to_string();
+                s.spawns.get_mut(&key).unwrap().handoff = Handoff::Failed {
+                    spawn: "x".into(),
+                    why: "no pane".into(),
+                    at: Utc::now(),
+                };
+            }
+            if then == "its task is closed" {
+                let now = Utc::now();
+                let owner = Some("agent:h/s/a".to_string());
+                let t = crate::state::task_for_test("r", "t", TaskState::Completed, owner, now);
+                s.tasks.insert("task:r/1".into(), t);
+            }
+            says(&host, &mut s, "agent:h/s/a", "error", Some(REFUSED_402)).await;
+            pass(&host, &mut s, &mut crate::stuck::Seen::default()).await;
+            let spawns = logged(&host)
+                .into_iter()
+                .filter(|e| matches!(e.body, Body::Known(Known::SpawnRequested(_))))
+                .count();
+            let case = format!("on_quota {on_quota}, {then}");
+            assert_eq!((spawns, cards(&host).len()), (asked, carded), "{case}");
         }
     }
 

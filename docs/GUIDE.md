@@ -2855,7 +2855,7 @@ host that has the file asks OpenRouter every 5 minutes what the key may still sp
 list and the board say `$12.34 left`, or `no limit set` for a key without a cap. With nothing
 left, or when claude reports `API Error: 402`, the profile takes no spawn and a stopped agent
 moves to its `on_quota` profile, as at a usage limit; with no `on_quota` its lead is told. An
-agent refused like this with nobody above it, as a coordinator, is a card in your Inbox with the
+agent refused like this with nobody above it and no `on_quota` to move to, as a coordinator, is a card in your Inbox with the
 refusal's own words; it goes once a turn of the agent ends. The
 balance of the OpenRouter account itself is not readable with an ordinary key: a capped key on
 an empty account shows money left until a request is refused. For another provider the account
