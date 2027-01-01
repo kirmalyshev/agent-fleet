@@ -55,12 +55,28 @@ pub struct Goal {
     /// The Start new text it was written from (the `re` of its `goal.created`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    /// Who ended it, and on which words (#3306). `None` while it runs, and for one that ended
+    /// before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<EndedBy>,
+    /// When the person last reopened it: words from before end it no more (#3306).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened: Option<DateTime<Utc>>,
     /// `goal.linked` (#2823), the first added first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
     /// The placed ones of its open tasks, the first first (#2576).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<Place>,
+}
+
+/// Who ended a goal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EndedBy {
+    pub by: String,
+    /// The person's words the coordinator quoted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
 }
 
 /// How many links one goal or task keeps.
@@ -277,6 +293,8 @@ pub enum PhaseEvent<'a> {
         outcome: GoalOutcome,
         id: &'a str,
         at: DateTime<Utc>,
+        /// It carries words of the person's: that they are theirs, the hub checked.
+        quoted: bool,
     },
     Reopen {
         re: &'a str,
@@ -322,6 +340,7 @@ impl GoalPhase {
                     outcome,
                     id,
                     at,
+                    ..
                 },
             ) if *re == c.id && by.person => ends(*outcome, id, *at),
             (
@@ -331,6 +350,7 @@ impl GoalPhase {
                     outcome,
                     id,
                     at,
+                    ..
                 },
             ) if by.person => ends(*outcome, id, *at),
             (
@@ -340,8 +360,30 @@ impl GoalPhase {
                     outcome: GoalOutcome::Dropped,
                     id,
                     at,
+                    ..
                 },
             ) if by.person || by.root => ends(GoalOutcome::Dropped, id, *at),
+            // The coordinator, on the person's words (#3306).
+            (
+                Self::Open,
+                E::Close {
+                    re: None,
+                    outcome,
+                    id,
+                    at,
+                    quoted: true,
+                },
+            ) if by.root => ends(*outcome, id, *at),
+            (
+                Self::Closing(c),
+                E::Close {
+                    re,
+                    outcome,
+                    id,
+                    at,
+                    quoted: true,
+                },
+            ) if by.root && re.is_none_or(|r| r == c.id) => ends(*outcome, id, *at),
             (Self::Reached { closed, .. } | Self::Dropped { closed, .. }, E::Reopen { re })
                 if re == closed && by.person =>
             {
@@ -705,10 +747,15 @@ impl Goal {
             outcome: d.outcome,
             id: &e.id,
             at: e.ts,
+            quoted: d.why.as_deref().is_some_and(|w| !w.trim().is_empty()),
         };
         if let Some(next) = self.phase.next(&close, by) {
             self.phase = next;
             self.end();
+            self.ended = Some(EndedBy {
+                by: e.actor.id.clone(),
+                words: d.why.clone(),
+            });
         }
     }
 }
@@ -841,6 +888,14 @@ impl State {
         }
     }
 
+    /// The coordinator `id`, for a move the hub tries before it logs it.
+    pub(crate) fn goal_root(&self, id: &str) -> By {
+        By {
+            root: self.is_root(id),
+            ..By::default()
+        }
+    }
+
     /// How `actor` stands to `goal` (none: a goal that is not made yet).
     pub(super) fn goal_by(&self, actor: &Actor, goal: Option<&Goal>) -> By {
         let agent = actor.kind == ActorKind::Agent;
@@ -927,6 +982,8 @@ impl State {
                 }],
                 start: e.re.clone(),
                 order: Vec::new(),
+                ended: None,
+                reopened: None,
             },
         );
     }
@@ -1132,6 +1189,8 @@ impl State {
                     && let Some(next) = g.phase.next(&PhaseEvent::Reopen { re }, by)
                 {
                     g.phase = next;
+                    g.ended = None;
+                    g.reopened = Some(e.ts);
                     g.moved = e.ts;
                 }
             }

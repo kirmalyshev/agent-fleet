@@ -15,6 +15,11 @@ pub(crate) fn guard_program() -> Result<PathBuf> {
     } else {
         crate::cmdline::this_exe()?
     };
+    installed(&exe)
+}
+
+/// The place of the program file `exe` that stays when it is installed again.
+pub(crate) fn installed(exe: &Path) -> Result<PathBuf> {
     let real = exe
         .canonicalize()
         .with_context(|| format!("find the guard's program {}", exe.display()))?;

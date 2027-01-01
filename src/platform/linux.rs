@@ -12,8 +12,8 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 
 use super::procfs::{
-    parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, socket_user,
-    stat_zombie, unless_own,
+    parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, parse_tpgid, service_unit,
+    socket_user, stat_zombie, unless_own,
 };
 use super::{BootStart, Facts, Glance, Memory, Power, Proc, Services};
 
@@ -161,6 +161,10 @@ pub fn processes() -> HashMap<u32, Proc> {
 
 fn start_ticks(pid: u32) -> Option<u64> {
     parse_stat(&of(pid, "stat")?).map(|(_, _, _, ticks, _, _)| ticks)
+}
+
+pub fn terminal_front(pid: u32) -> Option<u32> {
+    parse_tpgid(&of(pid, "stat")?)
 }
 
 pub fn started(pid: u32) -> Option<DateTime<Utc>> {

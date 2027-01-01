@@ -2,6 +2,7 @@
 //! under the same name. The hub keys the role and the unread tells by that name, so both carry
 //! over; what the old session knew travels in the handover file.
 
+pub use crate::fleet_config::coordinator_folder;
 use crate::mux::Mux;
 pub(crate) use crate::platform::started_exact as process_started;
 use crate::program::screen::session_list;
@@ -1167,9 +1168,17 @@ pub(crate) struct Prepared {
 }
 
 /// The fresh session of `agent` for `pane`: its prompt with `handover` in it, written to a file
-/// of its own, and its command, from the machine's config as it is now.
-pub(crate) fn prepare(cfg_dir: &Path, agent: &str, pane: &str, handover: &str) -> Result<Prepared> {
+/// of its own, and its command, from the machine's config as it is now. Refused, with nothing
+/// written, while the fleet's guard cannot be found.
+pub(crate) async fn prepare(
+    cfg_dir: &Path,
+    agent: &str,
+    pane: &str,
+    handover: &str,
+    at: Option<&Path>,
+) -> Result<Prepared> {
     use crate::setup;
+    crate::lean::guard::admitted(None).await?;
     let folder = coordinator_folder(cfg_dir)?;
     let dir = std::path::absolute(cfg_dir)?;
     let name = name_of(agent, pane)?.to_string();
@@ -1185,7 +1194,7 @@ pub(crate) fn prepare(cfg_dir: &Path, agent: &str, pane: &str, handover: &str) -
         Some((pane, &name)),
         ROTATED_OPENING,
         crate::fleet_config::coordinator_model(&dir)?.as_deref(),
-        &setup::lean_args(&dir)?,
+        &setup::lean_args(&dir, at)?,
     );
     let kind = argv.iter().skip_while(|a| *a != "--kind").nth(1);
     let kind = kind.context("the start command names no program")?.clone();
@@ -1958,25 +1967,8 @@ pub(crate) async fn shell_back(sock: &Mux, pane: &str, wait: Duration) {
     }
 }
 
-/// `[coordinator] cwd` as both coordinator starts use it (#1828): resolved, a folder this user
-/// can enter. `None` when the key is not set.
-pub fn coordinator_folder(cfg_dir: &Path) -> Result<Option<PathBuf>> {
-    let Some(dir) = crate::fleet_config::coordinator_config(cfg_dir)?.cwd else {
-        return Ok(None);
-    };
-    let what = || format!("coordinator.cwd {}", dir.display());
-    let real = std::fs::canonicalize(&dir).with_context(what)?;
-    if !real.is_dir() {
-        bail!("{}: not a folder", what());
-    }
-    rustix::fs::access(&real, rustix::fs::Access::EXEC_OK)
-        .map_err(std::io::Error::from)
-        .with_context(|| format!("{}: cannot be entered", what()))?;
-    Ok(Some(real))
-}
-
 /// Where `pane`'s shell stands, as the OS says, and whether it is what runs in the foreground.
-async fn pane_shell(sock: &Mux, pane: &str) -> Result<(PathBuf, bool)> {
+pub(crate) async fn pane_shell(sock: &Mux, pane: &str) -> Result<(PathBuf, bool)> {
     let got = herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await?;
     let info = &got["process_info"];
     let pid = info["shell_pid"]
