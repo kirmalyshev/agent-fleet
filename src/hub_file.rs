@@ -225,19 +225,29 @@ mod tests {
         let (_dir, paths) = folder("tok");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
-        // Let go of: nothing listens there until the second look is over.
-        drop(listener);
         let url = format!("http://{at}");
+        // Not up until the second look is over: who calls is hung up on. The test keeps the port
+        // meanwhile: another could take one it let go of.
+        let (tell, mut told) = tokio::sync::oneshot::channel::<()>();
+        let mut tell = Some(tell);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut told => break,
+                    call = listener.accept() => drop(call.unwrap()),
+                }
+            }
+            hub_on(listener).await;
+        });
         let (mut looks, mut file) = (0, Vec::new());
         keep(&paths, "web", Some(&url), |_| {
             looks += 1;
             file.push(paths.hub_file().exists());
-            let up = looks == 2;
-            async move {
-                if up {
-                    hub_on(tokio::net::TcpListener::bind(at).await.unwrap()).await;
-                }
+            if looks == 2 {
+                tell.take().unwrap().send(()).unwrap();
             }
+            std::future::ready(())
         })
         .await;
         assert_eq!(file, [false, false]);
