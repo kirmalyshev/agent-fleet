@@ -261,17 +261,22 @@ const AT_ONCE: usize = 4;
 pub(crate) enum Look {
     /// Nothing in it is unique: nobody is asked.
     Settled,
+    /// All it holds is on the default branch (#3100): its maker and lead are asked, as it may
+    /// still be somebody's, and no card is raised for it.
+    Landed,
     /// It is asked about as any other.
     Unsettled,
     /// Not known yet: nothing is asked anew about it.
     Running,
 }
 
-/// One look for a question: the tree, its HEAD, and what finds out whether it is settled.
+/// One look for a question: the tree, its HEAD, and what finds out what it is.
 pub(crate) struct Wanted {
     pub path: String,
     pub head: String,
-    pub look: Box<dyn FnOnce() -> bool + Send>,
+    /// The default branch now: a [`Look::Landed`] found on another one says nothing any more.
+    pub base: Option<String>,
+    pub look: Box<dyn FnOnce() -> Look + Send>,
 }
 
 enum Known {
@@ -279,8 +284,9 @@ enum Known {
     Running,
     Ended {
         head: String,
+        base: Option<String>,
         at: Instant,
-        settled: bool,
+        look: Look,
     },
 }
 
@@ -301,8 +307,18 @@ pub(crate) async fn looks(wanted: Vec<Wanted>, until: tokio::time::Instant) -> V
             let mut known = known();
             let fresh = match known.get(&w.path) {
                 Some(Known::Running) => true,
-                Some(Known::Ended { head, at, settled }) => {
-                    *head == w.head && at.elapsed() < if *settled { PROVED } else { UNPROVED }
+                Some(Known::Ended {
+                    head,
+                    base,
+                    at,
+                    look,
+                }) => {
+                    let (holds, kept) = match look {
+                        Look::Settled => (true, PROVED),
+                        Look::Landed => (*base == w.base, PROVED),
+                        Look::Unsettled | Look::Running => (true, UNPROVED),
+                    };
+                    holds && *head == w.head && at.elapsed() < kept
                 }
                 None => false,
             };
@@ -314,12 +330,14 @@ pub(crate) async fn looks(wanted: Vec<Wanted>, until: tokio::time::Instant) -> V
         tokio::spawn(async move {
             let turn = TURNS.acquire().await;
             // One that panicked settles nothing, and must not stay `Running`.
-            let settled = tokio::task::spawn_blocking(w.look).await.unwrap_or(false);
+            let look = tokio::task::spawn_blocking(w.look).await;
+            let look = look.unwrap_or(Look::Unsettled);
             drop(turn);
             let ended = Known::Ended {
                 head: w.head,
+                base: w.base,
                 at: Instant::now(),
-                settled,
+                look,
             };
             known().insert(w.path, ended);
             ENDED.notify_waiters();
@@ -332,9 +350,9 @@ pub(crate) async fn looks(wanted: Vec<Wanted>, until: tokio::time::Instant) -> V
         let now: Vec<Look> = {
             let known = known();
             let of = |path: &String| match known.get(path) {
-                Some(Known::Ended { settled: true, .. }) => Look::Settled,
+                Some(Known::Ended { look, .. }) => *look,
                 Some(Known::Running) => Look::Running,
-                _ => Look::Unsettled,
+                None => Look::Unsettled,
             };
             paths.iter().map(of).collect()
         };
@@ -532,11 +550,12 @@ pub(crate) mod tests {
                     Wanted {
                         path: format!("/looks/that/hang/{n}"),
                         head: head.into(),
+                        base: None,
                         look: Box::new(move || {
                             started.fetch_add(1, Ordering::SeqCst);
                             // Ends when the sender goes.
                             let _ = gate.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                            true
+                            Look::Settled
                         }),
                     }
                 })
@@ -563,6 +582,7 @@ pub(crate) mod tests {
         let wanted = vec![Wanted {
             path: "/looks/that/panic".into(),
             head: "a".into(),
+            base: None,
             look: Box::new(|| panic!("a look that fails")),
         }];
         let later = tokio::time::Instant::now() + Duration::from_secs(30);

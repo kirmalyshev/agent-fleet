@@ -2386,7 +2386,8 @@ how many worktrees may hold any of a set of resources at once.
 of type `OWNERLESS`, `ref` the path), and after 30 minutes the maker's lead, or the root
 coordinator, to look inside and remove what nothing needs. A tree neither answered for, or with
 no likely maker, goes on the host's one card: an `ask.raised` with cause `ownerless@<host>`
-listing up to 12 trees, one line each with size, age, likely maker and contents, answered
+(`not_urgent`) listing up to 12 trees, one line each with size, age, likely maker, contents and the
+first files the default branch lacks, answered
 `keep <n>` or `give up <n>` (several as `keep 1, 3; give up 2`, or `all`; a part with a word it
 cannot read, or a tree answered both ways, says nothing and is carded again). The answer reaches the
 root coordinator, which carries out a give up; the host removes nothing. A kept tree is not
@@ -2418,7 +2419,11 @@ takes the operator's answer, the one asked about the tree, or the root coordinat
 still have no owner, have nothing to lose, and run nothing but idle shells untouched for a day, or never typed into since they started.
 A tree whose commit the repository it reviewed holds and that has nothing else to lose is asked
 about by nobody (#2882): no tell, no card, and an open card is replaced by one without it or
-withdrawn; the idle cleanup takes it. A pass waits 10 s for all its trees together to find that
+withdrawn; the idle cleanup takes it. A tree that holds only what the remote's default branch has (#3100; the proof is below) is asked
+about as any other, the maker and then the lead, but goes on no card and leaves an open one: it
+stays at the lead until a file differs, and then the card is due at once. Not one with a lock that
+refuses a give-up: the cleanup would never take it. That look holds for an hour, and for as long as
+the default branch does not move. A pass waits 10 s for all its trees together to find that
 out; a tree whose look has not ended is asked about no further until a later pass hears it, and
 no second look starts beside it.
 Nothing to lose (#2348) is: every commit on a remote or in the repository it reviewed, no `keep`, rebase or bisect, and a status
@@ -2430,7 +2435,23 @@ are then put back from the index and those directories removed, by the retire it
 refusals and under its locks, unless the tree is locked or a repository inside holds unpushed
 work. Each write is logged before it is made and named in the answer, and the retire goes on as
 over a clean tree. The answer and the host's log
-name the tree and its last commit. The answer on the card counts from the moment it is given. The caller is the agent of the pane the command runs in; `--as` is not read.
+name the tree and its last commit.
+For a tree nobody gave up, on the look above and in the idle cleanup, more is asked (#3100): each
+changed, new or staged file is, in its bytes and its executable bit, one that the remote's default
+branch has in its newest commit or in one of its own (first parents, 200 at most) that `HEAD` lacks,
+read anew each time; a deleted one is not in the newest; a link, a submodule or an untracked folder
+that differs keeps the tree; and what the tree ignores the `.gitignore` files of `HEAD` ignore too.
+The cleanup asks it where it would stop at a changed file, and puts the files back as its last step,
+once nothing else refuses. What it puts back stands before that in `agent-fleet-put-back.json` in the
+tree's own git dir (`tip`, `files` with the commit that holds each, `deleted`); without that file
+nothing is written. When the removal refuses after it, the log and `doctor` say so from there.
+No cleanup takes a tree a person answered `keep` for (#3301): not the idle one, not those of
+temporary trees, temporary folders and scratchpads, and not `dev clean`. It goes by a later word of a
+person about that very tree: a give-up, or `x` in the TUI. What counts is the `ownerless.json` of every
+instance on this machine and an answer no pass wrote there yet. One that is missing keeps
+nothing, one that cannot be read keeps every such tree, and of the temporary folders and scratchpads
+those that hold a worktree; the others go as ever. The sweep's report and `doctor` name that file;
+`doctor` also names a missing one a card was raised from. The answer on the card counts from the moment it is given. The caller is the agent of the pane the command runs in; `--as` is not read.
 It closes the panes of those in panes. One outside every pane (a tab of another terminal app) is
 left running and named in the output; a repository's own `retire` script may still refuse for it.
 

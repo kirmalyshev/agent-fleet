@@ -141,6 +141,14 @@ impl tui::Fleet for Ctx {
         crate::connected::list(&self.cli.instance)
     }
 
+    fn kept(
+        &self,
+        own: &State,
+        others: &worktree::Others,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        crate::ownerless::kept(&self.paths.dir, own, others, &self.host_name())
+    }
+
     fn never_had_fleet(&self) -> bool {
         let c = &self.cli;
         // Nothing names a hub, and no instance on this machine has a fleet's file.

@@ -2225,9 +2225,11 @@ pub(crate) async fn tell_orphans(host: &Host, now: DateTime<Utc>) {
         .chain(&cards)
         .map(|(_, w)| (w.state.path.as_str(), w.state.head.as_str()))
         .collect();
-    let looks = crate::leftovers::settles(s, here, &trees, crate::leftovers::pass_limit()).await;
+    let looks =
+        crate::leftovers::settles(s, here, &trees, crate::leftovers::pass_limit(), false).await;
     let (of_tells, of_cards) = looks.split_at(tells.len());
-    let asks = (tells.iter().zip(of_tells)).filter(|(_, l)| **l == Look::Unsettled);
+    let asks =
+        (tells.iter().zip(of_tells)).filter(|(_, l)| matches!(l, Look::Unsettled | Look::Landed));
     let settled = (cards.iter().zip(of_cards)).filter(|(_, l)| **l == Look::Settled);
     for ((m, _), _) in asks.chain(settled) {
         host.publish(host.presence(Known::MsgSent(m.clone()))).await;
