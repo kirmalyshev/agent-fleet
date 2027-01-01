@@ -2783,7 +2783,10 @@ have **Yes, start**. With nothing of that it says "Nothing waits for you." and t
 reached: done, what waits for you, is in work or is held, and not started. The arrows mean only that
 way; they are no order among the tasks. A task that waits for you is not counted as in work. With a
 wait or a question of yours and nothing in work, the middle reads "The goal is on hold". The last
-box of a reached goal says when it was reached, of a dropped one "Dropped". Then come the decisions, who answers, links and what waits
+box of a reached goal says when it was reached, of a dropped one "Dropped". On an open goal,
+**Talk with the lead** follows: your words and the lead's answers, and a field. The page says who
+will get your words before you send them, the lead or, with no lead at work, the coordinator, and
+under each how far it got. The lead answers with `goal said`, at most 300 characters each. Then come the decisions, who answers, links and what waits
 for others. What the agents wrote to each other is folded at the foot (**Answer it yourself** steps
 in). **Add a link** is under **Change**. For a repository connected on the hub's machine there is
 **Rules**. That page, "Rules of <repository>", shows who says yes to a merge and who decides what,

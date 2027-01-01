@@ -38,6 +38,7 @@ import {OrderOfProjects} from './ProjectOrder.tsx';
 import {ProposalsPage} from './Proposals.tsx';
 import {BetweenLeads, DecidedByLeads} from './GoalLeads.tsx';
 import {GoalStages, isStageWait, stagesAsk} from './GoalStages.tsx';
+import {GoalTalk} from './GoalTalk.tsx';
 import {GoalTop, topOf} from './GoalTop.tsx';
 import {GoalWay} from './GoalWay.tsx';
 import {NewNotes, NotesPage} from './Notes.tsx';
@@ -748,6 +749,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
       {isRunning && !stagesAsk(goal) && <GoalTop goal={goal} board={board} now={now} paneOf={paneOf} leads={board.goals!.leads} token={token} />}
       <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} topped={top_?.said} />
       {(goal.phase !== 'proposed' || goal.tasks.length > 0) && <GoalWay goal={goal} board={board} now={now} under={isEnded ? undefined : goal.id} token={token} />}
+      {isRunning && <GoalTalk id={goal.id} lead={goal.lead} state={goal.lead && agentsOf(board)[goal.lead.agent]?.state} pane={goal.lead && !goal.lead.gone ? paneOf(goal.lead.agent) : null} token={token} skew={skew} />}
       <GoalDecisions project={goal.project} decisions={goal.decisions} all={goal.decisionsAll} failed={goal.decisionsFailed} token={token} />
       <div style={{display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))', gap: 'var(--spacing-6)', alignItems: 'start'}}>
         {(isRunning || goal.lead || goal.projectLead) && (
