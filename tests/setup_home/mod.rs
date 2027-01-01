@@ -16,13 +16,28 @@ esac
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
 # A test holds the start: no prompt box while that file is there.
 while [ -f "$HOME/start-held" ]; do sleep 0.2; done
+# A first message may name the brief's file (#3290): as the real one, it reads that file and
+# keeps the line in its session file.
+briefed() {
+  case $1 in 'The file '*' is the brief the fleet gives you'*) ;; *) return 1 ;; esac
+  brief=${1#The file }; brief=${brief%% is the brief the fleet gives you*}
+  [ -r "$brief" ] || return 1
+  sessions=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | tr -c 'A-Za-z0-9\n' '-')
+  mkdir -p "$sessions" && printf '{"type":"user","timestamp":"%s","message":{"role":"user","content":"%s"}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$sessions/stand-in.jsonl"
+}
+for message; do :; done
+turn() {
+  clear; printf '%s\n' "$1" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$1"; box
+}
 box
+briefed "$message" && turn "$message"
 while IFS= read -r line; do
   # The bash of a Mac (3.2) refuses a fraction: it would take a long prompt line by line.
   pause=0.2; [ "${BASH_VERSINFO[0]}" -ge 4 ] || pause=1
   while IFS= read -r -t "$pause" more; do line=$more; done
   [ "$line" = /exit ] && exit 0
-  clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$line"; box
+  turn "$line"
 done
 "#;
 
