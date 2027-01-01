@@ -714,6 +714,24 @@ pub(crate) enum HubSays {
     Error(String),
 }
 
+/// One answer pressed on an Inbox card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Press {
+    /// Made once per press and sent again on a retry, so the hub takes it once.
+    pub id: String,
+    pub text: String,
+    pub approve: bool,
+    /// The card sent back (#2881): "the asker should have answered this".
+    pub avoidable: bool,
+}
+
+/// An answer the hub holds: what an Undo names, and how long it may still be taken back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    pub held: String,
+    pub left: Duration,
+}
+
 /// A non-success answer from the hub. On POST it is a verdict on the event (400, 403, 409, 413,
 /// 415, 422 with an error body) and is not retried; on GET it is any non-2xx status.
 #[derive(Clone, Debug)]
@@ -1636,15 +1654,46 @@ impl Client {
         Ok(state)
     }
 
-    /// Answers an Inbox ask as the board does (`POST /board/answer`, the shared token only).
-    /// Returns the `ask.answered` id.
-    pub async fn answer(&self, ask: &str, answer: &str, approve: bool) -> Result<String> {
+    /// Answers an Inbox ask as the board does (`POST /board/answer`, the shared token only): the
+    /// hub saves it and sends it after its Undo time. `None`: it is sent, by a hub that holds
+    /// none or because the answer in force already says this.
+    pub async fn answer(&self, ask: &str, press: &Press) -> Result<Option<Held>> {
+        let mut body = serde_json::json!({ "ask": ask, "answer": press.text,
+            "approve": press.approve, "hold": true, "press": press.id });
+        if press.avoidable {
+            body["avoidable"] = true.into();
+        }
+        let body = self.board_post("/board/answer", &body).await?;
+        let held = body["held"].as_str();
+        let time = |k: &str| {
+            body[k]
+                .as_str()?
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .ok()
+        };
+        // By the hub's clock alone.
+        let left = time("until")
+            .zip(time("now"))
+            .and_then(|(u, n)| (u - n).to_std().ok());
+        Ok(held.zip(left).map(|(held, left)| Held {
+            held: held.to_string(),
+            left,
+        }))
+    }
+
+    /// Takes back a held answer (`POST /board/undo`).
+    pub async fn undo(&self, ask: &str, held: &str) -> Result<()> {
+        let body = serde_json::json!({ "ask": ask, "held": held });
+        self.board_post("/board/undo", &body).await.map(drop)
+    }
+
+    async fn board_post(&self, path: &str, body: &Value) -> Result<Value> {
         let res = self
             .send(|hub| {
                 self.http
-                    .post(format!("{hub}/board/answer"))
+                    .post(format!("{hub}{path}"))
                     .timeout(Duration::from_secs(10))
-                    .json(&serde_json::json!({ "ask": ask, "answer": answer, "approve": approve }))
+                    .json(body)
             })
             .await?;
         let status = res.status();
@@ -1656,7 +1705,17 @@ impl Client {
             }
             .into());
         }
-        Ok(body["id"].as_str().unwrap_or("").to_string())
+        Ok(body)
+    }
+
+    /// Who the board's "Send it back" names on the card of `ask`. `None`: the board has no such
+    /// button there, as on every card of a hub older than the button.
+    pub async fn send_back(&self, ask: &str) -> Result<Option<String>> {
+        let limit = Duration::from_secs(10);
+        let board: Value = (self.get_within("/board", limit).await?).json().await?;
+        let cards = board["inbox"].as_array().into_iter().flatten();
+        let card = cards.into_iter().find(|c| c["id"] == ask);
+        Ok(card.and_then(|c| c["send_back"].as_str()).map(String::from))
     }
 
     pub async fn stats(&self, since_s: i64) -> Result<Value> {

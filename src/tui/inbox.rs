@@ -1,7 +1,7 @@
 //! The Inbox: what waits for the person, in the board's order and words.
 
 use super::*;
-use crate::state::{Ask, InboxItem};
+use crate::state::{Ask, InboxItem, SENT_BACK, SENT_BACK_FOR};
 
 pub(super) const BLOCKS: &str = "Blocks work";
 pub(super) const NOT_URGENT: &str = "Not urgent";
@@ -138,6 +138,12 @@ pub(super) fn receiver(s: &State, i: &InboxItem) -> String {
     }
 }
 
+/// A card sent back, in a line.
+pub(super) fn sent_back(i: &InboxItem) -> String {
+    let decider = i.send_back.as_deref().map(short).unwrap_or("the lead");
+    format!("Sent back: {decider} decides")
+}
+
 /// "Why you", only when the asker gave a reason.
 fn why_you(ask: &Ask) -> Option<String> {
     let said = |s: &Option<String>| s.as_deref().map(str::trim).map(str::to_string);
@@ -180,6 +186,7 @@ pub(super) fn reading(
     width: usize,
     whole: bool,
     named: bool,
+    back: Option<&str>,
 ) -> Vec<Line<'static>> {
     let mut l: Vec<Line> = Vec::new();
     let add = |l: &mut Vec<Line>, line: Line, indent| l.extend(wrap(&line, width, indent));
@@ -248,23 +255,31 @@ pub(super) fn reading(
     if whole && is_open(i) {
         gap(&mut l);
         l.push(Line::raw("  w  Answer in your own words"));
+        if let Some(back) = back {
+            let line = format!("  b  Send it back: {} decides", short(back));
+            add(&mut l, Line::raw(line), 5);
+        }
     }
     if whole && let Some(why) = why_you(&i.ask) {
         gap(&mut l);
         add(&mut l, Line::raw(flat(&why)), 0);
     }
     let given = match (&i.pending, &i.answer) {
-        (Some(p), _) => Some((p.at, &p.answer)),
-        (None, Some(a)) => Some((a.at, &a.answer)),
+        (Some(p), _) => Some((p.at, &p.answer, p.avoidable)),
+        (None, Some(a)) => Some((a.at, &a.answer, a.avoidable)),
         (None, None) => None,
     };
-    if let Some((at, answer)) = given {
+    if let Some((at, answer, avoidable)) = given {
         gap(&mut l);
-        add(
-            &mut l,
-            Line::raw(flat(&format!("{} {} ago: {answer}", word(i), age(now, at)))),
-            0,
-        );
+        let back = avoidable == Some(true);
+        let said = if back && answer.starts_with(SENT_BACK_FOR) {
+            answer.clone()
+        } else if back && answer.starts_with(SENT_BACK) {
+            sent_back(i)
+        } else {
+            format!("{} {} ago: {answer}", word(i), age(now, at))
+        };
+        add(&mut l, Line::raw(flat(&said)), 0);
     }
     l
 }
@@ -323,6 +338,7 @@ pub(super) fn inbox(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             width as usize,
             false,
             app.of.is_some(),
+            None,
         ));
         l
     });

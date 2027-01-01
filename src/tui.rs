@@ -22,6 +22,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{Frame, Terminal};
 
 use crate::agent_id::short;
+use crate::client::{Held, Press};
 use crate::doctor::{Finding, Kill, findings};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
 use crate::flow::ProjectFlow;
@@ -67,8 +68,16 @@ pub trait Fleet {
     /// from the screen's snapshot, so a newer claim made since refuses it.
     async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String>;
     async fn tell(&self, agent: &str, text: &str) -> Result<String>;
-    /// Answers an Inbox ask, as the board does.
-    async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String>;
+    /// Answers an Inbox ask, as the board does. `None`: sent, with no Undo.
+    async fn answer(&self, ask: &str, press: &Press) -> Result<Option<Held>>;
+    /// Takes back a held answer.
+    async fn undo(&self, _ask: &str, _held: &str) -> Result<()> {
+        anyhow::bail!("the hub did not answer")
+    }
+    /// Who the board's "Send it back" names on the card of `ask`; `None`: it has no button.
+    async fn send_back(&self, _ask: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Hands the page to a browser of the person's; what comes back says whether one took it.
     /// `None`: none can be opened from here, as over ssh.
     fn open_page(&self, _address: &str) -> Option<mpsc::Receiver<bool>> {
@@ -728,6 +737,7 @@ async fn main_loop<F: Fleet>(
     let mut flowing = None;
     let mut removing = None;
     let mut answering = None;
+    let mut offering = None;
     let mut asking = Vec::new();
     let mut flow_at: Option<(usize, Instant)> = None;
     loop {
@@ -783,16 +793,22 @@ async fn main_loop<F: Fleet>(
             stepped(&mut app, got);
         }
         if answering.is_none()
-            && let Some((ask, text, approves)) = question::sending(&app)
+            && let Some(job) = question::job(&app)
         {
-            let fleet = &fleets[app.on];
-            answering = Some(Box::pin(async move {
-                fleet.answer(&ask, &text, approves).await
-            }));
+            answering = Some(Box::pin(question::run(&fleets[app.on], job)));
         }
         if let Some(got) = answering.as_mut().and_then(|f| f.now_or_never()) {
             answering = None;
-            question::answered(&mut app, got);
+            question::done(&mut app, got);
+        }
+        if offering.is_none()
+            && let Some(job) = question::to_offer(&mut app)
+        {
+            offering = Some(Box::pin(question::run(&fleets[app.on], job)));
+        }
+        if let Some(got) = offering.as_mut().and_then(|f| f.now_or_never()) {
+            offering = None;
+            question::done(&mut app, got);
         }
         if app.loaded.is_none_or(|t| t.elapsed() >= REFRESH) {
             app.loaded = Some(Instant::now());

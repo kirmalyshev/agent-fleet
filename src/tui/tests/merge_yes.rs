@@ -65,9 +65,14 @@ impl Real {
         e.id
     }
 
-    /// Whether the hub has the answer to `ask` as an approval; `None`: it has none.
+    /// Whether the hub has the answer to `ask` as an approval; `None`: it has none. One it holds
+    /// counts: it is sent as it is held.
     async fn record(&self, ask: &str) -> Option<(String, bool)> {
         let s = self.client.state().await.unwrap();
+        if let Some(p) = s.asks[ask].pending() {
+            assert_eq!(s.asks[ask].merge_yes_at(), None, "not yet a yes");
+            return Some((p.answer.clone(), p.approve));
+        }
         let a = s.asks[ask].answered()?;
         // The merge's own reading of the card agrees with the flag wherever a mark is.
         if a.ask.merge_yes.is_some() {
@@ -90,8 +95,11 @@ impl Fleet for Real {
     async fn tell(&self, _: &str, _: &str) -> Result<String> {
         unreachable!()
     }
-    async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String> {
-        self.client.answer(ask, text, approve).await
+    async fn answer(&self, ask: &str, press: &Press) -> Result<Option<Held>> {
+        self.client.answer(ask, press).await
+    }
+    async fn undo(&self, ask: &str, held: &str) -> Result<()> {
+        self.client.undo(ask, held).await
     }
     fn cli(&self) -> Vec<String> {
         vec!["agent-fleet".into()]
@@ -131,9 +139,9 @@ async fn typed(app: &mut App, hub: &[Real; 1], keys: &str) {
 
 /// Sends what is under way and reads the fleet again, as the main loop does.
 async fn sent(app: &mut App, hub: &[Real; 1]) {
-    let (ask, text, approves) = question::sending(app).expect("an answer under way");
-    let got = hub[0].answer(&ask, &text, approves).await;
-    question::answered(app, got);
+    let job = question::job(app).expect("a write under way");
+    let got = question::run(&hub[0], job).await;
+    question::done(app, got);
     refresh(app, hub).await;
 }
 
@@ -234,7 +242,7 @@ async fn a_card_of_two_merges_names_both_and_its_yes_is_of_both() {
         // Where it is not whole on the screen, y sends nothing.
         screen(&app, &hub, (30, 3));
         typed(&mut app, &hub, "y").await;
-        assert!(question::sending(&app).is_none());
+        assert!(question::job(&app).is_none());
         screen(&app, &hub, SIZES[0]);
         typed(&mut app, &hub, "y").await;
         sent(&mut app, &hub).await;
@@ -359,12 +367,14 @@ async fn whatever_is_pressed_the_screen_says_what_the_hub_will_have() {
         for _ in 0..300 {
             typed(&mut app, &hub, KEYS[any(KEYS.len())]).await;
             let shown = screen(&app, &hub, SIZES[0]);
-            let Some((ask, text, _)) = question::sending(&app) else {
+            let Some(question::Job::Answer(ask, press)) = question::job(&app) else {
                 continue;
             };
             assert!(shown.contains("Sending to"), "{shown}");
             // Back to the line `y` was pressed on.
-            question::answered(&mut app, Err(anyhow::anyhow!("not yet")));
+            let refused = question::Got::Answered(Err(anyhow::anyhow!("not yet")));
+            question::done(&mut app, refused);
+            let text = press.text;
             let o = app.open.as_mut().unwrap();
             let has_mark = o.item.ask.merge_yes.is_some();
             if matches!(o.step, question::Step::Writing(_)) {
@@ -388,4 +398,42 @@ async fn whatever_is_pressed_the_screen_says_what_the_hub_will_have() {
         }
     }
     assert!(yes > 5 && no > 5 && marked > 10, "{yes} {no} {marked}");
+}
+
+/// The terminal sends as the board does: held, so an approval taken back leaves none, and one
+/// left alone is sent as the approval.
+#[tokio::test]
+async fn an_approval_undone_leaves_no_approval() {
+    let hub = Real::new().await;
+    let ask = hub[0]
+        .raise("Merge acme/shop#7?", &OPTIONS, OPTIONS[0], &[(7, HEAD)])
+        .await;
+    let mut app = opened_on(&hub, &ask).await;
+    typed(&mut app, &hub, "⏎1y").await;
+    sent(&mut app, &hub).await;
+    assert_eq!(hub[0].record(&ask).await, Some(("Yes, merge".into(), true)));
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(shown.contains("Sent. u undo"), "{shown}");
+
+    typed(&mut app, &hub, "u").await;
+    sent(&mut app, &hub).await;
+    assert_eq!(hub[0].record(&ask).await, None, "no approval is left");
+    let s = hub[0].client.state().await.unwrap();
+    assert_eq!(s.asks[&ask].merge_yes_at(), None);
+    assert!(s.asks[&ask].answered().is_none());
+    let shown = screen(&app, &hub, SIZES[0]);
+    assert!(shown.contains("Taken back: nothing was sent."), "{shown}");
+
+    // Pressed again it is a new press. Left alone it is sent, as the approval.
+    typed(&mut app, &hub, "1y").await;
+    sent(&mut app, &hub).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5100)).await;
+    // Any press sends what is due first.
+    let late = hub[0].client.undo(&ask, "none").await.unwrap_err();
+    assert!(late.to_string().contains("too late to undo"), "{late}");
+    let s = hub[0].client.state().await.unwrap();
+    let a = s.asks[&ask].answered().expect("sent");
+    assert!(a.approve && s.asks[&ask].merge_yes_at().is_some());
+    typed(&mut app, &hub, "u").await;
+    assert!(question::job(&app).is_none(), "its time is over");
 }

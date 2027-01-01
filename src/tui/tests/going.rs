@@ -155,7 +155,7 @@ async fn an_open_question_and_its_words_wait_for_the_way_back() {
     );
     send(&mut app, &hub).await;
     keys(&mut app, &hub, "g⎋").await;
-    assert!(matches!(step(&app), At::Sent(_)));
+    assert!(matches!(step(&app), At::Sent(..)));
 }
 
 #[tokio::test]

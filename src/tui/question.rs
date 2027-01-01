@@ -4,7 +4,7 @@
 use super::*;
 use crate::event::MergeYes;
 use crate::pr_lifecycle::short_sha;
-use crate::state::{Ask, InboxItem};
+use crate::state::{Ask, InboxItem, SENT_BACK};
 
 /// What words are typed for. They belong to it: a field never opens with the words of another.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,6 +26,8 @@ pub(super) struct Answer {
     pub(super) text: String,
     /// Typed, and for what; a picked one has nothing to give back.
     typed: Option<For>,
+    /// The card sent back to who decides (#2881).
+    back: bool,
 }
 
 impl Answer {
@@ -33,6 +35,7 @@ impl Answer {
         Self {
             text: option,
             typed: None,
+            back: false,
         }
     }
 
@@ -41,6 +44,8 @@ impl Answer {
     /// after `A`, never a pick or the words of an answer.
     fn approves(&self, ask: &Ask) -> bool {
         match &ask.merge_yes {
+            // A card sent back is no yes to what it asked.
+            _ if self.back => false,
             // Trimmed, as the hub takes it.
             Some(mark) => mark.is_yes(self.text.trim()),
             None => self.typed == Some(For::Approval),
@@ -73,7 +78,17 @@ pub(super) enum Step {
     /// Asked back: only `y` sends.
     Asking(Answer),
     Sending(Answer),
-    Sent(Answer),
+    /// With what an Undo needs, where the hub holds it.
+    Sent(Answer, Option<Undo>),
+    /// The Undo is on its way.
+    Undoing(Answer, Undo),
+}
+
+/// A held answer, while it can be taken back.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Undo {
+    pub(super) held: String,
+    pub(super) until: Instant,
 }
 
 pub(super) enum Move {
@@ -85,8 +100,12 @@ pub(super) enum Move {
     Yes,
     /// Any other key: nothing goes out.
     No,
-    Sent,
+    Sent(Option<Undo>),
     Failed,
+    Undo,
+    Undone,
+    /// The Undo came too late: the answer went out.
+    Late,
 }
 
 impl Step {
@@ -104,8 +123,12 @@ impl Step {
             (Step::Writing(_), Move::No) => Step::Reading,
             (Step::Asking(a), Move::Yes) => Step::Sending(a.clone()),
             (Step::Asking(a), Move::No) => back(a),
-            (Step::Sending(a), Move::Sent) => Step::Sent(a.clone()),
+            (Step::Sending(a), Move::Sent(undo)) => Step::Sent(a.clone(), undo),
             (Step::Sending(a), Move::Failed) => back(a),
+            (Step::Sent(a, Some(u)), Move::Undo) => Step::Undoing(a.clone(), u.clone()),
+            (Step::Undoing(a, _), Move::Undone) => back(a),
+            (Step::Undoing(a, _), Move::Late) => Step::Sent(a.clone(), None),
+            (Step::Undoing(a, u), Move::Failed) => Step::Sent(a.clone(), Some(u.clone())),
             _ => return None,
         })
     }
@@ -122,6 +145,20 @@ pub(super) struct Open {
     pub(super) words: Words,
     /// Why the last answer did not go out.
     pub(super) refused: Option<Unsent>,
+    /// The id of the last press, and what it said: the same words again are the same press.
+    press: Option<(String, String)>,
+    /// Who the board's "Send it back" names here.
+    back: Option<String>,
+    /// The name this state gives that button, as the hub was last asked about it.
+    asked_back: Option<String>,
+    /// An Undo pressed on an answer held from before this screen, and what became of one.
+    undo: Option<Taking>,
+}
+
+/// An Undo of an answer that this screen did not send, and the word on any Undo that failed.
+enum Taking {
+    Held(String),
+    Failed(String),
 }
 
 /// Why an answer did not go out, as far as it is known.
@@ -160,6 +197,10 @@ pub(super) fn open(app: &mut App, item: InboxItem) {
         last: Default::default(),
         words,
         refused: None,
+        press: None,
+        back: None,
+        asked_back: None,
+        undo: None,
     });
 }
 
@@ -186,7 +227,7 @@ pub(super) struct Left {
 
 /// Nothing is typed, asked back or on its way: a letter is a key here, not a word.
 pub(super) fn at_rest(app: &App) -> bool {
-    (app.open.as_ref()).is_none_or(|o| matches!(o.step, Step::Reading | Step::Sent(_)))
+    (app.open.as_ref()).is_none_or(|o| matches!(o.step, Step::Reading | Step::Sent(..)))
 }
 
 pub(super) fn leave(app: &mut App) -> Option<Left> {
@@ -220,6 +261,18 @@ fn settled(app: &App, o: &Open) -> Option<String> {
     let Some(i) = all.iter().find(|i| i.id == o.item.id) else {
         return Some("this question no longer waits for you.".into());
     };
+    // This screen's own press, whose reply was lost: the hub takes the same one once.
+    let mine = o.press.as_ref().map(|(id, _)| id);
+    let hold = app.state.asks.get(&i.id).and_then(|a| {
+        let waits = a.pending().map(|p| &p.hold);
+        waits.or_else(|| match a {
+            crate::state::AskState::Answered(a) => a.hold.as_ref(),
+            _ => None,
+        })
+    });
+    if mine.is_some() && hold.map(|h| &h.press) == mine {
+        return None;
+    }
     let given = (i.pending.as_ref().map(|p| &p.answer)).or(i.answer.as_ref().map(|a| &a.answer))?;
     let given = named(&i.ask, given);
     Some(format!("this question is already answered: “{given}”."))
@@ -257,7 +310,7 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
     let Some(o) = &app.open else { return };
     match (&o.step, code) {
         // Nothing but its end moves an answer under way.
-        (Step::Sending(_), _) => {}
+        (Step::Sending(_) | Step::Undoing(..), _) => {}
         // What is not on the screen is not sent.
         (Step::Asking(_), KeyCode::Char('y')) if !asked_whole(app, o) => {}
         (Step::Asking(_), KeyCode::Char('y')) => {
@@ -266,7 +319,11 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
             if settled {
                 o.refused = Some(Unsent::Settled);
                 o.go(Move::No);
-            } else {
+            } else if let Step::Asking(a) = &o.step {
+                let text = a.text.clone();
+                if o.press.as_ref().is_none_or(|(_, said)| *said != text) {
+                    o.press = Some((ulid::Ulid::new().to_string(), text));
+                }
                 o.go(Move::Yes);
             }
         }
@@ -277,7 +334,7 @@ pub(super) fn key(app: &mut App, code: KeyCode) {
             let what = what.clone();
             write(app.open.as_mut().expect("open above"), code, what)
         }
-        (Step::Reading | Step::Sent(_), _) => read(app, code),
+        (Step::Reading | Step::Sent(..), _) => read(app, code),
     }
 }
 
@@ -297,6 +354,7 @@ fn write(o: &mut Open, code: KeyCode, what: For) {
             o.go(Move::Say(Answer {
                 text,
                 typed: Some(what),
+                back: false,
             }));
         }
         KeyCode::Backspace => {
@@ -307,13 +365,35 @@ fn write(o: &mut Open, code: KeyCode, what: For) {
     }
 }
 
+/// The answer held on this question that `u` takes back now: this screen's own while its time
+/// runs, or one the hub holds from before.
+fn undoable(o: &Open) -> Option<&str> {
+    match &o.step {
+        Step::Sent(_, Some(u)) => (Instant::now() < u.until).then_some(u.held.as_str()),
+        Step::Reading if !matches!(o.undo, Some(Taking::Held(_))) => {
+            o.item.pending.as_ref().map(|p| p.held.as_str())
+        }
+        _ => None,
+    }
+}
+
 fn read(app: &mut App, code: KeyCode) {
     let Some(o) = &mut app.open else { return };
     let can = is_open(&o.item) && matches!(o.step, Step::Reading);
+    if code == KeyCode::Char('u')
+        && let Some(held) = undoable(o).map(str::to_string)
+    {
+        if !o.go(Move::Undo) {
+            o.undo = Some(Taking::Held(held));
+        } else {
+            o.undo = None;
+        }
+        return;
+    }
     match code {
         // An answered one is done with: the list goes on with the next that is open.
         KeyCode::Esc => {
-            let done = matches!(o.step, Step::Sent(_));
+            let done = matches!(o.step, Step::Sent(..));
             let id = o.item.id.clone();
             close(app);
             if done {
@@ -331,6 +411,19 @@ fn read(app: &mut App, code: KeyCode) {
         KeyCode::Char('w') if can => {
             o.refused = None;
             o.go(Move::Write(For::Own));
+        }
+        KeyCode::Char('b') if can && o.back.is_some() => {
+            o.refused = None;
+            // Words typed go with it, as on the board.
+            let words = o.words.get(&For::Own).map(|w| w.trim().to_string());
+            let text = match words.filter(|w| !w.is_empty()) {
+                Some(words) => format!("{SENT_BACK} — {words}"),
+                None => SENT_BACK.to_string(),
+            };
+            o.go(Move::Pick(Answer {
+                back: true,
+                ..Answer::picked(text)
+            }));
         }
         KeyCode::Char('A') if can => {
             o.refused = None;
@@ -368,32 +461,129 @@ pub(super) fn paste(app: &mut App, text: &str) {
     }
 }
 
-/// The answer on its way: the question's id, what is sent, and whether it approves.
-pub(super) fn sending(app: &App) -> Option<(String, String, bool)> {
+/// What the screen waits for the hub to do or say.
+pub(super) enum Job {
+    Answer(String, Press),
+    Undo(String, String),
+    SendBack(String),
+}
+
+/// What the hub said to a job.
+pub(super) enum Got {
+    Answered(Result<Option<Held>>),
+    Undone(String, Result<()>),
+    SendBack(String, Result<Option<String>>),
+}
+
+pub(super) async fn run(fleet: &impl Fleet, job: Job) -> Got {
+    match job {
+        Job::Answer(ask, press) => Got::Answered(fleet.answer(&ask, &press).await),
+        Job::Undo(ask, held) => {
+            let got = fleet.undo(&ask, &held).await;
+            Got::Undone(ask, got)
+        }
+        Job::SendBack(ask) => {
+            let got = fleet.send_back(&ask).await;
+            Got::SendBack(ask, got)
+        }
+    }
+}
+
+/// The write on its way.
+pub(super) fn job(app: &App) -> Option<Job> {
     let o = app.open.as_ref()?;
-    match &o.step {
-        Step::Sending(a) => Some((o.item.id.clone(), a.text.clone(), a.approves(&o.item.ask))),
+    let ask = o.item.id.clone();
+    match (&o.step, &o.undo) {
+        (Step::Sending(a), _) => {
+            let press = Press {
+                id: o.press.as_ref()?.0.clone(),
+                text: a.text.clone(),
+                approve: a.approves(&o.item.ask),
+                avoidable: a.back,
+            };
+            Some(Job::Answer(ask, press))
+        }
+        (Step::Undoing(_, u), _) => Some(Job::Undo(ask, u.held.clone())),
+        (_, Some(Taking::Held(held))) => Some(Job::Undo(ask, held.clone())),
         _ => None,
     }
 }
 
-/// What the hub said to the answer.
-pub(super) fn answered(app: &mut App, got: Result<String>) {
+/// The hub is asked who "Send it back" names once for each name the state gives that button, so
+/// a hub older than the button shows no key.
+pub(super) fn to_offer(app: &mut App) -> Option<Job> {
+    let o = app.open.as_mut()?;
+    if o.asked_back == o.item.send_back || !is_open(&o.item) {
+        return None;
+    }
+    o.asked_back = o.item.send_back.clone();
+    o.back = None;
+    o.asked_back.as_ref()?;
+    Some(Job::SendBack(o.item.id.clone()))
+}
+
+/// What the hub said.
+pub(super) fn done(app: &mut App, got: Got) {
     let Some(o) = &mut app.open else { return };
     match got {
-        Ok(_) => {
-            if o.go(Move::Sent) {
-                o.words.clear();
+        Got::SendBack(ask, got) if ask == o.item.id => match got {
+            Ok(back) => o.back = back,
+            // Asked again at the next turn.
+            Err(_) => o.asked_back = None,
+        },
+        Got::SendBack(..) => {}
+        Got::Answered(Ok(held)) => {
+            let undo = held.map(|h| Undo {
+                held: h.held,
+                until: Instant::now() + h.left,
+            });
+            // Words are kept while an Undo can give them back.
+            let sent = undo.is_none();
+            o.undo = None;
+            if o.go(Move::Sent(undo)) {
+                if sent {
+                    o.words.clear();
+                }
                 app.loaded = None;
             }
         }
-        Err(e) => {
+        Got::Answered(Err(e)) => {
             if o.go(Move::Failed) {
                 o.refused = Some(why_not(&e));
                 // Read again now: it may have been answered meanwhile, which says more.
                 app.loaded = None;
             }
         }
+        Got::Undone(ask, got) if ask == o.item.id => {
+            let given = match &o.step {
+                Step::Undoing(a, _) => Some(a.text.clone()),
+                _ => o.item.pending.as_ref().map(|p| p.answer.clone()),
+            };
+            let given = given.map(|g| named(&o.item.ask, &g).to_string());
+            o.undo = None;
+            match got {
+                Ok(()) => {
+                    o.go(Move::Undone);
+                    // The next press of the same words is a new one.
+                    o.press = None;
+                    o.item.pending = None;
+                    app.say("Taken back: nothing was sent.");
+                }
+                Err(e) => {
+                    let late = (e.downcast_ref::<crate::client::Refused>())
+                        .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT);
+                    o.go(if late { Move::Late } else { Move::Failed });
+                    o.undo = Some(Taking::Failed(match (late, given) {
+                        (true, Some(given)) => {
+                            format!("Undo came too late: “{given}” was already sent.")
+                        }
+                        _ => format!("Undo did not reach the hub: {e:#}"),
+                    }));
+                }
+            }
+            app.loaded = None;
+        }
+        Got::Undone(..) => {}
     }
 }
 
@@ -458,6 +648,9 @@ fn said(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
 fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
     let on = app.label_at(app.on);
     let mut out: Vec<Line> = Vec::new();
+    if let Some(Taking::Failed(why)) = &o.undo {
+        out.push(Line::styled(flat(&format!("{on}{why}")), waits()));
+    }
     if let Some(why) = &o.refused {
         out.push(Line::styled(
             flat(&format!("{on}{}", unsent(app, o, why))),
@@ -486,7 +679,16 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
                 Some(_) => &a.text,
             };
             let approves = a.approves(&o.item.ask);
+            let decider = o.back.as_deref().map(short).unwrap_or("the lead");
             let ask = match &o.item.ask.merge_yes {
+                _ if a.back => {
+                    let words = a.text.strip_prefix(SENT_BACK).unwrap_or_default();
+                    let words = match words.strip_prefix(" — ") {
+                        Some(words) => format!(", with “{words}”"),
+                        None => String::new(),
+                    };
+                    format!("{on}Send it back: {decider} decides{words}?   ")
+                }
                 Some(mark) if approves => {
                     format!("{on}Approve {}?   ", merges(&app.state, mark))
                 }
@@ -509,12 +711,22 @@ fn status(app: &App, o: &Open, width: usize) -> Vec<Line<'static>> {
             });
         }
         Step::Sending(_) => out.push(Line::raw(format!("{on}Sending to {to} …"))),
-        Step::Sent(_) => out.push(Line::styled(
-            format!("{on}Sent to {to}."),
-            Style::new().bold(),
-        )),
+        Step::Sent(a, _) => {
+            let said = match (a.back, undoable(o)) {
+                (true, _) => sent_back(&o.item),
+                (false, Some(_)) => "Sent.".into(),
+                (false, None) => format!("Sent to {to}."),
+            };
+            let mut line = vec![Span::styled(format!("{on}{said}"), Style::new().bold())];
+            if undoable(o).is_some() {
+                line.push(Span::raw("   "));
+                line.extend(keys_line(&[("u", "undo")]).spans);
+            }
+            out.push(Line::from(line));
+        }
+        Step::Undoing(..) => out.push(Line::raw(format!("{on}Taking it back …"))),
     }
-    let quiet = out.is_empty() || matches!(o.step, Step::Sent(_));
+    let quiet = out.is_empty() || matches!(o.step, Step::Sent(..));
     let note = app.fresh_note().filter(|_| quiet);
     out.extend(note.map(|n| Line::raw(n.to_string())));
     out
@@ -529,6 +741,8 @@ fn keys_of(app: &App, o: &Open, width: usize) -> Line<'static> {
         _ => {
             let can = is_open(&o.item) && o.step == Step::Reading;
             keys.extend(can.then_some(("A", "approve")));
+            let held = o.step == Step::Reading && undoable(o).is_some();
+            keys.extend(held.then_some(("u", "undo")));
             keys.extend((o.last.get() > 0).then_some(("↑ ↓", "scroll")));
             keys.extend(goal.then_some(("g", "its goal")));
             keys.extend(pane.then_some(("p", "its pane")));
@@ -575,7 +789,15 @@ pub(super) fn draw_open(f: &mut Frame, app: &App, o: &Open, on: &str, now: DateT
     .areas(area);
     let (all, at) = place(&app.state, &o.item.id);
     let of = at.map_or(String::new(), |at| format!(" {} of {}", at + 1, all.len()));
-    let lines = reading(&app.state, &o.item, now, width, true, false);
+    let lines = reading(
+        &app.state,
+        &o.item,
+        now,
+        width,
+        true,
+        false,
+        o.back.as_deref(),
+    );
     let room = body.height as usize;
     let last = lines.len().saturating_sub(room);
     o.last.set(last);
