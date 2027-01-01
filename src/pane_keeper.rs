@@ -3,7 +3,8 @@
 //! two sockets of the page, so that what is sent again is not typed twice.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+#[cfg(test)]
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::mux::view::{Broke, Fault, Proof, View};
+use crate::mux::view::{Broke, Fault, Proof, SILENT, View};
 use crate::pane_failures::Failures;
 use crate::pane_input::{
     self, AT_PROMPT, BEHIND, Fate, Gate, Input, Sent, confirmed, printable, refused_keys, wall_ms,
@@ -383,7 +384,7 @@ impl Joined {
 pub(crate) struct Real<G> {
     gate: G,
     target: View,
-    has_begun: AtomicBool,
+    begun: Mutex<Option<Instant>>,
 }
 
 impl<G> Real<G> {
@@ -391,7 +392,7 @@ impl<G> Real<G> {
         Real {
             gate,
             target: target.clone(),
-            has_begun: AtomicBool::new(false),
+            begun: Mutex::default(),
         }
     }
 }
@@ -407,14 +408,14 @@ impl<G: Gate> Hand for Real<G> {
         let gate = Awake {
             gate: &self.gate,
             began: (Instant::now(), wall_ms()),
-            has_begun: &self.has_begun,
+            begun: &self.begun,
         };
-        self.has_begun.store(false, Relaxed);
+        *self.begun.lock().unwrap_or_else(|e| e.into_inner()) = None;
         pane_input::one_try(&gate, &self.target, input, part, until, free).await
     }
 
-    fn has_begun(&self) -> bool {
-        self.has_begun.load(Relaxed)
+    fn begun(&self) -> Option<Instant> {
+        *self.begun.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn new_call(&self) -> bool {
@@ -440,20 +441,20 @@ fn slept((then, wall): (Instant, u64), now: u64, slept: Duration) -> bool {
 struct Awake<'a, G> {
     gate: &'a G,
     began: (Instant, u64),
-    has_begun: &'a AtomicBool,
+    begun: &'a Mutex<Option<Instant>>,
 }
 
 impl<G: Gate> Gate for Awake<'_, G> {
-    async fn may(&self) -> Result<(), Fault> {
-        self.gate.may().await?;
+    async fn may(&self) -> Result<bool, Fault> {
+        let says = self.gate.may().await?;
         match slept(self.began, wall_ms(), Times::REAL.slept) {
             true => Err(Fault::new(Proof::Late, TOO_LATE)),
-            false => Ok(()),
+            false => Ok(says),
         }
     }
 
     fn writes(&self) {
-        self.has_begun.store(true, Relaxed);
+        *self.begun.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
     fn asks_since(&self) -> Option<u64> {
@@ -480,8 +481,8 @@ pub(crate) trait Hand: Sync {
         until: Instant,
         free: Option<Duration>,
     ) -> impl Future<Output = Result<(), Fault>> + Send;
-    /// Whether the last try came as far as its write.
-    fn has_begun(&self) -> bool;
+    /// When the write of the last try began, if it came so far.
+    fn begun(&self) -> Option<Instant>;
     /// The next part is another call. Whether the multiplexer types a call only once.
     fn new_call(&self) -> bool;
     /// Since when the agent is known to ask something, by the clock of `now`.
@@ -501,6 +502,8 @@ pub(crate) struct Times {
     pub(crate) long: Duration,
     /// How long the pane was without one before.
     pub(crate) free: Duration,
+    /// How long that holds for what waits behind it: an answer may take longer.
+    pub(crate) proof: Duration,
     /// What the call under way has when the program ends.
     pub(crate) last: Duration,
     /// How often the clock is looked at, and by how much it jumps after a sleep.
@@ -514,6 +517,7 @@ impl Times {
         pause: Duration::from_millis(50),
         long: Duration::from_millis(300),
         free: Duration::from_millis(500),
+        proof: SILENT,
         // Within `LAST`, with time left to send the word.
         last: Duration::from_millis(400),
         tick: Duration::from_secs(1),
@@ -552,9 +556,9 @@ struct Keeper<'a, H> {
     way: u64,
     /// What is queued came in behind a call that was held.
     is_behind: bool,
-    /// A held call was typed after the pane was free for long enough, and the queue is not
-    /// empty since: what is in it needs one look.
-    is_proved: bool,
+    /// When a held call was typed after the pane was free for long enough, and the queue is not
+    /// empty since: for `Times::proof` what is in it needs one look.
+    proved: Option<Instant>,
     /// The two clocks as last looked at.
     clocks: (Instant, u64),
     /// Up to when what was pressed is refused: the machine slept then.
@@ -582,7 +586,7 @@ pub(crate) async fn keep(
         gap: unknown.into_iter().collect(),
         way,
         is_behind: false,
-        is_proved: false,
+        proved: None,
         clocks,
         slept: None,
         last: None,
@@ -732,7 +736,7 @@ impl<H: Hand> Keeper<'_, H> {
     fn drop_line(&mut self) {
         self.out = None;
         self.queue.clear();
-        (self.is_behind, self.is_proved) = (false, false);
+        (self.is_behind, self.proved) = (false, None);
     }
 
     fn settled(&self) -> Option<u64> {
@@ -786,7 +790,7 @@ impl<H: Hand> Keeper<'_, H> {
             self.write(write, words, tick).await;
         }
         if self.queue.is_empty() {
-            (self.is_behind, self.is_proved) = (false, false);
+            (self.is_behind, self.proved) = (false, None);
         }
     }
 
@@ -876,7 +880,8 @@ impl<H: Hand> Keeper<'_, H> {
             return None;
         }
         if waited >= long {
-            return Some(match self.is_proved && !tried {
+            let holds = (self.proved).is_some_and(|at| at.elapsed() < self.times.proof);
+            return Some(match holds && !tried {
                 true => Duration::ZERO,
                 false => self.times.free,
             });
@@ -971,7 +976,9 @@ impl<H: Hand> Keeper<'_, H> {
                     _ => format!("{PASTED}: {}", fault.why),
                 };
             }
-            self.is_proved |= ended.is_ok() && free == Some(self.times.free);
+            if ended.is_ok() && free == Some(self.times.free) {
+                self.proved = self.hand.begun();
+            }
             self.is_behind |= tried || free.is_some();
             self.step(event, &last_why);
             tried = true;
@@ -1015,9 +1022,9 @@ impl<H: Hand> Keeper<'_, H> {
                 _ = tick.tick() => self.look_at_clocks(),
                 () = over => {
                     // It still asked or looked: nothing of it was sent.
-                    let fault = match hand.has_begun() {
-                        true => Fault::unanswered(),
-                        false => Fault::new(Proof::Unsent, GONE),
+                    let fault = match hand.begun() {
+                        Some(_) => Fault::unanswered(),
+                        None => Fault::new(Proof::Unsent, GONE),
                     };
                     return Some(Err(fault));
                 }
@@ -1100,7 +1107,7 @@ mod tests {
         asks: Mutex<Option<u64>>,
         started: Instant,
         jumped: AtomicU64,
-        begun: AtomicBool,
+        begun: Mutex<Option<Instant>>,
     }
 
     impl Hand for &'static Pane {
@@ -1114,7 +1121,7 @@ mod tests {
             self.free.lock().unwrap().push(free);
             tokio::time::sleep(free.unwrap_or_default()).await;
             let does = self.does.lock().unwrap().pop_front();
-            (self.begun).store(!matches!(does, Some(Does::Looks)), Relaxed);
+            *self.begun.lock().unwrap() = (!matches!(does, Some(Does::Looks))).then(Instant::now);
             self.calls.fetch_add(1, Relaxed);
             let types = || {
                 let text = match (input, part) {
@@ -1139,8 +1146,8 @@ mod tests {
             }
             Ok(())
         }
-        fn has_begun(&self) -> bool {
-            self.begun.load(Relaxed)
+        fn begun(&self) -> Option<Instant> {
+            *self.begun.lock().unwrap()
         }
         fn new_call(&self) -> bool {
             false
@@ -1160,6 +1167,7 @@ mod tests {
         pause: Duration::from_millis(5),
         long: Duration::from_millis(100),
         free: Duration::from_millis(200),
+        proof: Duration::from_secs(10),
         last: Duration::from_millis(60),
         tick: Duration::from_millis(10),
         slept: Duration::from_millis(500),
@@ -1188,7 +1196,7 @@ mod tests {
             asks: Mutex::default(),
             started: Instant::now(),
             jumped: AtomicU64::new(0),
-            begun: AtomicBool::new(false),
+            begun: Mutex::default(),
         }));
         let (words, heard) = mpsc::channel(2_000);
         let (out, said) = mpsc::unbounded_channel();
@@ -1570,6 +1578,27 @@ mod tests {
         rig2.pressed(3, "\r", now - 20, true).await;
         assert_eq!(rig2.next().await, "typed 3");
         assert_eq!(*rig2.pane.free.lock().unwrap(), [None, None, look]);
+    }
+
+    /// The pane was free, and the next answer took longer than that holds.
+    #[tokio::test]
+    async fn a_pane_proved_free_is_looked_at_anew_after_a_slow_answer() {
+        let proof = Duration::from_millis(400);
+        let mut rig = rig_with(
+            &[Does::Types, Does::Slow(500)],
+            Times {
+                holds: Duration::from_secs(60),
+                proof,
+                ..TIMES
+            },
+        );
+        let old = rig.pane.now() - 200;
+        for n in 1..=3 {
+            rig.pressed(n, "\r", old, true).await;
+        }
+        while rig.next().await != "typed 3" {}
+        let (look, free) = (Some(Duration::ZERO), Some(TIMES.free));
+        assert_eq!(*rig.pane.free.lock().unwrap(), [free, look, free]);
     }
 
     /// 600 inputs over a line that breaks again and again, with a pane that is away now and then,
