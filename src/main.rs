@@ -131,6 +131,7 @@ mod saved;
 mod scan;
 mod scan_held;
 mod scorecard;
+mod scratch_files;
 mod scratch_host;
 mod seat;
 mod seat_move;
