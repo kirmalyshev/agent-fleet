@@ -3679,8 +3679,9 @@ work, no new `/exit` is typed for 30 minutes.
 The host keeps in `<data dir>/mux-up.json` which run of the multiplexer's server listed who is up,
 and what each holds: its open tasks and their blockers, as at the last listing. The listing comes
 every 30 s, so the agents of this session that the log has as up are added to those of the file,
-with what they hold in the log (#2548); one seen under the new server already is not. When another server
-answers, it makes the list of those to come back, `<data dir>/return.json`, one state per agent
+with what they hold in the log (#2548); one seen under the new server already is not.
+Nor is one that ended while the server lived: `mux-up.json` keeps the log's session of it until its down is
+in the log or it is up anew, so a hub that was away does not bring it back. When another server answers, it makes the list of those to come back, `<data dir>/return.json`, one state per agent
 (wanted, starting, held, unlisted, back, left, given up; one table of moves, each naming its attempt), and
 90 s later its log says in one block who of them would come back, in which order (coordinator, leads,
 those with open work, the rest), how (runs already, same pane, new pane) or why not. Whether one

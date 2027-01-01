@@ -50,6 +50,10 @@ struct Up {
     holds: BTreeMap<String, Holds>,
     /// Booked lost at their shells, for the list still to be made.
     at_shell: BTreeSet<String>,
+    /// Ended while the server lived, each with the log's session of it, until its down is in the
+    /// log or it is up anew: the log still has it as up when the hub was away.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ended: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -161,6 +165,11 @@ fn ended(state: &State, agent: &str, now: DateTime<Utc>) -> Option<&'static str>
     }
 }
 
+/// The log's session of `agent`, while the log has it as up.
+fn logged_session(state: &State, agent: &str) -> Option<String> {
+    state.agents.get(agent).map(|a| a.session.clone())
+}
+
 /// A move the look came to, for the attempt it saw.
 struct Found {
     agent: String,
@@ -261,6 +270,7 @@ impl Host {
             a.host == self.cfg.host
                 && agent.starts_with(&prefix)
                 && ended(state, agent, now).is_none()
+                && up.ended.get(*agent) != Some(&a.session)
         });
         let mut logged: BTreeMap<String, String> = here
             .filter_map(|(agent, a)| Some((agent.clone(), a.pane.clone()?)))
@@ -604,21 +614,28 @@ impl Host {
         let holds = holds.collect();
         let mut at_shell = was.at_shell;
         at_shell.retain(|a| !agents.contains_key(a));
-        let now = Up {
+        let mut ended = was.ended;
+        let quit = at_shell.iter();
+        ended.extend(quit.filter_map(|a| Some((a.clone(), logged_session(&view.state, a)?))));
+        ended.retain(|a, session| {
+            !agents.contains_key(a) && logged_session(&view.state, a).as_ref() == Some(session)
+        });
+        let mut now = Up {
             server: Some(server),
             holds,
             agents,
             at_shell,
+            ended,
         };
         // Who is up is on disk before an entry stops being one on its way.
         if save(&self.cfg.data_dir, UP, &now) {
-            self.comeback_named(&now);
+            self.comeback_named(&view.state, &mut now);
         }
     }
 
     /// Takes what a listing of the list's own server says of those back and not yet listed.
     /// One it does not name may only not be there yet, unless it was booked at its shell.
-    fn comeback_named(&self, up: &Up) {
+    fn comeback_named(&self, state: &State, up: &mut Up) {
         let data = &self.cfg.data_dir;
         let Some(mut list) = load::<List>(data, LIST) else {
             return;
@@ -633,12 +650,15 @@ impl Host {
             let to = if up.agents.contains_key(agent) {
                 Return::Back
             } else if e.at_shell {
+                let session = logged_session(state, agent);
+                up.ended.extend(session.map(|s| (agent.clone(), s)));
                 Return::Left("it ended at its shell while the server lived".into())
             } else {
                 continue;
             };
             let _ = e.to(to, e.attempt, Utc::now());
         }
+        save(data, UP, up);
         save(data, LIST, &list);
     }
 
@@ -661,12 +681,14 @@ impl Host {
 
     /// `agent` ended while its server lived: it is not one to come back.
     pub(super) fn comeback_ended(&self, agent: &str) {
+        let view = self.view().ok();
+        let session = view.and_then(|v| logged_session(&v.state, agent));
         let _file = self.comeback_file.lock().unwrap();
         let data = &self.cfg.data_dir;
-        if let Some(mut up) = load::<Up>(data, UP)
-            && up.agents.remove(agent).is_some()
-        {
+        if let Some(mut up) = load::<Up>(data, UP) {
+            up.agents.remove(agent);
             up.holds.remove(agent);
+            up.ended.extend(session.map(|s| (agent.to_string(), s)));
             save(data, UP, &up);
         }
         if let Some(mut list) = load::<List>(data, LIST)
@@ -1536,7 +1558,6 @@ mod tests {
         host.comeback_listed(server, of("agent:h/s/b"));
         let e = &list(&host.cfg.data_dir).agents[AGENT];
         assert!(matches!(&e.state, Return::Left(why) if why.contains("shell")));
-        log_down(&host, "gone from herdr").await;
         assert_eq!(after_a_crash(&host), None);
     }
 
@@ -1555,7 +1576,63 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, _, _) = found_back(dir.path()).await;
         host.comeback_ended(AGENT);
+        assert_eq!(after_a_crash(&host), None);
+    }
+
+    /// A host that updates reads the file of before, and one rolled back the file of now.
+    #[test]
+    fn who_is_up_is_read_by_the_build_before_and_the_one_after() {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Before {
+            server: Option<ServerId>,
+            agents: BTreeMap<String, String>,
+            holds: BTreeMap<String, Holds>,
+            at_shell: BTreeSet<String>,
+        }
+        let old = json!({ "server": "s", "agents": { AGENT: "w:1" }, "holds": {}, "at_shell": [] });
+        let mut now: Up = serde_json::from_value(old.clone()).unwrap();
+        assert!(now.ended.is_empty());
+        assert_eq!(serde_json::to_value(&now).unwrap(), old);
+        now.ended.insert("agent:h/s/b".into(), "01".into());
+        let text = serde_json::to_vec(&now).unwrap();
+        let back: Before = serde_json::from_slice(&text).unwrap();
+        assert_eq!((back.server, back.agents), (now.server, now.agents));
+        assert!(back.holds.is_empty() && back.at_shell.is_empty());
+    }
+
+    /// The hub was away as it ended: the log has it as up over more than one crash.
+    #[tokio::test]
+    async fn one_that_ended_is_remembered_until_its_down_is_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        let data = host.cfg.data_dir.clone();
+        host.comeback_ended(AGENT);
+        assert_eq!(after_a_crash(&host), None);
+        host.comeback_listed(ServerId::other(), BTreeMap::new());
+        host.comeback_look(&host.cfg.mux.server().await.unwrap());
+        assert!(list(&data).agents.is_empty());
         log_down(&host, "pane closed").await;
+        host.comeback_listed(host.cfg.mux.server().await.unwrap(), BTreeMap::new());
+        assert!(up(&data).ended.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_that_ended_and_came_up_anew_is_on_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        host.comeback_ended(AGENT);
+        log_up(&host, AGENT, "h", "w:1").await;
+        assert_eq!(after_a_crash(&host).unwrap().state, Return::Wanted);
+    }
+
+    /// In no list and no listing: its mark at the shell is all there is of its end.
+    #[tokio::test]
+    async fn a_young_one_quit_at_its_shell_does_not_come_back_once_a_listing_left_it_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        host.comeback_at_shell(AGENT);
+        host.comeback_listed(host.cfg.mux.server().await.unwrap(), BTreeMap::new());
         assert_eq!(after_a_crash(&host), None);
     }
 
