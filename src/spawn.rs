@@ -7365,7 +7365,8 @@ profile = "devin"
             "{e}"
         );
         let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
-        assert_eq!(names.iter().filter(|m| **m == "agent.wait").count(), 1);
+        // The look that saw the offer, and the last one before the pane closes (#3290).
+        assert_eq!(names.iter().filter(|m| **m == "agent.wait").count(), 2);
         for key in ["agent.prompt", "agent.send_keys"] {
             assert!(!names.contains(&key), "{names:?}");
         }
