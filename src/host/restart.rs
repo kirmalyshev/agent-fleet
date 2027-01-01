@@ -795,9 +795,11 @@ impl Host {
     async fn pane_proof(&self, agent: &str, pane: &str, plan: &Plan) -> Result<Named, Stop> {
         let deadline = tokio::time::Instant::now() + WAITS.proof;
         let by_herdr = plan.herdr && !says_late(&plan.kind);
-        let mut shown = None;
+        let mut shown: Option<tokio::time::Instant> = None;
         let name = short(agent);
         let named = loop {
+            // Any other look than the one below begins the time anew.
+            let since = shown.take();
             let missing = match self.restart_agent(pane).await {
                 Ok(got) => {
                     let session = got["agent_session"]["value"].as_str();
@@ -818,17 +820,14 @@ impl Host {
                         }
                         "under its name"
                     } else if session.is_none() && (by_herdr || !self.resumes(pane, plan).await) {
-                        shown = None;
                         "with a session herdr reports"
                     } else if session.is_none() && plan.herdr {
-                        if !resting(&got) || !self.at_empty_prompt(pane, &plan.kind).await {
-                            shown = None;
-                        } else if shown
-                            .get_or_insert_with(tokio::time::Instant::now)
-                            .elapsed()
-                            >= WAITS.named
-                        {
-                            break named;
+                        if resting(&got) && self.at_empty_prompt(pane, &plan.kind).await {
+                            let first = since.unwrap_or_else(tokio::time::Instant::now);
+                            if first.elapsed() >= WAITS.named {
+                                break named;
+                            }
+                            shown = Some(first);
                         }
                         "with a session herdr reports, or at its prompt (a dialog?)"
                     } else if got["agent_status"] == "working" {
