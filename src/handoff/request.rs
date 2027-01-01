@@ -12,6 +12,7 @@ use crate::event::*;
 use crate::fleet_config::no_checkout;
 use crate::fleet_config::{FleetConfig, load_in};
 use crate::host::Host;
+use crate::program::start::{Fit, coordinates};
 use crate::state::name_problem;
 use crate::state::{Spawn, State};
 
@@ -502,6 +503,12 @@ pub fn handoff_request(
     }
     let mut brief = render(brief_body(&src), &vals)
         .map_err(|e| anyhow!("{e}: pass each with `--set KEY=VALUE`"))?;
+    // Said before anything is asked of the host; the host asks again for its own multiplexer.
+    if level == Level::RootCoordinator
+        && let Fit::Refused(why) = coordinates(&p.kind, true)
+    {
+        bail!("profile {to:?}: {why}");
+    }
     if let (Level::RootCoordinator, Some(m)) = (level, machine) {
         // A replacement coordinator is briefed as one: the handoff note, then the coordinator prompt.
         brief = format!(
@@ -1969,6 +1976,19 @@ mod tests {
             "implementer brief",
             "no machine dir: the brief as before"
         );
+        // The role goes to no program that could not take it at a start.
+        let no = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "devin",
+            "",
+            "",
+            None,
+        );
+        let no = no.unwrap_err().to_string();
+        assert!(no.contains("`devin` cannot be it yet"), "{no}");
         let mut r = req(Some("/w".into()));
         r.level = Some(Level::Implementer);
         let sp = spawn_of(r);

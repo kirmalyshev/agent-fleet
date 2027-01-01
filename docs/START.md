@@ -117,12 +117,12 @@ agent program there yourself.
 | Program | Installs the fleet for you | The fleet starts it as a worker | Can be the coordinator | Hooks and kill guard | Usage limits seen |
 |---|---|---|---|---|---|
 | Claude Code (`claude`) | yes | yes | yes | yes, the fleet sets them | yes |
-| Codex (`codex`) | not tried to the end | yes | by `spawn`, not tried | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
-| Devin (`devin`) | not tried | yes | by `spawn`, not tried | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
-| Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
+| Codex (`codex`) | not tried to the end | yes | yes by the code, not tried | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
+| Devin (`devin`) | not tried | yes | not yet | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
+| Antigravity (`agy`) | not tried | yes | not yet | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
 | Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
 | Cursor (`cursor`) | not tried | yes by the code, no full live run | yes by the code, no full live run | not seen to work | no |
-| Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | no | yes, the fleet sets them | yes, once reached |
+| Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | not yet | yes, the fleet sets them | yes, once reached |
 | Gemini CLI | not tried | no | no | no | no |
 | Copilot | not tried | no | no | no | no |
 | OpenCode | not tried | no | no | no | no |
@@ -132,7 +132,9 @@ agent program there yourself.
 - **Worker**: an agent that the fleet starts on a task. On [tmux](GUIDE.md#run-on-tmux) the fleet
   starts only `claude`, `codex`, `devin` and `agy`, on [T3 Code](GUIDE.md#run-on-t3-code) only
   `claude` and `codex`.
-- **Coordinator**: the agent you talk to. Only `claude` can hand the role to a fresh session when
+- **Coordinator**: the agent you talk to. It works in your own folder, so a program may be it once
+  the fleet's kill guard reaches it there. `omp` and `cursor` could be it before that rule: they
+  still can, and each start warns that they run without the guard. Only `claude` can hand the role to a fresh session when
   its context is full.
 - **Kill guard**: a hook that stops an agent from killing processes that are not its own. Without
   it, only the agent's instructions say so.

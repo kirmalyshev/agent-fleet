@@ -1954,6 +1954,7 @@ with that prompt:
 
 ```sh
 agent-fleet coordinator claude              # in this terminal
+agent-fleet coordinator codex               # Codex, in this terminal
 agent-fleet coordinator omp                 # Oh My Pi, in this terminal
 agent-fleet coordinator cursor              # Cursor, in this terminal
 agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
@@ -1965,8 +1966,21 @@ spawn with `--level root-coordinator` from the root). With no connected reposito
 it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
 `--append-system-prompt` and uses its own model settings. The prompt is visible in the process
 arguments, so keep secrets out of it. `cursor-agent` has no flag for a system prompt, so it gets
-the same text as its first message, under its own model and permission settings. Only Claude
-supports `--pane` and `coordinator rotate`.
+the same text as its first message, under its own model and permission settings. Codex is told in
+its first message to read the prompt's file, `coordinator-prompt.md` in the config folder; with
+`--pane` so are the other two. Trust of the folder and what it may do without asking stay your own
+codex settings here. Only Claude supports `coordinator rotate`.
+
+**Which program may be it.** A coordinator works in your own folder, so the fleet's guard (see
+[Wire the agents](#wire-the-agents)) must reach the program there: today `claude` and `codex`.
+`omp` and `cursor` could be the coordinator before this rule. They still can, and each start warns
+that only their instructions keep them from ending processes that are not theirs. Every other
+program is refused, with the reason, by `coordinator <program>`, by `spawn --level
+root-coordinator` and by a handoff of the role. On T3 Code the fleet cannot give a program
+arguments, so `codex` is refused there too. A lead that works in place without the guard gets the
+same warning, in `spawn` and in the host's log. To choose the profile and its model, spawn it:
+`--level root-coordinator --profile <name>`.
+
 Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.
 
@@ -1978,7 +1992,7 @@ in the machine's `fleet.toml` names its folder, the one above the checkouts say:
 cwd = "/path/to/repos"   # absolute
 ```
 
-`coordinator claude` and `coordinator rotate` both use it (so do `coordinator omp` and `cursor`);
+`coordinator <program>` and `coordinator rotate` both use it;
 unset, the program starts where the shell stands. With `--pane` and in a rotation the pane's shell
 is moved there first, and the program starts only when the OS says the shell stands there. A folder
 that is missing or no folder, one claude does not trust (run `claude` there once and accept) and a
@@ -3545,7 +3559,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md, coordinator.md and rules.md (yours, for your own rules) into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
 | `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--guide` prints the steps for the agent that does this for a person; `--check` only looks; `--remove` takes away what it started |
-| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each connected repository with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
+| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each connected repository with the project rules to read for it. With `claude`, `codex`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `rules` | The rules of this fleet's agents: which copies in the settings folder were edited. `--show` prints the finished text a role starts with. Only `--take` and `--undo` change anything, for a person or the coordinator |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rules` shows what reading fleet.toml per key changes, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |

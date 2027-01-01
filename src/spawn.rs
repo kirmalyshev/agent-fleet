@@ -6419,6 +6419,9 @@ profile = "devin"
             let (host, stub) = run(dir.path(), &[("worktree.create", made)]).await;
             let mut r = req(None);
             r.level = Some(level);
+            if level == Level::RootCoordinator {
+                r.profile = "sonnet".into();
+            }
             execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
             assert!(result(&host).unwrap().ok, "{level:?}");
             let calls = stub.calls.lock().unwrap().clone();
@@ -7668,7 +7671,8 @@ profile = "devin"
             let body = std::fs::read_to_string(&toml_path).unwrap();
             let profile = format!("[profiles.other]\nkind = \"{kind}\"\nprefix = \"o-\"\n");
             std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
-            let (host, stub) = run(dir.path(), &[]).await;
+            let made = vec![ws_created("unused")];
+            let (host, stub) = run(dir.path(), &[("workspace.create", made)]).await;
             let mut r = req(None);
             r.profile = "other".into();
             r.name = "coordinator".into();
