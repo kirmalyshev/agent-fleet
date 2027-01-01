@@ -1064,10 +1064,16 @@ async fn run_spawn(
             mcp.extend(r.mcp.iter().filter(|n| !prof.mcp.contains(n)).cloned());
             let received = crate::files::received(&host.cfg.data_dir);
             let path = prof.env.get("PATH").cloned();
-            let version = tokio::task::spawn_blocking(move || claude_version(path.as_deref()))
-                .await
-                .ok()
-                .flatten();
+            // Only claude is asked: a hung one must not hold another program's start.
+            let version = match setup {
+                Setup::Claude => {
+                    tokio::task::spawn_blocking(move || claude_version(path.as_deref()))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                _ => None,
+            };
             let keep = Keep {
                 version: version.as_deref(),
                 renderer_by_env: (RENDERER_VARS.iter())

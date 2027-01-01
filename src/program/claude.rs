@@ -233,9 +233,9 @@ pub(crate) const RENDERER_VARS: [&str; 2] = [
 
 /// What `claude --version` says for the program `path` finds, the host's `PATH` by default.
 pub(crate) fn claude_version(path: Option<&str>) -> Option<String> {
-    // A test never runs the operator's own program.
+    // A test never runs the operator's own program: it is told a claude that knows `tui`.
     if cfg!(test) {
-        return None;
+        return Some("2.1.358 (Claude Code)".into());
     }
     let program = std::env::split_paths(&path.map_or_else(
         || std::env::var_os("PATH").unwrap_or_default(),

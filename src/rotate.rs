@@ -1169,7 +1169,13 @@ pub(crate) struct Prepared {
 
 /// The fresh session of `agent` for `pane`: its prompt with `handover` in it, written to a file
 /// of its own, and its command, from the machine's config as it is now.
-pub(crate) fn prepare(cfg_dir: &Path, agent: &str, pane: &str, handover: &str) -> Result<Prepared> {
+pub(crate) fn prepare(
+    cfg_dir: &Path,
+    agent: &str,
+    pane: &str,
+    handover: &str,
+    at: Option<&Path>,
+) -> Result<Prepared> {
     use crate::setup;
     let folder = coordinator_folder(cfg_dir)?;
     let dir = std::path::absolute(cfg_dir)?;
@@ -1186,7 +1192,7 @@ pub(crate) fn prepare(cfg_dir: &Path, agent: &str, pane: &str, handover: &str) -
         Some((pane, &name)),
         ROTATED_OPENING,
         crate::fleet_config::coordinator_model(&dir)?.as_deref(),
-        &setup::lean_args(&dir)?,
+        &setup::lean_args(&dir, at)?,
     );
     let kind = argv.iter().skip_while(|a| *a != "--kind").nth(1);
     let kind = kind.context("the start command names no program")?.clone();
@@ -1960,7 +1966,7 @@ pub(crate) async fn shell_back(sock: &Mux, pane: &str, wait: Duration) {
 }
 
 /// Where `pane`'s shell stands, as the OS says, and whether it is what runs in the foreground.
-async fn pane_shell(sock: &Mux, pane: &str) -> Result<(PathBuf, bool)> {
+pub(crate) async fn pane_shell(sock: &Mux, pane: &str) -> Result<(PathBuf, bool)> {
     let got = herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await?;
     let info = &got["process_info"];
     let pid = info["shell_pid"]

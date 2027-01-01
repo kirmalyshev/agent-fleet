@@ -1432,7 +1432,10 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
             return Err(anyhow::Error::msg(reason));
         }
-        let (name, argv, folder) = match rotate::prepare(&dir, &me.id, pane, &handover) {
+        // The fresh session starts where the pane's shell stands, unless a folder is configured.
+        let stood = rotate::pane_shell(&sock, pane).await.ok().map(|(at, _)| at);
+        let prepared = rotate::prepare(&dir, &me.id, pane, &handover, stood.as_deref());
+        let (name, argv, folder) = match prepared {
             Ok(p) => (p.name, p.argv, p.folder.map(|f| (f, p.prompt))),
             Err(e) => {
                 let reason = format!("{e:#}");
@@ -1507,7 +1510,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         // Where the fresh session starts, for its start record.
         let at = match &folder {
             Some((path, _)) => path.clone(),
-            None => std::env::current_dir().unwrap_or_default(),
+            None => stood.unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
         };
         let start_args = argv.clone();
         let data = ctx.paths.dir.clone();
