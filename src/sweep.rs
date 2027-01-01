@@ -3743,6 +3743,19 @@ pub async fn relieve<F: Future<Output = ()>>(
         // #2567: a retired agent's scratch with a repository in it that may be work is never
         // removed whole: it is moved aside and proved, as at the pane's close.
         if c.class == Regen::Retired {
+            // A person's `keep` holds against the floor (#3235).
+            let at = c.path.clone();
+            let keep = tokio::task::spawn_blocking(move || {
+                // Below a locked folder nothing is seen, and the move aside would open it.
+                crate::tmpdir::repos::open_all(&at);
+                crate::scratch_files::keep_of(&at)
+            });
+            if !matches!(keep.await, Ok(None)) {
+                let why =
+                    Keep::plain("it holds a `keep`, or not all of it can be looked into for one");
+                rep.keep(path, measured_size(&c.path).await, why);
+                continue;
+            }
             match aside_first(&c.path, probe, &stop, since).await {
                 Ok(false) => {}
                 Ok(true) => {
@@ -8190,6 +8203,43 @@ mod tests {
             .collect();
         assert_eq!(moved.len(), 1, "{moved:?}");
         assert!(moved[0].join("repo/.git/config").is_file(), "{rep:?}");
+    }
+
+    /// #3235: a `keep` holds a retired agent's folder against the floor, also one below a
+    /// locked folder; without one the folder goes.
+    #[tokio::test]
+    async fn the_floor_pass_leaves_a_folder_with_a_keep() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tmp("t3235f");
+        let (top, locked, plain) = (
+            root.join("sess/top"),
+            root.join("sess/locked"),
+            root.join("sess/plain"),
+        );
+        for dir in [&top, &locked, &plain] {
+            std::fs::create_dir_all(dir.join("claude-1/s/scratchpad")).unwrap();
+            std::fs::write(dir.join("f"), "x").unwrap();
+        }
+        std::fs::write(top.join("keep"), "").unwrap();
+        std::fs::write(locked.join("claude-1/keep"), "").unwrap();
+        let none = std::fs::Permissions::from_mode(0);
+        std::fs::set_permissions(locked.join("claude-1"), none).unwrap();
+        let retired = [top.clone(), locked.clone(), plain.clone()];
+        let cands = floor_candidates(None, None, &retired, &[]);
+        let mut rep = Report::default();
+        relieve(
+            cands,
+            u64::MAX,
+            |_| Some(0),
+            idle_probe(),
+            |_, _| async {},
+            |_| Some(None),
+            &mut rep,
+        )
+        .await;
+        assert!(top.join("f").is_file(), "{rep:?}");
+        assert!(locked.join("claude-1/keep").is_file(), "{rep:?}");
+        assert!(!plain.exists(), "{rep:?}");
     }
 
     /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
