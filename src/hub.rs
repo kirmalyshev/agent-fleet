@@ -413,7 +413,7 @@ impl Hub {
         let state = crate::checkpoint::state_of(&store)?;
         let events = store.len()?;
         let db = store.path().map(Path::to_path_buf);
-        Ok(Self {
+        let mut hub = Self {
             store,
             state,
             tx: broadcast::channel(4096).0,
@@ -460,7 +460,22 @@ impl Hub {
             rules_read: Default::default(),
             saving: Default::default(),
             pane_message_field: false,
-        })
+        };
+        hub.bring_stage_waits_in_line()?;
+        Ok(hub)
+    }
+
+    /// #3035: going forward again to a release with the stages' switch on, the waits a build
+    /// without it did not write are written, and those it did not end are ended.
+    fn bring_stage_waits_in_line(&mut self) -> Result<()> {
+        if self.state.stages_off {
+            return Ok(());
+        }
+        let due = self.state.stage_waits_due(chrono::Utc::now());
+        if due.is_empty() {
+            return Ok(());
+        }
+        (self.append_all(due).map(drop)).map_err(|e| anyhow::anyhow!("a stage's wait: {e:?}"))
     }
 
     /// Keeps asks' pictures under `dir`.
@@ -9542,6 +9557,7 @@ console.log("ok");
     #[test]
     fn with_the_switch_off_no_event_of_a_goals_stages_is_logged() {
         let mut h = hub();
+        h.state.stages_off = true;
         let data = [
             ("goal.workflow", r#"{"goal":"goal:a","mode":"interview"}"#),
             (

@@ -702,10 +702,9 @@ queued spawn's wait runs through a pause, the rows and `goal_stands` read the go
 stages, and the two waits the hub writes for a stage ("Questions on the board: round N", "The
 summary on the board waits for your yes") are not shown. The hub still takes `goal.resumed` and
 `goal.understood`, which only end a hold, and refuses every other event of a stage. What the log
-says of the stages is kept: with the switch on again they stand as they were. The waits do not yet:
-the hub writes nothing of its own while off, so a goal resumed then comes forward with no wait on
-the person for its open round or summary (one pause and resume brings it back), and a close proposed
-then leaves a stage's wait standing.
+says of the stages is kept: with the switch on again they stand as they were. A hub with the switch
+on brings the stage waits of every goal that has not ended in line with its stage when it starts: it
+writes the one that is missing and ends the one that is stale, by the rule it follows as it runs.
 
 ## Decisions
 

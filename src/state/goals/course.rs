@@ -293,6 +293,62 @@ impl Step {
     }
 }
 
+fn hub() -> Actor {
+    Actor {
+        kind: ActorKind::Hub,
+        id: "hub".into(),
+    }
+}
+
+/// What ends or opens a stage's wait on `goal` as it stands now: a wait on the person stands
+/// exactly while there is something to answer, not while the goal is paused or asked to be closed,
+/// as the hub would refuse the answer.
+fn stage_waits(
+    goal: &str,
+    g: &Goal,
+    write: &impl Fn(&Actor, Known) -> Envelope<Known>,
+) -> Vec<Event> {
+    let wanted = match &g.course {
+        _ if g.phase != GoalPhase::Open => None,
+        Course::Active {
+            at: Step::Interview { round: Some(r) },
+        } => Some(format!("{ROUND_WAIT}{}", r.number)),
+        Course::Active {
+            at: Step::Summary { .. },
+        } => Some(SUMMARY_WAIT.to_string()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut stands = false;
+    for (wait, w) in &g.waits {
+        if !is_stage_wait(&w.what) {
+            continue;
+        }
+        if wanted.as_deref() == Some(w.what.as_str()) {
+            stands = true;
+        } else {
+            let body = Known::GoalWaitEnded(crate::event::GoalWaitEnded {});
+            out.push(write(&hub(), body).re(wait.clone()).into_event());
+        }
+    }
+    // In its lead's name: an older fold takes a wait from nobody else.
+    if let (Some(what), Some(lead), false) = (wanted, g.answers.lead(), stands) {
+        let lead = Actor {
+            kind: ActorKind::Agent,
+            id: lead.to_string(),
+        };
+        let body = Known::GoalWaitAdded(crate::event::GoalWaitAdded {
+            goal: goal.to_string(),
+            what,
+            on: "operator".into(),
+            pr: None,
+            since: None,
+        });
+        out.push(write(&lead, body).into_event());
+    }
+    out
+}
+
 /// Whether `what` is a wait the hub wrote for a stage that waits for the person.
 pub(crate) fn is_stage_wait(what: &str) -> bool {
     what.starts_with(ROUND_WAIT) || what == SUMMARY_WAIT
@@ -756,6 +812,21 @@ impl State {
         }
     }
 
+    /// The stages' waits of every open goal brought in line with its stage, by the rule
+    /// [`State::stage_follows`] uses: what a hub writes at its start. A build with the switch off
+    /// wrote none, so a resume or a proposed close taken then left a wait missing or standing.
+    pub(crate) fn stage_waits_due(&self, now: DateTime<Utc>) -> Vec<Event> {
+        let mut out = Vec::new();
+        for (goal, g) in self.goals.iter().filter(|(_, g)| !g.phase.ended()) {
+            out.extend(stage_waits(goal, g, &|actor, body| {
+                let mut f = Envelope::new(actor.clone(), g.project.clone(), body);
+                f.ts = now;
+                f
+            }));
+        }
+        out
+    }
+
     /// What the hub writes of its own after `e`, which it is about to log: a new open goal
     /// begins with its interview, and a round that waits for answers is a wait on the person,
     /// which every older page and terminal shows.
@@ -773,10 +844,6 @@ impl State {
             f.ts = e.ts;
             f
         };
-        let hub = Actor {
-            kind: ActorKind::Hub,
-            id: "hub".into(),
-        };
         let mut out = Vec::new();
         // Only a goal that `e` itself opens: the person's accept of new words for a goal that
         // works, or a second `goal.created` of its id, starts no interview.
@@ -792,48 +859,9 @@ impl State {
                 mode: WorkflowMode::Interview,
                 words: None,
             });
-            out.push(write(&hub, body).into_event());
+            out.push(write(&hub(), body).into_event());
         }
-        // A wait on the person stands exactly while there is something to answer: not while the
-        // goal is paused or asked to be closed, as the hub would refuse the answer.
-        let wanted = match &g.course {
-            _ if g.phase != GoalPhase::Open => None,
-            Course::Active {
-                at: Step::Interview { round: Some(r) },
-            } => Some(format!("{ROUND_WAIT}{}", r.number)),
-            Course::Active {
-                at: Step::Summary { .. },
-            } => Some(SUMMARY_WAIT.to_string()),
-            _ => None,
-        };
-        let ours = is_stage_wait;
-        let mut stands = false;
-        for (wait, w) in &g.waits {
-            if !ours(&w.what) {
-                continue;
-            }
-            if wanted.as_deref() == Some(w.what.as_str()) {
-                stands = true;
-            } else {
-                let body = Known::GoalWaitEnded(crate::event::GoalWaitEnded {});
-                out.push(write(&hub, body).re(wait.clone()).into_event());
-            }
-        }
-        // In its lead's name: an older fold takes a wait from nobody else.
-        if let (Some(what), Some(lead), false) = (wanted, g.answers.lead(), stands) {
-            let lead = Actor {
-                kind: ActorKind::Agent,
-                id: lead.to_string(),
-            };
-            let body = Known::GoalWaitAdded(crate::event::GoalWaitAdded {
-                goal: goal.clone(),
-                what,
-                on: "operator".into(),
-                pr: None,
-                since: None,
-            });
-            out.push(write(&lead, body).into_event());
-        }
+        out.extend(stage_waits(goal, g, &write));
         out
     }
 

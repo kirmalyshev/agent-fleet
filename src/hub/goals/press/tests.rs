@@ -2149,3 +2149,75 @@ fn with_the_switch_off_a_resume_and_the_yes_are_still_pressed() {
     let written = serde_json::to_value(h.state.goals["goal:a"].course()).unwrap();
     assert_eq!(written["at"]["stage"], "understood", "{written}");
 }
+
+/// The stage waits of `goal:a`, by their words.
+fn stage_waits_of(h: &Hub) -> Vec<String> {
+    let waits = h.state.goals["goal:a"].waits.values();
+    waits.map(|w| w.what.clone()).collect()
+}
+
+/// #3035: a hub with the switch off wrote no waits. The next start with it on brings them in line
+/// with each goal's stage, and a start after that writes nothing.
+#[test]
+fn a_start_with_the_switch_on_brings_the_stage_waits_in_line() {
+    for proposes_close in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("log.db");
+        let start = || Hub::new(Store::open(&db).unwrap()).unwrap();
+        let stages = |act: &str| json!({"do": "stages", "goal": "goal:a", "act": act, "why": "w"});
+        let mut h = start();
+        the_person_says(&mut h, created(false));
+        let given = GoalGiven {
+            goal: "goal:a".into(),
+            lead: LEAD.into(),
+        };
+        the_person_says(&mut h, Known::GoalGiven(given));
+        let sum = Known::GoalSummedUp(crate::event::GoalSummedUp {
+            goal: "goal:a".into(),
+            means: "m".into(),
+            reached_when: "r".into(),
+            form: "f".into(),
+            not_wanted: "n".into(),
+            risks: "k".into(),
+        });
+        says(&mut h, LEAD, sum);
+        let summary_waits = stage_waits_of(&h);
+        assert_eq!(summary_waits.len(), 1);
+        // Switch on: paused. Off: resumed, with no wait written beside it.
+        if !proposes_close {
+            press(&mut h, "p1", now(), stages("pause")).unwrap();
+        }
+        h.state.stages_off = true;
+        let wanted = if proposes_close {
+            // Proposed while off: nothing ends the summary's wait.
+            let confirmed = GoalConfirmed {
+                goal: "goal:a".into(),
+                version: 1,
+            };
+            says(&mut h, LEAD, Known::GoalConfirmed(confirmed));
+            let ask = GoalCloseProposed {
+                goal: "goal:a".into(),
+                version: 1,
+                reached: vec!["done".into()],
+                left: None,
+            };
+            says(&mut h, LEAD, Known::GoalCloseProposed(ask));
+            let phase = h.state.goals["goal:a"].phase();
+            assert!(matches!(phase, GoalPhase::Closing(_)), "{phase:?}");
+            assert_eq!(stage_waits_of(&h), summary_waits);
+            vec![]
+        } else {
+            press(&mut h, "p2", now(), stages("resume")).unwrap();
+            assert!(stage_waits_of(&h).is_empty());
+            summary_waits
+        };
+        drop(h);
+        let h = start();
+        assert_eq!(stage_waits_of(&h), wanted, "close: {proposes_close}");
+        let logged = h.store.len().unwrap();
+        drop(h);
+        let h = start();
+        assert_eq!(h.store.len().unwrap(), logged);
+        assert_eq!(stage_waits_of(&h), wanted);
+    }
+}
