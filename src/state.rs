@@ -8779,6 +8779,21 @@ mod tests {
         assert!(
             matches!(&s.spawns[first].handoff, Handoff::Requested { spawn, .. } if spawn == second)
         );
+        // #3290: a replacement whose start is left open has no answer yet and is not lapsed, so
+        // the old agent is not closed and keeps its tasks.
+        s.apply(&ev(
+            "01ARZ3NDEKTSV4RRFFQ69G5FA4",
+            "host:h",
+            "host",
+            "spawn.started",
+            Some(second),
+            serde_json::json!({"agent": "agent:h/s/a-2", "run": "r1"}),
+        ));
+        s.lapse_handoffs("2026-01-01T00:20:00Z".parse().unwrap());
+        assert!(matches!(
+            &s.spawns[first].handoff,
+            Handoff::Requested { .. }
+        ));
         s.apply(&ev(
             "01ARZ3NDEKTSV4RRFFQ69G5FA3",
             "host:h",

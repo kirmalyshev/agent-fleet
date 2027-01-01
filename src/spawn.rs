@@ -8219,6 +8219,25 @@ profile = "devin"
         kind: &str,
         script: &[(&str, Vec<Value>)],
     ) -> (Vec<(String, Value)>, SpawnResult) {
+        let (_dir, host, stub, r) = program_setup(kind, script).await;
+        let open = &mut Default::default();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            open,
+        )
+        .await;
+        let calls = stub.calls.lock().unwrap().clone();
+        (calls, result(&host).unwrap())
+    }
+
+    async fn program_setup(
+        kind: &str,
+        script: &[(&str, Vec<Value>)],
+    ) -> (tempfile::TempDir, Arc<Host>, Arc<Stub>, SpawnRequested) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         // agy's spawn asks its version: this stand-in answers, never the machine's program.
@@ -8253,17 +8272,7 @@ profile = "devin"
         r.profile = "codex".into();
         r.name = "cx-7".into();
         r.agent = "agent:h/s/cx-7".into();
-        execute(
-            &host,
-            "req1",
-            &spawn_of(r),
-            &State::default(),
-            busy(&host),
-            &mut Default::default(),
-        )
-        .await;
-        let calls = stub.calls.lock().unwrap().clone();
-        (calls, result(&host).unwrap())
+        (dir, host, stub, r)
     }
 
     fn waits(calls: &[(String, Value)]) -> Vec<Value> {
@@ -8304,16 +8313,174 @@ profile = "devin"
         }
     }
 
-    /// `done` and `idle` are also what a program shows that never started a turn.
-    #[tokio::test]
-    async fn a_first_message_with_no_turn_seen_is_not_taken() {
-        for kind in ["claude", "codex"] {
-            let (calls, r) = program_spawn(kind, &[("agent.wait", vec![err("timeout")])]).await;
-            let error = r.error.unwrap();
-            assert!(error.contains("no turn of it was seen"), "{error}");
-            assert!(!calls.iter().any(|(m, _)| m == "agent.prompt"), "{calls:?}");
-            assert_eq!(calls.iter().filter(|(m, _)| m == "agent.start").count(), 1);
+    struct Left {
+        _dir: tempfile::TempDir,
+        host: Arc<Host>,
+        stub: Arc<Stub>,
+        state: State,
+        open: BTreeMap<String, OpenStart>,
+    }
+
+    impl Left {
+        async fn look(&mut self, after: chrono::Duration) {
+            let now = self
+                .open
+                .values()
+                .next()
+                .map_or_else(Utc::now, |o| o.proving.since);
+            look_at_open(&self.host, &self.state, &mut self.open, now + after).await;
         }
+
+        fn script(&self, method: &str, says: Value) {
+            let mut script = self.stub.script.lock().unwrap();
+            script.insert(method.into(), vec![says]);
+        }
+
+        fn called(&self, method: &str) -> usize {
+            self.stub.calls().iter().filter(|m| *m == method).count()
+        }
+
+        /// How often whoever asked heard that no turn has been seen.
+        fn said(&self) -> usize {
+            let events = self.host.replica.lock().unwrap().all().unwrap();
+            let told = |e: &&Event| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.text.contains("not known yet"));
+            events.iter().filter(told).count()
+        }
+    }
+
+    /// A start of `kind` that showed no turn: `done` and `idle` are also what a program shows
+    /// that never started one.
+    async fn left_open(kind: &str) -> Left {
+        let (_dir, host, stub, r) =
+            program_setup(kind, &[("agent.wait", vec![err("timeout")])]).await;
+        let sp = spawn_of(r);
+        let mut state = State::default();
+        state.spawns.insert("req1".into(), sp.clone());
+        let mut open = BTreeMap::new();
+        execute(&host, "req1", &sp, &state, busy(&host), &mut open).await;
+        Left {
+            _dir,
+            host,
+            stub,
+            state,
+            open,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_message_with_no_turn_seen_is_left_open() {
+        for kind in ["claude", "codex"] {
+            let left = left_open(kind).await;
+            assert_eq!(left.open.len(), 1, "{kind}");
+            assert!(result(&left.host).is_none(), "{kind}");
+            assert_eq!(left.called("pane.close"), 0);
+            assert_eq!(left.called("agent.start"), 1);
+            assert_eq!(left.called("agent.prompt"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_start_is_said_once_and_given_up_at_the_end() {
+        let mut left = left_open("claude").await;
+        left.look(chrono::Duration::seconds(30)).await;
+        assert_eq!(left.said(), 0);
+        left.look(pane::SAY_AFTER).await;
+        left.look(pane::SAY_AFTER).await;
+        assert_eq!(left.said(), 1);
+        assert!(result(&left.host).is_none());
+        left.look(pane::GIVE_UP_AFTER).await;
+        let error = result(&left.host).unwrap().error.unwrap();
+        assert!(error.contains("its pane was closed"), "{error}");
+        assert!(left.open.is_empty());
+        assert_eq!(left.called("pane.close"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_proof_ends_an_open_start_well_also_at_the_last_moment() {
+        for after in [chrono::Duration::seconds(30), pane::GIVE_UP_AFTER] {
+            let mut left = left_open("claude").await;
+            reported(&left.host, "agent:h/s/cx-7", "claude", Utc::now());
+            left.look(after).await;
+            assert!(result(&left.host).unwrap().ok);
+            assert!(left.open.is_empty());
+            assert_eq!(left.called("pane.close"), 0);
+        }
+    }
+
+    /// The program ended or somebody closed its pane; or a dialog the fleet knows stands there.
+    #[tokio::test]
+    async fn a_gone_program_or_a_known_dialog_ends_an_open_start() {
+        let bare = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        for (method, says, why) in [
+            ("pane.process_info", bare, NO_TURN_SEEN),
+            ("pane.process_info", err("pane_not_found"), NO_TURN_SEEN),
+            ("pane.read", pane_read(CLAUDE_TRUST), "trust"),
+        ] {
+            let mut left = left_open("claude").await;
+            left.script(method, says);
+            left.look(chrono::Duration::seconds(30)).await;
+            let error = result(&left.host).unwrap().error.unwrap();
+            assert!(error.contains(why), "{error}");
+            assert!(left.open.is_empty());
+        }
+    }
+
+    /// A request answered meanwhile is dropped from the open ones and nothing of it is touched.
+    #[tokio::test]
+    async fn an_open_start_answered_elsewhere_is_left_alone() {
+        let mut left = left_open("claude").await;
+        left.state.spawns.clear();
+        left.look(pane::GIVE_UP_AFTER).await;
+        assert!(left.open.is_empty());
+        assert!(result(&left.host).is_none());
+        assert_eq!(left.called("pane.close"), 0);
+    }
+
+    #[tokio::test]
+    async fn no_start_is_begun_while_the_most_are_open() {
+        let mut left = left_open("claude").await;
+        let mut seen = Seen::default();
+        let first = left.open.remove("req1").unwrap();
+        let sp = first.sp.clone();
+        let (kind, pane_id) = (first.proving.kind.clone(), first.proving.pane.clone());
+        for n in 0..pane::MAX_OPEN {
+            let id = format!("open{n}");
+            left.state.spawns.insert(id.clone(), sp.clone());
+            let start = OpenStart {
+                state: pane::LeftOpen::Quiet,
+                sp: sp.clone(),
+                made: Made::default(),
+                done: Done {
+                    pane: pane_id.clone(),
+                    worktree: String::new(),
+                    branch: None,
+                    unguarded: None,
+                    open: None,
+                },
+                proving: Proving {
+                    kind: kind.clone(),
+                    pane: pane_id.clone(),
+                    since: Utc::now(),
+                    session: None,
+                    brief: String::new(),
+                },
+            };
+            seen.open.insert(id, start);
+        }
+        left.state.spawns.clear();
+        for id in seen.open.keys() {
+            left.state.spawns.insert(id.clone(), sp.clone());
+        }
+        let mut next = sp.request.clone();
+        next.name = "cx-8".into();
+        next.agent = "agent:h/s/cx-8".into();
+        left.state.spawns.insert("req2".into(), spawn_of(next));
+        let starts = left.called("agent.start");
+        serve(&left.host, &left.state, &[], &mut seen).await;
+        assert_eq!(left.called("agent.start"), starts);
+        assert!(!seen.ids.contains("req2"));
+        assert_eq!(seen.open.len(), pane::MAX_OPEN);
     }
 
     #[tokio::test]
