@@ -1098,7 +1098,15 @@ pub fn coordinator_argv(
 pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
     let c = coordinator_config(cfg_dir)?;
     let received = crate::files::received_for(cfg_dir);
+    let folder = match crate::rotate::coordinator_folder(cfg_dir)? {
+        Some(set) => Some(set),
+        None => std::env::current_dir().ok(),
+    };
+    let version = crate::lean::claude_version(None);
     let keep = crate::lean::Keep {
+        folder: folder.as_deref(),
+        version: version.as_deref(),
+        renderer_by_env: false,
         received: received.as_deref(),
         mcp: &c.mcp,
         connectors: c.connectors,

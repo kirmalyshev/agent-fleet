@@ -1063,7 +1063,16 @@ async fn run_spawn(
             let mut mcp = prof.mcp.clone();
             mcp.extend(r.mcp.iter().filter(|n| !prof.mcp.contains(n)).cloned());
             let received = crate::files::received(&host.cfg.data_dir);
+            let path = prof.env.get("PATH").cloned();
+            let version = tokio::task::spawn_blocking(move || claude_version(path.as_deref()))
+                .await
+                .ok()
+                .flatten();
             let keep = Keep {
+                version: version.as_deref(),
+                renderer_by_env: (RENDERER_VARS.iter())
+                    .any(|v| prof.env.contains_key(*v) || prof.env_file.contains_key(*v)),
+                folder: None,
                 received: Some(&received),
                 mcp: &mcp,
                 checkout: Some(&checkout),
