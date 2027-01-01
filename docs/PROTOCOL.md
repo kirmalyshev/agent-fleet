@@ -1115,6 +1115,13 @@ another commit than the host that has its own node name, unless the hub's clone 
 newer one; `doctor` and the board say it after an hour. The hub puts it there as it answers: no
 event carries it. A host under another name than the node's is not compared (#2500, part 1).
 
+`GET /state` carries `untaken` (`asked_s`, `heard_s?`) keyed by `merge.requested` id: a merge whose
+host has said nothing of it (no `merge.waiting`, `merge.started` or `merge.result`) for 5 minutes,
+until its asker stops waiting at 75, and whose pull request has not ended. Both times are seconds by
+the hub's clock, `asked_s` from when the request reached its log; no `heard_s`: this hub has no
+report of that host. The hub puts it there as it answers: no event carries it. `agent-fleet merge`
+and `ps` say it (#1388).
+
 `GET /state` returns `goals` ([Goals](#goals); absent with none), `hosts`, `agents` (state + since), `roles` (level, lead, domain, by, since)
 keyed by agent id, `spawns` (the request, who asked, the result and answer time, and that
 incarnation's replacement state when it is not `none`) keyed by

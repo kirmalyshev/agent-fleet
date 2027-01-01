@@ -776,6 +776,17 @@ impl Store {
         Ok(self.waits(id) || self.seq_of(id)?.is_some())
     }
 
+    /// When this log took the event `id`, by this machine's clock. None: it has none of that id
+    /// on disk, or took it before it kept the time.
+    pub fn arrived(&self, id: &str) -> Result<Option<DateTime<Utc>>> {
+        let at: Option<Option<i64>> = self
+            .conn
+            .prepare_cached("SELECT at FROM events WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(at.flatten().and_then(DateTime::from_timestamp_millis))
+    }
+
     /// The logged event `id`.
     pub fn event(&self, id: &str) -> Result<Option<Event>> {
         let found = |d: &Arc<Deferred>| d.events(|e| (e.0.id == id).then(|| e.0.clone()));
@@ -1259,6 +1270,8 @@ mod tests {
         let mut arrival = None;
         s.arrived_from(0, &[], |_, at| arrival = at).unwrap();
         assert!(arrival.is_some());
+        assert_eq!(s.arrived(&s.all().unwrap()[0].id).unwrap(), arrival);
+        assert_eq!(s.arrived("nobody").unwrap(), None);
         assert!(Store::open(&db).is_ok(), "the column is added once");
     }
 
