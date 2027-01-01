@@ -24,6 +24,7 @@ pub(crate) mod start;
 #[cfg(test)]
 mod template;
 
+pub(crate) use claude::{RENDERER_VARS, claude_version, renderer as claude_renderer};
 pub(crate) use cursor::CURSOR;
 pub(crate) use grok::GROK;
 

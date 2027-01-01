@@ -41,9 +41,9 @@ use crate::ended::NotProved;
 use crate::fleet_config::*;
 use crate::git::text as git;
 use crate::lean::*;
-use crate::program::Program;
 use crate::program::screen::*;
 use crate::program::start::{At, Place, Setup, claude_setup, setup_of, unguarded};
+use crate::program::{Program, RENDERER_VARS, claude_version};
 use crate::rejects::*;
 use crate::retire::retire_in;
 
@@ -1095,7 +1095,22 @@ async fn run_spawn(
             let mut mcp = prof.mcp.clone();
             mcp.extend(r.mcp.iter().filter(|n| !prof.mcp.contains(n)).cloned());
             let received = crate::files::received(&host.cfg.data_dir);
+            let path = prof.env.get("PATH").cloned();
+            // Only claude is asked: a hung one must not hold another program's start.
+            let version = match setup {
+                Setup::Claude => {
+                    tokio::task::spawn_blocking(move || claude_version(path.as_deref()))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                _ => None,
+            };
             let keep = Keep {
+                version: version.as_deref(),
+                renderer_by_env: (RENDERER_VARS.iter())
+                    .any(|v| prof.env.contains_key(*v) || prof.env_file.contains_key(*v)),
+                folder: None,
                 received: Some(&received),
                 mcp: &mcp,
                 checkout: Some(&checkout),
@@ -7217,6 +7232,31 @@ profile = "devin"
 
     pub(crate) fn pane_read(text: &str) -> Value {
         json!({"result": {"type": "pane_read", "read": {"text": text}}})
+    }
+
+    /// #3253: the offer of the fullscreen renderer is named after the first slice of the wait,
+    /// and no key is sent to it.
+    #[tokio::test]
+    async fn a_spawn_stops_at_claudes_renderer_offer_without_a_key() {
+        let offer = "  Try the new fullscreen renderer?\n\n  ❯ 1. Yes, try it\n    2. Not now\n\n  enter to confirm · esc to cancel\n";
+        let (calls, r) = program_spawn(
+            "claude",
+            &[
+                ("agent.wait", vec![err("timeout")]),
+                ("pane.read", vec![pane_read(offer)]),
+            ],
+        )
+        .await;
+        let e = r.error.unwrap();
+        assert!(
+            e.starts_with("claude offers its fullscreen renderer"),
+            "{e}"
+        );
+        let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(names.iter().filter(|m| **m == "agent.wait").count(), 1);
+        for key in ["agent.prompt", "agent.send_keys"] {
+            assert!(!names.contains(&key), "{names:?}");
+        }
     }
 
     /// #487: a screen that never shows claude's input box gets no key, whatever it says.

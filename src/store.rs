@@ -579,6 +579,32 @@ impl Store {
         Ok(out)
     }
 
+    /// The newest `limit` records that may hold the person's words, the newest first: what they
+    /// sent and answered, and what was said in `pane`, with its text.
+    pub fn persons_records(
+        &self,
+        pane: &str,
+        limit: usize,
+    ) -> Result<Vec<(Event, Option<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.json, s.text FROM events e LEFT JOIN said s ON s.id = e.id
+             WHERE e.type IN ('msg.sent', 'ask.answered', 'said.kept')
+             AND (json_extract(e.json, '$.actor.kind') = 'human'
+                  OR e.type = 'said.kept' AND json_extract(e.json, '$.actor.id') = ?1)
+             ORDER BY e.seq DESC LIMIT ?2",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![pane, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (json, text) = row?;
+            out.push((serde_json::from_str(&json)?, text));
+        }
+        Ok(out)
+    }
+
     /// Deletes the texts of what `which` picks, and overwrites them in the file; the events
     /// stay. Returns their ids. The pages from before are still in the write-ahead file until
     /// [`Store::clear_wal`] says so, and a copy of the log made before keeps them.

@@ -1075,7 +1075,7 @@ pub fn coordinator_argv(
                 pane,
                 COORDINATOR_OPENING,
                 coordinator_model(cfg_dir)?.as_deref(),
-                &lean_args(cfg_dir)?,
+                &lean_args(cfg_dir, Some(folder))?,
             ));
         }
         // One whose guard is asked about starts in a pane by `coordinator_pane`.
@@ -1122,10 +1122,23 @@ fn herdr_start(kind: &str, pane: &str, name: &str) -> Vec<String> {
 
 /// The root's lean flags (#1162): the spawned agents' own (`lean::root_args`), with the
 /// settings and MCP files in `<cfg_dir>/lean`.
-pub fn lean_args(cfg_dir: &Path) -> Result<Vec<String>> {
+///
+/// `at` is the folder this start runs in where the caller knows one; `[coordinator] cwd` stands
+/// above it, and this process's own folder answers when neither does.
+pub fn lean_args(cfg_dir: &Path, at: Option<&Path>) -> Result<Vec<String>> {
     let c = coordinator_config(cfg_dir)?;
     let received = crate::files::received_for(cfg_dir);
+    let folder = match crate::fleet_config::coordinator_folder(cfg_dir)? {
+        Some(set) => Some(set),
+        None => at
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok()),
+    };
+    let version = crate::program::claude_version(None);
     let keep = crate::lean::Keep {
+        folder: folder.as_deref(),
+        version: version.as_deref(),
+        renderer_by_env: false,
         received: received.as_deref(),
         mcp: &c.mcp,
         connectors: c.connectors,
@@ -2056,7 +2069,7 @@ digest_sec = 0
     fn coordinator_connectors_leaves_the_strict_flag_off_for_the_root() {
         let d = tempfile::tempdir().unwrap();
         machine(d.path(), "[coordinator]\nconnectors = true\n");
-        let a = lean_args(d.path()).unwrap();
+        let a = lean_args(d.path(), None).unwrap();
         assert!(!a.contains(&"--strict-mcp-config".to_string()), "{a:?}");
         assert!(a.contains(&"--mcp-config".to_string()));
     }
@@ -2065,7 +2078,7 @@ digest_sec = 0
     fn coordinator_mcp_names_an_unknown_server_in_the_error() {
         let d = tempfile::tempdir().unwrap();
         machine(d.path(), "[coordinator]\nmcp = [\"no-such-server\"]\n");
-        let e = lean_args(d.path()).unwrap_err();
+        let e = lean_args(d.path(), None).unwrap_err();
         assert!(format!("{e:#}").contains("no-such-server"), "{e:#}");
         let e = coordinator_argv("claude", d.path(), "P".into(), None, d.path()).unwrap_err();
         assert!(format!("{e:#}").contains("no-such-server"), "{e:#}");
@@ -2121,7 +2134,7 @@ digest_sec = 0
                 Some(("p1", "coordinator")),
                 "GO",
                 None,
-                &lean_args(d.path()).unwrap(),
+                &lean_args(d.path(), None).unwrap(),
             ),
         ] {
             let at = |f: &str| {
@@ -2242,7 +2255,7 @@ digest_sec = 0
             let want = [
                 words(head),
                 words(&own),
-                lean_args(d.path()).unwrap(),
+                lean_args(d.path(), Some(d.path())).unwrap(),
                 words(&["--", COORDINATOR_OPENING]),
             ];
             assert_eq!(got, want.concat());

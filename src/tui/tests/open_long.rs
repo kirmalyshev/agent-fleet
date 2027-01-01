@@ -22,9 +22,13 @@ impl Fleet for Metered {
     async fn tell(&self, _: &str, _: &str) -> Result<String> {
         unreachable!()
     }
-    async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String> {
+    async fn answer(
+        &self,
+        ask: &str,
+        press: &crate::client::Press,
+    ) -> Result<Option<crate::client::Held>> {
         consume_budget().await;
-        self.hub[0].answer(ask, text, approve).await
+        self.hub[0].answer(ask, press).await
     }
     fn cli(&self) -> Vec<String> {
         self.hub[0].cli()

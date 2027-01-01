@@ -19,7 +19,7 @@ use crate::state::{GivenPhase, GivenWork};
 use crate::tell::{Mail, MailState};
 
 /// How the last line of such a tell starts; the id and `]` follow.
-const ABOUT: &str = "\n\n[about ";
+pub(super) const ABOUT: &str = "\n\n[about ";
 /// The kind for an owner or a lead: a person's word on the work, which rings at once.
 const TO_AGENT: &str = "DECIDE";
 /// The most questions of a task the page is given, the newest.
