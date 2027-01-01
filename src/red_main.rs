@@ -796,7 +796,7 @@ pub async fn read_gated(
     let branch = crate::forge::default_branch(bin, repo).await?;
     let mut ci = read(bin, repo, &branch, cache).await?;
     // #2254: a red night holds nothing, so only this reads them, not a merge.
-    match night::read(bin, repo, &branch, cache).await {
+    match night::read(bin, repo, &branch, cache, &mut ci.unread).await {
         Ok(nights) => ci.nights = nights,
         Err(e) => ci.unread.push(format!("scheduled runs: {e:#}")),
     }
@@ -1023,14 +1023,13 @@ fn recipients<'a>(s: &'a crate::state::State, repo: &str) -> BTreeSet<&'a str> {
     s.coordinator().into_iter().chain(leads).collect()
 }
 
-/// Whether `to` has the `CHECKS` tell of `reference` with all of `marks`, in its mail or spooled.
-fn told(
-    s: &crate::state::State,
-    spooled: &[MsgSent],
-    to: &str,
-    reference: &str,
-    marks: &[&str],
-) -> bool {
+/// The texts of the `CHECKS` tells of `reference` that `to` has, in its mail or spooled.
+fn tells<'a>(
+    s: &'a crate::state::State,
+    spooled: &'a [MsgSent],
+    to: &'a str,
+    reference: &'a str,
+) -> impl Iterator<Item = &'a str> {
     s.mail
         .values()
         .map(|m| &m.msg)
@@ -1040,12 +1039,23 @@ fn told(
                 .iter()
                 .map(|m| (&m.to, &m.kind, &m.reference, &m.text)),
         )
-        .any(|(t, k, r, text)| {
-            t == to
-                && *k == crate::event::TellKind::Checks.wire()
+        .filter(move |(t, k, r, _)| {
+            *t == to
+                && **k == crate::event::TellKind::Checks.wire()
                 && r.eq_ignore_ascii_case(reference)
-                && marks.iter().all(|m| text.contains(m))
         })
+        .map(|(_, _, _, text)| text.as_str())
+}
+
+/// Whether `to` has the `CHECKS` tell of `reference` with all of `marks`, in its mail or spooled.
+fn told(
+    s: &crate::state::State,
+    spooled: &[MsgSent],
+    to: &str,
+    reference: &str,
+    marks: &[&str],
+) -> bool {
+    tells(s, spooled, to, reference).any(|text| marks.iter().all(|m| text.contains(m)))
 }
 
 fn checks(to: &str, reference: &str, text: String) -> MsgSent {

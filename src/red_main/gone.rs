@@ -32,9 +32,14 @@ pub enum What {
     /// GitHub disabled it for inactivity: its notice stays.
     Stopped { id: u64 },
     /// Dismissed by hand, up to this run.
-    Dismissed { by: String, reason: String },
+    Dismissed {
+        by: String,
+        reason: String,
+        upto: u64,
+    },
     /// It failed again after `dismissed` was dismissed: its notice is back.
-    Again { dismissed: u64 },
+    /// `day`: when the scheduled run that failed was made; empty for a branch's.
+    Again { dismissed: u64, day: String },
 }
 
 /// The folder GitHub takes a workflow file from. Another path (`dynamic/...`) is GitHub's own.
@@ -78,23 +83,40 @@ pub(super) async fn look(bin: &str, repo: &str, branch: &str, ci: &mut super::Ci
 
 /// Takes out of `ci` the notices dismissed by hand, and notes those that failed again since.
 pub fn dismiss(s: &crate::state::State, repo: &str, ci: &mut super::Ci) {
+    use super::night::What::{Dark, NoStart};
     let dismissed = |workflow: &str| s.dismissal(repo, workflow);
-    let red = ci
-        .red
-        .iter()
-        .map(|r| (&r.workflow, r.run, r.first_run, true));
+    // Runs in a row that answer nothing are one thing, however many follow: nothing failed again.
+    let silent = |n: &super::night::Night| matches!(n.what, Dark | NoStart);
+    let upto = |n: &super::night::Night| if silent(n) { n.first_run } else { n.run };
+    let red = ci.red.iter();
+    let red = red.map(|r| (&r.workflow, r.run, r.first_run, true, "", false));
     let nights = ci.nights.iter();
-    let nights = nights.map(|n| (&n.workflow, n.run, n.first_run, false));
-    for (workflow, run, first_run, holds) in red.chain(nights) {
-        let what = match dismissed(workflow) {
+    let nights = nights.map(|n| {
+        let (run, day) = (upto(n), n.day.as_str());
+        (&n.workflow, run, n.first_run, false, day, silent(n))
+    });
+    for (workflow, run, first_run, holds, day, silent) in red.chain(nights) {
+        let (run, what) = match dismissed(workflow) {
             None => continue,
-            Some(d) if run <= d.run => What::Dismissed {
-                by: d.by.clone(),
-                reason: d.reason.clone(),
-            },
+            Some(d) if run <= d.run => {
+                // A failure and the silence after it are one workflow's: said once.
+                if !holds && ci.gone.iter().any(|f| !f.holds && f.workflow == *workflow) {
+                    continue;
+                }
+                let what = What::Dismissed {
+                    by: d.by.clone(),
+                    reason: d.reason.clone(),
+                    upto: d.run,
+                };
+                // The newest run of a silence moves each night.
+                (if silent { d.run } else { run }, what)
+            }
             // A streak that began after the dismissed run is told as any new one is.
-            Some(d) if first_run > d.run => continue,
-            Some(d) => What::Again { dismissed: d.run },
+            Some(d) if silent || first_run > d.run => continue,
+            Some(d) => {
+                let (dismissed, day) = (d.run, day.to_string());
+                (run, What::Again { dismissed, day })
+            }
         };
         ci.gone.push(Finding {
             workflow: workflow.clone(),
@@ -105,7 +127,7 @@ pub fn dismiss(s: &crate::state::State, repo: &str, ci: &mut super::Ci) {
     }
     let quiet = |workflow: &str, run| dismissed(workflow).is_some_and(|d| run <= d.run);
     ci.red.retain(|r| !quiet(&r.workflow, r.run));
-    ci.nights.retain(|n| !quiet(&n.workflow, n.run));
+    ci.nights.retain(|n| !quiet(&n.workflow, upto(n)));
 }
 
 fn not_found(e: &anyhow::Error) -> bool {
@@ -244,14 +266,14 @@ pub fn rings(
                     ": GitHub disabled its workflow for inactivity, so its red stays; `gh workflow enable {id} -R {repo}`"
                 ),
             ),
-            What::Dismissed { by, reason } => (
+            What::Dismissed { by, reason, .. } => (
                 format!("notice of {workflow} (run {run}) is dropped"),
                 format!(": dismissed by {by}: {reason}"),
             ),
-            What::Again { dismissed } => (
+            What::Again { dismissed, day } => (
                 // Once for each dismissal, however often it fails after it.
                 format!("{workflow} failed again after run {dismissed} was dismissed"),
-                format!(": run {run}"),
+                format!(": {}", super::night::dated(*run, day)),
             ),
             What::Disabled => (
                 format!("notice of {workflow} (run {run}) is dropped"),
@@ -274,13 +296,28 @@ pub fn rings(
         let heard_as = [
             format!(" {workflow} failed at "),
             format!("scheduled {workflow} failed on"),
+            format!("scheduled {workflow} does not start on"),
             format!("scheduled {workflow}: no green"),
         ];
         for to in recipients(s, repo) {
-            let heard = matches!(what, What::Stopped { .. })
-                || heard_as
+            let heard = match what {
+                What::Stopped { .. } => true,
+                // A night that failed again is said where an older failure was heard of, and none
+                // as new as this one.
+                What::Again { .. } if !holds => {
+                    let nights = super::night::heard(s, spooled, to, &reference, workflow);
+                    nights.iter().any(|(w, _)| *w == super::night::What::Failed)
+                        && nights.iter().all(|(_, told)| told < run)
+                }
+                // Only what it covers: a silence told since is not dropped with an old failure.
+                What::Dismissed { upto, .. } if !holds => {
+                    let nights = super::night::heard(s, spooled, to, &reference, workflow);
+                    nights.iter().any(|(_, told)| told <= upto)
+                }
+                _ => heard_as
                     .iter()
-                    .any(|m| told(s, spooled, to, &reference, &[m]));
+                    .any(|m| told(s, spooled, to, &reference, &[m])),
+            };
             if heard && !told(s, spooled, to, &reference, &[&mark]) {
                 let still = match what {
                     What::Stopped { .. } | What::Again { .. } => "",
@@ -535,7 +572,7 @@ esac
         let again = rings(&s, "o/r", "main", &newer.gone, &heard);
         assert_eq!(
             again[0].text,
-            "main: weekly failed again after run 5 was dismissed: run 6"
+            "main: weekly failed again after run 5 was dismissed: run 6 of 2026-12-15"
         );
         let told: Vec<MsgSent> = heard.into_iter().chain(again).collect();
         newer.nights[0].run = 7;
@@ -606,6 +643,7 @@ esac
                 workflow: "weekly".into(),
                 workflow_id: 7,
                 run: 5,
+                day: "2026-12-15".into(),
                 first_run: 5,
                 sha: "abcdef0123".into(),
                 green: None,
