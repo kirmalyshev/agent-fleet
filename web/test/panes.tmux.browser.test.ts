@@ -212,6 +212,9 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
     }
   }, {hasField: true}));
 
+/** What a hub says of typed input, as it stands in the bytes of its frames. */
+const ANSWERS = /\{[^{}]*"type":"(?:typed|refused|last|named)"[^{}]*\}/g;
+
 /**
  * A proxy between page and hub whose `silence()` is a network that went away under an open pane: no
  * byte passes either way on the WebSockets open now, and none of them is closed. New ones pass.
@@ -219,24 +222,49 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
 async function silentProxy(to: number) {
   let isDown = false;
   const open: {isSilent: boolean; isSocket: boolean; ends: Socket[]}[] = [];
+  const startedAt = Date.now();
+  const story: string[] = [];
+  /** What happened when, in ms: a failure tells it, as the order says who lost what. */
+  const note = (what: string) => void story.push(`${Date.now() - startedAt} ${what}`);
+  let sockets = 0;
   const server = createServer(from => {
     if (isDown) return void from.destroy();
     const hub = connect(to, '127.0.0.1');
     const pair = {isSilent: false, isSocket: false, ends: [from, hub]};
     open.push(pair);
+    let name = '';
+    let rest = '';
     from.on('data', bytes => {
-      pair.isSocket ||= /upgrade: websocket/i.test(bytes.toString('latin1'));
+      const head = pair.isSocket ? null : /^GET (\S+)[^]*upgrade: websocket/i.exec(bytes.toString('latin1'));
+      if (head) {
+        pair.isSocket = true;
+        name = `socket ${++sockets}`;
+        note(`${name} opened: ${head[1].split('?')[0]}`);
+      }
       if (!pair.isSilent) hub.write(bytes);
     });
-    hub.on('data', bytes => void (pair.isSilent || from.write(bytes)));
+    hub.on('data', bytes => {
+      if (pair.isSocket) {
+        rest += bytes.toString('latin1');
+        for (const [answer] of rest.matchAll(ANSWERS)) note(`${name}${pair.isSilent ? ', silent, so not heard' : ''}: ${answer}`);
+        // An answer may come in two parts.
+        rest = rest.slice(Math.max(rest.lastIndexOf('}') + 1, rest.length - 500));
+      }
+      if (!pair.isSilent) from.write(bytes);
+    });
     for (const [end, other] of [[from, hub], [hub, from]] as const) {
       end.on('error', () => {});
-      end.on('close', () => void (pair.isSilent || other.destroy()));
+      end.on('close', () => {
+        if (pair.isSocket) note(`${name} closed by the ${end === hub ? 'hub' : 'page'}`);
+        if (!pair.isSilent) other.destroy();
+      });
     }
   });
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
   return {
     base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    note,
+    story: () => story.join('\n'),
     silence: () => open.filter(pair => pair.isSocket).forEach(pair => void (pair.isSilent = true)),
     /** Nothing gets through while it is. */
     down: (is: boolean) => void (isDown = is),
@@ -266,7 +294,12 @@ async function behindProxy({port, read}: Pane, run: (page: Page, proxy: Awaited<
     await page.locator('[data-pane]').click();
     await page.keyboard.type('before');
     await until('it was typed', () => read().endsWith('before'));
-    await run(page, proxy);
+    try {
+      await run(page, proxy);
+    } catch (error) {
+      console.log(`What happened, in ms:\n${proxy.story()}\nthe page says: ${JSON.stringify(await page.locator('[data-unsent]').allTextContents())}`);
+      throw error;
+    }
   } finally {
     await browser.close();
     proxy.close();
@@ -290,6 +323,7 @@ test('what is typed into a pane over a network gone silent arrives over the next
 test('what is typed while the line is cut and the agent is replaced goes to nobody, and is named', {skip: !bin && 'AGENT_FLEET_BIN is not set'}, () =>
   withPane(it =>
     behindProxy(it, async (page, proxy) => {
+      proxy.note('cut');
       proxy.down(true);
       proxy.cut();
       await page.getByText('Connection lost. Reconnecting.').waitFor();
@@ -329,13 +363,16 @@ test('600 keys typed while the line is cut, goes silent and the hub is restarted
       while (!isTyped) {
         const [name, doBreak] = breaks[broken++ % breaks.length];
         order.push(name);
+        proxy.note(`${name} begins, ${it.read().length - startedAt} characters are in`);
         await doBreak();
+        proxy.note(`${name} is done`);
         // To where keys arrive again: a hub that ends while the line is silent cannot say its last
         // word, and what has no answer is named then, not typed.
         await new Promise(next => setTimeout(next, 100));
         const arrived = it.read().length;
         // Only while keys are still to come: once all are typed, nothing is waited for.
         await until(async () => `keys arrive again: ${await status()}`, () => isTyped || it.read().length > arrived);
+        proxy.note(`keys arrive again, ${it.read().length - startedAt} characters are in`);
         await new Promise(next => setTimeout(next, 300));
       }
       await typing;
