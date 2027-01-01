@@ -5626,15 +5626,17 @@ report made before the multiplexer could name the program (`?`) counts here, and
 than the start. Once a prompt was reported the program is not started a second time. A start with
 none of these after 20 s, whose program runs and shows no blocking screen, is left open: the
 request stays unanswered, and the host looks again on each pass, its other starts going on. A host
-process keeps at most 4 of its own starts open and begins none meanwhile. At 150 s from the start
-the requester (else the agent's lead) is told `not known yet`, by the process that made the start
-only: a restarted host answers the request without that word. The request is answered ok on a
-proof; failed when the pane is back at a shell or gone (`the program ended and no turn of it was
-seen`), on a blocking screen (its cause), or after 15 min, the proof asked once more and the pane
-closed; where the pane cannot be asked about then, failed with nothing closed. Nothing is typed in
-the line's place. A restarted host proves by the report or the session file alone, under the folder
-the profile or the home names, and closes no pane for want of it. A profile whose arguments hold
-`--` of its own, T3 Code and every other program are given the brief as below.
+process keeps at most 4 of its own starts open and begins none meanwhile; the starts a restarted
+host takes over are not among them, so up to 8 may stand for a while. Both times, 20 s and 150 s,
+mean the host's first pass after them. At 150 s from the start the requester (else the agent's
+lead) is told `not known yet`, by the process that made the start only: after a restart nobody is
+told it. The request is answered ok on a proof; failed when the pane is back at a shell or gone
+(`the program ended and no turn of it was seen`), on a blocking screen (its cause), or after 15
+min, the proof asked once more and the pane closed; where the pane cannot be asked about then,
+failed with nothing closed. Nothing is typed in the line's place. A restarted host proves by the
+report or the session file alone, under the folder the profile or the home names, and closes no
+pane for want of it. A profile whose arguments hold `--` of its own, T3 Code and every other
+program are given the brief as below.
 
 To a program that takes none, the brief goes out the way that
 works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as
