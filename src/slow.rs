@@ -2823,6 +2823,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: Some(error.into()),
+                model: None,
             }),
         );
         e.re = Some(req.into());

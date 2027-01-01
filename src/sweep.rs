@@ -7451,6 +7451,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
             Some(at),
         );
@@ -7910,6 +7911,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
                 None,
             );

@@ -5351,6 +5351,7 @@ pub(crate) fn spawned_at(host: &str, wt: &str) -> [crate::event::Event; 2] {
         pane: None,
         worktree: Some(wt.into()),
         error: Some("its agent did not start".into()),
+        model: None,
     });
     let answer = Envelope::new(by(), "p", answer).re(&ask.id);
     [ask.into_event(), answer.into_event()]
@@ -6550,6 +6551,7 @@ mod tests {
                 pane: None,
                 worktree: Some(wt.clone()),
                 error: None,
+                model: None,
             }),
             None,
         );
@@ -6604,6 +6606,7 @@ mod tests {
                 pane: None,
                 worktree: Some(wt.clone()),
                 error: None,
+                model: None,
             }),
             None,
         );
@@ -7000,6 +7003,7 @@ mod tests {
                 pane: Some("p1".into()),
                 worktree: Some(f.wt().into()),
                 error: None,
+                model: None,
             }),
             None,
         );
@@ -7160,6 +7164,7 @@ mod tests {
                 pane: Some(pane.into()),
                 worktree: Some(f.wt().into()),
                 error: None,
+                model: None,
             }),
             None,
         )
@@ -7586,6 +7591,7 @@ mod tests {
                         pane: None,
                         worktree: None,
                         error: Some("host restarted".into()),
+                        model: None,
                     }),
                     Some(since),
                 );
@@ -7666,6 +7672,7 @@ mod tests {
             pane: None,
             worktree: None,
             error: Some("no host recorded a start of this request".into()),
+            model: None,
         };
         let rv = rv.with_answer_for_test(Some(failed), Some(since));
         s.spawns.insert("rv".into(), rv.clone());
@@ -7726,6 +7733,7 @@ mod tests {
                 pane: ok.then(|| "p9".into()),
                 worktree: ok.then(|| f.wt().into()),
                 error: (!ok).then(|| "no host recorded a start of this request".into()),
+                model: None,
             };
             crate::state::Spawn::requested(request.clone(), "host:h".into(), "p".into(), at)
                 .with_answer_for_test(Some(result), Some(at))
@@ -8229,6 +8237,7 @@ mod tests {
                     pane: Some("pr".into()),
                     worktree: Some(f.wt().into()),
                     error: None,
+                    model: None,
                 }),
                 Some(at),
             );
@@ -8361,6 +8370,7 @@ mod tests {
                 pane: Some("px".into()),
                 worktree: Some(f.wt().into()),
                 error: None,
+                model: None,
             }),
             None,
         );
@@ -8410,6 +8420,7 @@ mod tests {
                 pane: Some("p1".into()),
                 worktree: Some(f.wt().into()),
                 error: None,
+                model: None,
             }),
             None,
         );
@@ -12819,6 +12830,7 @@ profile = "p"
                     pane: Some("p1".into()),
                     worktree: Some(f.wt().into()),
                     error: None,
+                    model: None,
                 }),
                 None,
             );
@@ -12909,6 +12921,7 @@ profile = "p"
                 pane: Some("p1".into()),
                 worktree: Some(f.wt().into()),
                 error: None,
+                model: None,
             }),
             None,
         );
@@ -13083,6 +13096,7 @@ profile = "p"
                 pane: Some("p1".into()),
                 worktree: Some(f.wt().into()),
                 error: None,
+                model: None,
             }),
             None,
         );
@@ -13552,6 +13566,7 @@ profile = "p"
                     pane: None,
                     worktree: Some(f.wt().to_string()),
                     error,
+                    model: None,
                 }),
                 None,
             ),
@@ -13627,6 +13642,7 @@ profile = "p"
                         pane: None,
                         worktree: Some(f.wt().to_string()),
                         error: Some("boom".into()),
+                        model: None,
                     }),
                     None,
                 ),
@@ -13695,6 +13711,7 @@ profile = "p"
                     pane: None,
                     worktree: Some(f.wt().to_string()),
                     error: None,
+                    model: None,
                 }),
                 Some(chrono::Utc::now()),
             )
@@ -13889,6 +13906,7 @@ profile = "p"
                 pane: Some("p".into()),
                 worktree: Some(f.wt().to_string()),
                 error: None,
+                model: None,
             }));
         let done = run!();
         assert!(
@@ -13907,6 +13925,7 @@ profile = "p"
                 pane: None,
                 worktree: Some(f.wt().to_string()),
                 error: Some("boom".into()),
+                model: None,
             }));
         let done = run!();
         assert!(done.ok, "{}", done.text);
@@ -13932,6 +13951,7 @@ profile = "p"
                         pane: Some("p".into()),
                         worktree: Some(f.wt().to_string()),
                         error: None,
+                        model: None,
                     }),
                 ),
             };
@@ -15571,6 +15591,7 @@ profile = "p"
                     pane: None,
                     worktree: Some(wt.path().to_string_lossy().into_owned()),
                     error: None,
+                    model: None,
                 }),
                 Some(chrono::Utc::now()),
             ),
