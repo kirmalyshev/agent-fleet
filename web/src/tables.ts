@@ -1,5 +1,6 @@
 // What the Tasks and Agents tabs list, ported from the board at `/` (`tasksTab`, `gatesPanel`,
 // `agentsTab`, `findingBadges`).
+import type {TaskWait} from './waits.ts';
 import {seatOf} from './team.ts';
 import {restWord} from './atRest.ts';
 import {taskState, TERMINAL, type Board, type Finding} from './board.ts';
@@ -92,7 +93,7 @@ export function outsideRows({state: s}: Board, filter: string): OutsideRow[] {
 }
 
 /** `head` is whom the row names for `owner` (#1718): the lead of its team. */
-export type TaskRow = {id: string; state: string; owner: string; head: string; blockers: string[]; since: string; title: string; url?: string | null};
+export type TaskRow = {id: string; state: string; owner: string; head: string; blockers: string[]; since: string; title: string; url?: string | null; wait?: TaskWait};
 
 /** A task's states in the order the work goes through them, not by letter. */
 const TASK_ORDER = ['submitted', 'working', 'input-required', ...TERMINAL];
@@ -122,7 +123,7 @@ function everyTask(board: Board): TaskRow[] {
   for (const b of Object.values(s.blockers ?? {})) if (b.task) (blockers[b.task] ??= []).push(b.what);
   return Object.entries(s.tasks as Record<string, KTask>).map(([id, t]) => {
     const owner = ownerOrFinisher(t) ?? '';
-    return {id, state: taskState(t) ?? '', owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url};
+    return {id, state: taskState(t) ?? '', owner, head: owner && seatOf(board as Parameters<typeof seatOf>[0], owner, t.lead), blockers: blockers[id] ?? [], since: t.since, title: t.title ?? '', url: t.url, wait: board.waits?.[id]};
   });
 }
 
