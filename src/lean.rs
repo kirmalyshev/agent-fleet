@@ -199,7 +199,8 @@ fn user_settings(config_root: &Path) -> Result<Value> {
 
 /// Writes the guard's entry and the operator's status line as they are now into the fleet's
 /// settings `file`, for a restart (#1502): claude reads the file only as it starts. The config
-/// root is the one the file's `claudeMdExcludes` was built from.
+/// root is the one the file's `claudeMdExcludes` was built from. An error: the guard's entry was
+/// not written. A status line that stays the old one is only said.
 pub(crate) fn refresh_settings(file: &Path) -> Result<()> {
     let text = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
     let mut v: Value =
@@ -214,8 +215,10 @@ pub(crate) fn refresh_settings(file: &Path) -> Result<()> {
     let tmp = file.with_extension("json.tmp");
     std::fs::write(&tmp, v.to_string()).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, file).with_context(|| format!("write {}", file.display()))?;
-    // The guard's entry does not wait for a status line that cannot be read.
-    line.context("status line")
+    if let Err(e) = line {
+        eprintln!("agent-fleet host: {}: status line: {e:#}", file.display());
+    }
+    Ok(())
 }
 
 /// What a lean claude may do stays what the operator's own settings say (#1162): their

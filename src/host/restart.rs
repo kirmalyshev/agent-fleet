@@ -137,6 +137,12 @@ async fn guard_found() -> Result<(), Stop> {
     found.map_err(|e| Stop::Refuse(format!("{e:#}. Nothing was closed")))
 }
 
+/// The guard's entry as it is now, before `/exit`: without it the agent is not ended.
+fn settings_afresh(file: &Path) -> Result<(), Stop> {
+    let written = crate::lean::refresh_settings(file);
+    written.map_err(|e| Stop::Refuse(format!("the guard's entry: {e:#}. Nothing was closed")))
+}
+
 fn refuse<T>(why: impl Into<String>) -> Result<T, Stop> {
     Err(Stop::Refuse(why.into()))
 }
@@ -579,11 +585,8 @@ impl Host {
                     {
                         return refuse(format!("{e:#}"));
                     }
-                    // A line that stays the old one is no reason to refuse the restart.
-                    if let Some(file) = &plan.settings
-                        && let Err(e) = crate::lean::refresh_settings(file)
-                    {
-                        eprintln!("agent-fleet host: restart of {agent}: settings: {e:#}");
+                    if let Some(file) = &plan.settings {
+                        settings_afresh(file)?;
                     }
                     self.restart_exit(id, agent, pane, &plan).await?;
                     break (plan, busy);
@@ -1882,7 +1885,23 @@ mod tests {
             assert!(fake.starts.is_empty() && fake.lines.is_empty());
         }
         std::fs::remove_dir(&away).unwrap();
+        // The guard is there, and its entry cannot be written.
+        let crate::starts::Read::Found(r) = crate::starts::read(&f.host.cfg.data_dir, AGENT) else {
+            panic!("a record");
+        };
+        let args = r.args.unwrap();
+        let file = args.iter().skip_while(|a| *a != "--settings").nth(1);
+        let tmp = Path::new(file.unwrap()).with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
         let later = chrono::Utc::now() + chrono::Duration::minutes(10);
+        f.host.comeback_due(later).await;
+        f.host.comeback_step(roomy, later).await;
+        let e = on_list(&f)["agents"][AGENT].clone();
+        let why = e["state"]["why"].as_str().unwrap();
+        assert!(why.contains("the guard's entry"), "{e}");
+        assert!(f.fake.lock().unwrap().starts.is_empty());
+        std::fs::remove_dir(&tmp).unwrap();
+        let later = later + chrono::Duration::minutes(10);
         f.host.comeback_due(later).await;
         f.host.comeback_step(roomy, later).await;
         assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", on_list(&f));
@@ -3016,7 +3035,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_restart_is_a_start_and_is_recorded() {
-        let f = fx(|f| f.args = settings_args()).await;
+        let args = settings_args();
+        let file = Path::new(&args[1]);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "{}").unwrap();
+        let f = fx(|f| f.args = args.clone()).await;
         let data = f.host.cfg.data_dir.clone();
         let old = crate::starts::Record {
             agent: AGENT.into(),
@@ -3244,6 +3267,19 @@ mod tests {
         let named = crate::lean::guard::named_in(&got).unwrap();
         assert_eq!(*entry, crate::lean::guard::entry(&named));
         assert_eq!(got["hooks"]["Stop"], had["hooks"]["Stop"]);
+
+        // Nor when the file cannot be written.
+        let before = std::fs::read(&file).unwrap();
+        let tmp = file.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let args = vec!["--settings".to_string(), file.to_string_lossy().into()];
+        let f = fx(|f| f.args = args).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+        assert!(r.text.contains("the guard's entry"), "{}", r.text);
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::remove_dir(&tmp).unwrap();
 
         // With no guard to be found nothing is closed, and the file stays.
         std::fs::create_dir(home.join("no-guard")).unwrap();

@@ -5,11 +5,11 @@ use super::*;
 use crate::guards::look;
 use crate::lean::guard::Found;
 
-/// The agents somebody was told of, kept over a restart of the host.
+/// The agents somebody was told of, and whether by the card; kept over a restart of the host.
 const TOLD: &str = "guards-told.json";
 
 impl Host {
-    /// One message per lead, and one card where nobody is above, for each guard gone at two
+    /// One message per lead, and one card where nobody would hear it, for each guard gone at two
     /// scans in a row: an install takes the file away for a moment. Said again only after it
     /// was found in between.
     pub(super) async fn watch_guards(&self, procs: &scan::Procs) {
@@ -19,13 +19,13 @@ impl Host {
         let ours = self.agent_id("");
         let mut seen = look(state, &self.cfg.host, data, procs);
         seen.retain(|id, _| id.starts_with(&ours));
-        let mut told: BTreeSet<String> = std::fs::read(data.join(TOLD))
+        let mut told: BTreeMap<String, bool> = std::fs::read(data.join(TOLD))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let before = told.clone();
         // One whose PATH cannot be read is neither gone nor back.
-        told.retain(|a| {
+        told.retain(|a, _| {
             (seen.get(a)).is_some_and(|s| matches!(s.found, None | Some(Found::Nowhere)))
         });
         let gone: BTreeSet<String> = seen
@@ -42,14 +42,17 @@ impl Host {
         let now = Utc::now();
         // Who hears it (`None`: a card), and the agents by what is wrong with them.
         let mut by: BTreeMap<Option<String>, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-        for id in twice.into_iter().filter(|id| !told.contains(id)) {
+        for id in twice.into_iter().filter(|id| !told.contains_key(id)) {
             let Some(why) = seen[&id].words(&id) else {
                 continue;
             };
-            let to = match crate::stuck::nobody_above(state, &id, now) {
-                true => vec![None],
-                false => self.at_shell_leads(&id).into_iter().map(Some).collect(),
-            };
+            let mut to = Vec::new();
+            if !crate::stuck::nobody_above(state, &id, now) {
+                to.extend(self.at_shell_leads(&id).into_iter().map(Some));
+            }
+            if to.is_empty() {
+                to.push(None);
+            }
             for to in to {
                 let agents = by.entry(to).or_default().entry(why.clone()).or_default();
                 agents.push(id.clone());
@@ -62,6 +65,7 @@ impl Host {
             .find(|(_, a)| (a.open()).is_some_and(|a| a.cause.as_deref() == Some(&cause)))
             .map(|(id, _)| id.clone());
         for (to, whys) in by {
+            let card = to.is_none();
             let text = whys
                 .iter()
                 .map(|(why, agents)| {
@@ -83,17 +87,19 @@ impl Host {
                     group: None,
                     answer_by: None,
                 }),
-                None if open.is_some() => continue,
+                // The one that stands speaks for this computer.
+                None if open.is_some() => {
+                    told.extend(whys.into_values().flatten().map(|id| (id, true)));
+                    continue;
+                }
                 None => guard_card(&self.cfg.host, text, cause.clone()),
             };
             if self.publish(self.presence(body)).await {
-                told.extend(whys.into_values().flatten());
+                told.extend(whys.into_values().flatten().map(|id| (id, card)));
             }
         }
         if let Some(card) = open
-            && !told
-                .iter()
-                .any(|id| crate::stuck::nobody_above(state, id, now))
+            && !told.values().any(|by_card| *by_card)
         {
             let body = Known::AskWithdrawn(crate::event::AskWithdrawn {
                 answer: None,
@@ -120,8 +126,8 @@ fn guard_card(host: &str, text: String, cause: String) -> Known {
         builds: None,
         note_options: vec![],
         not_urgent: false,
-        rule: Some("only a person installs programs on this computer".into()),
-        why: Some("Nobody stands above this agent, and it cannot mend this by itself.".into()),
+        rule: Some("only a person can clear it".into()),
+        why: Some("No agent can be told of this one, and it cannot mend this by itself.".into()),
         lead: None,
         reference: None,
         question: format!("The fleet's guard cannot be found on {host}. Put it back?"),
@@ -206,6 +212,34 @@ mod tests {
         assert_eq!(told(&host).len(), 1);
         host.watch_guards(&procs).await;
         assert_eq!(told(&host).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn with_somebody_above_but_no_lead_to_tell_it_is_a_card_that_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(d.path(), "idle").await;
+        let other = "agent:h/s/b";
+        let up = Known::AgentUp(AgentUp {
+            agent: other.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w:9".into()),
+        });
+        let root = super::super::tests::coordinator_role;
+        for e in [host.presence(up), root(AGENT), root(other)] {
+            let e = e.into_event();
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let view = host.view().unwrap();
+        assert!(!crate::stuck::nobody_above(&view.state, AGENT, Utc::now()));
+        assert!(host.at_shell_leads(AGENT).is_empty());
+        let guard = d.path().join("bin/agent-fleet");
+        let (_program, procs) = running(d.path(), AGENT, &with_guard(&guard), "/none");
+        for _ in 0..4 {
+            host.watch_guards(&procs).await;
+        }
+        assert_eq!(cards(&host), (1, 0));
     }
 
     #[tokio::test]
