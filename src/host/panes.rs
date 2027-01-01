@@ -441,7 +441,7 @@ impl Pane {
 }
 
 impl Gate for Pane {
-    async fn may(&self) -> Result<(), Fault> {
+    async fn may(&self) -> Result<bool, Fault> {
         if let Some(why) = self.ended() {
             return Err(why.into());
         }

@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::NotReached;
-use crate::mux::view::{Broke, DETACHED, Fault, Fit, Held, KILLED, Output, Proof};
+use crate::mux::view::{Broke, DETACHED, Fault, Fit, Held, KILLED, Output, Proof, SILENT};
 use crate::mux::{Mux, NotTaken, herdr_call, running_agent};
 
 /// The running herdr sessions on this machine, name to socket.
@@ -102,7 +102,8 @@ impl View {
         }
     }
 
-    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<(), Fault> {
+    /// `Ok`: whether herdr says that the agent asks something.
+    pub(crate) async fn occupied(&self, name: Option<&str>) -> Result<bool, Fault> {
         let got = herdr_call(&self.mux, "agent.get", json!({ "target": self.pane }))
             .await
             .map_err(|e| Fault::of_check(&e, "herdr", "herdr sees no agent in the pane"))?;
@@ -113,7 +114,7 @@ impl View {
         if !self.is_same_terminal(agent) {
             return Err("the pane was replaced".into());
         }
-        Ok(())
+        Ok(agent["agent_status"] == "blocked")
     }
 
     /// While herdr is away the terminal of a new view is not known: each write asks for its own.
@@ -170,14 +171,17 @@ impl View {
     }
 
     /// Before anything is written: back to the newest lines. No call where the pane was last seen
-    /// there. A scroll types nothing, so after any failure but a refusal it may be asked again.
+    /// there. A scroll types nothing, so after any failure but a refusal it may be asked again. It
+    /// has no longer than a check: the look at the pane was before it.
     async fn bring_down(&self) -> Result<(), Fault> {
         if !self.scrolled_back() {
             return Ok(());
         }
         let params = json!({ "pane_id": self.pane, "offset_from_bottom": 0 });
-        herdr_call(&self.mux, "pane.scroll", params)
+        let why = "the pane is scrolled back in Herdr, which did not scroll it down";
+        tokio::time::timeout(SILENT, herdr_call(&self.mux, "pane.scroll", params))
             .await
+            .map_err(|_| Fault::new(Proof::Unsent, why).broke(Broke::NoAnswer))?
             .map_err(|e| {
                 let refused = e.is::<NotTaken>() && !e.is::<NotReached>();
                 let proof = if refused {
@@ -185,7 +189,6 @@ impl View {
                 } else {
                     Proof::Unsent
                 };
-                let why = "the pane is scrolled back in Herdr, which did not scroll it down";
                 Fault::new(proof, why).broke(Broke::of(&e))
             })?;
         self.back.store(false, Ordering::Relaxed);
@@ -248,11 +251,6 @@ impl View {
     pub(crate) async fn key(&self, key: &str) -> Result<(), Fault> {
         let params = json!({ "pane_id": self.pane, "keys": [key] });
         self.call("pane.send_keys", params).await
-    }
-
-    pub(crate) async fn is_blocked(&self) -> anyhow::Result<bool> {
-        let got = herdr_call(&self.mux, "agent.get", json!({ "target": self.pane })).await?;
-        Ok(got["agent"]["agent_status"] == "blocked")
     }
 
     /// What the pane shows now, as plain text.
