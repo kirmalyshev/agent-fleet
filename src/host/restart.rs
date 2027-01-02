@@ -2076,6 +2076,197 @@ mod tests {
         assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
     }
 
+    const OTHER: &str = "agent:h/s/other";
+
+    /// `AGENT` is wanted, the last start ended `last` seconds before `now`, and those of `OTHER`
+    /// began `starts` seconds before. `other`: the state of `OTHER`, started by this return.
+    fn after_starts(
+        f: &Fx,
+        now: chrono::DateTime<chrono::Utc>,
+        last: i64,
+        starts: &[i64],
+        other: Option<Value>,
+    ) {
+        let ago = |s: i64| now - chrono::Duration::seconds(s);
+        let mut list = on_list(f);
+        list["at"] = json!(ago(600));
+        list["last_start"] = json!(ago(last));
+        let starts = starts
+            .iter()
+            .map(|s| json!({ "agent": OTHER, "at": ago(*s) }));
+        list["starts"] = starts.collect();
+        if let Some(state) = other {
+            let mut e = list["agents"][AGENT].clone();
+            e["state"] = state;
+            e["typed"] = true.into();
+            e["gave"] = true.into();
+            e["pane"] = "w:9".into();
+            list["agents"][OTHER] = e;
+        }
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_return_starts_quickly_while_there_is_room_and_no_start_fails() {
+        let gone = || Some(json!({ "name": "back" }));
+        let given_up = || Some(json!({ "name": "given_up", "why": "a dialog?" }));
+        // Free memory of 64 GiB, the last start so many seconds ago, and how it went.
+        for (free, last, other, started) in [
+            (64, 2, None, 0),
+            (64, 4, None, 1),
+            (20, 4, None, 0),
+            (20, 59, None, 0),
+            (20, 61, None, 1),
+            // Given up, or its program gone from its pane again.
+            (64, 4, given_up(), 0),
+            (64, 21, given_up(), 1),
+            (64, 4, gone(), 0),
+            (64, 21, gone(), 1),
+        ] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let now = chrono::Utc::now();
+            let braked = other.is_some();
+            after_starts(&f, now, last, &[last + 5], other);
+            let measure = || crate::heavy::Measure {
+                memory_free: Some(free << 30),
+                ..roomy()
+            };
+            f.host.comeback_step(measure, now).await;
+            let list = on_list(&f);
+            let of = format!("{free} GiB, {last} s: {list}");
+            assert_eq!(f.fake.lock().unwrap().starts.len(), started, "{of}");
+            assert_eq!(list["braked"].is_string(), braked, "{of}");
+            let noted = list["starts"].as_array().unwrap();
+            let noted = noted.iter().filter(|s| s["agent"] == AGENT).count();
+            assert_eq!(noted, started, "{of}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_that_came_to_nothing_slows_the_return_for_a_while() {
+        // How long ago it began, whether the three begun since typed their line, and the starts.
+        for (began, typed, started) in [(40, true, 0), (70, true, 1), (70, false, 0)] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let now = chrono::Utc::now();
+            after_starts(&f, now, 4, &[began], Some(json!({ "name": "back" })));
+            let mut list = on_list(&f);
+            for s in [30, 20, 10] {
+                let (agent, at) = (format!("agent:h/s/{s}"), now - chrono::Duration::seconds(s));
+                let start = json!({ "agent": agent, "at": at });
+                list["starts"].as_array_mut().unwrap().push(start);
+                let mut e = list["agents"][OTHER].clone();
+                e["typed"] = typed.into();
+                e["state"] = match typed {
+                    true => json!({ "name": "starting" }),
+                    false => json!({ "name": "held", "why": "its shell" }),
+                };
+                list["agents"][&agent] = e;
+            }
+            let file = f.host.cfg.data_dir.join("return.json");
+            std::fs::write(file, list.to_string()).unwrap();
+            f.host.comeback_step(roomy, now).await;
+            let list = on_list(&f);
+            let made = f.fake.lock().unwrap().starts.len();
+            let of = format!("begun {began} s before, typed {typed}: {list}");
+            assert_eq!(made, started, "{of}");
+            assert_eq!(list["braked"].is_string(), started == 0, "{of}");
+        }
+    }
+
+    /// Half of the memory is free as the machine reads, and not with the fresh starts counted.
+    #[tokio::test]
+    async fn the_gap_is_by_the_memory_as_it_reads() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        let now = chrono::Utc::now();
+        after_starts(&f, now, 4, &[39, 29, 19, 9], None);
+        let measure = || crate::heavy::Measure {
+            memory_free: Some(33 << 30),
+            ..roomy()
+        };
+        f.host.comeback_step(measure, now).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", on_list(&f));
+    }
+
+    #[tokio::test]
+    async fn one_started_and_stopped_on_its_account_slows_the_return() {
+        use crate::event::{AgentStuck, StuckCause};
+        let hour = chrono::Duration::hours(1);
+        for (cause, until, old, started) in [
+            (StuckCause::Account, None, false, 0),
+            (StuckCause::Quota, Some(hour), false, 0),
+            (StuckCause::RateLimit, Some(hour), false, 0),
+            // Over, from before this return, or another stop.
+            (StuckCause::RateLimit, Some(-hour), false, 1),
+            (StuckCause::Account, None, true, 1),
+            (StuckCause::Question, None, false, 1),
+        ] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            comes_up(&f, OTHER, "w:9");
+            let now = chrono::Utc::now();
+            let stuck = AgentStuck {
+                agent: OTHER.into(),
+                cause: Some(cause),
+                detail: "said".into(),
+                until: until.map(|d| now + d),
+                session: None,
+            };
+            by_host(&f, Known::AgentStuck(stuck));
+            after_starts(&f, now, 4, &[], Some(json!({ "name": "back" })));
+            if old {
+                let mut list = on_list(&f);
+                list["at"] = json!(now + chrono::Duration::seconds(30));
+                let file = f.host.cfg.data_dir.join("return.json");
+                std::fs::write(file, list.to_string()).unwrap();
+            }
+            f.host.comeback_step(roomy, now).await;
+            let list = on_list(&f);
+            let of = format!("{cause:?}, until {until:?}, old {old}: {list}");
+            assert_eq!(f.fake.lock().unwrap().starts.len(), started, "{of}");
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_of_the_last_minute_count_in_memory_and_load() {
+        let floor = crate::state::Limits::default().min_memory_free;
+        let little = crate::heavy::Measure {
+            memory_free: Some(floor + (3 << 30)),
+            ..roomy()
+        };
+        let loaded = crate::heavy::Measure {
+            load_per_core: 0.3,
+            ..roomy()
+        };
+        let small = crate::heavy::Measure {
+            cores: 1,
+            ..roomy()
+        };
+        let cases = [
+            (little, vec![5, 15, 25, 35], "memory"),
+            (little, vec![65, 75, 85, 95], ""),
+            (loaded, vec![5, 15, 25, 35], "load"),
+            (loaded, vec![65, 75, 85, 95], ""),
+            // The next one itself is not counted: one core would never get one.
+            (small, vec![], ""),
+        ];
+        for (measure, starts, short) in cases {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let file = f.host.cfg.config_dir.as_ref().unwrap().join("fleet.toml");
+            let text = "[comeback]\nstart = true\n[heavy]\nmax_load_per_core = 0.5\n";
+            std::fs::write(file, text).unwrap();
+            let now = chrono::Utc::now();
+            after_starts(&f, now, 61, &starts, None);
+            f.host.comeback_step(|| measure, now).await;
+            let why = on_list(&f)["waiting"]["why"].clone();
+            let made = f.fake.lock().unwrap().starts.len();
+            assert_eq!(made, usize::from(short.is_empty()), "{starts:?}: {why}");
+            if !short.is_empty() {
+                let why = why.as_str().unwrap();
+                assert!(why.starts_with(short), "{why}");
+                assert!(why.ends_with("4 just started counted in"), "{why}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_heavy_section_with_no_load_ceiling_holds_no_return() {
         let busy = || crate::heavy::Measure {

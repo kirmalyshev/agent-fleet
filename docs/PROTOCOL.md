@@ -3756,7 +3756,7 @@ Nor is one that ended while the server lived: `mux-up.json` keeps the log's sess
 in the log or it is up anew, so a hub that was away does not bring it back. When another server answers, it makes the list of those to come back, `<data dir>/return.json`, one state per agent
 (wanted, starting, held, unlisted, back, left, given up; one table of moves, each naming its attempt), and
 90 s later its log says in one block who of them would come back, in which order (coordinator, leads,
-those with open work, the rest), how (runs already, same pane, new pane) or why not. Whether one
+implementation leads, those with open work they can go on with, those whose work all waits on a question or a blocker, the rest), how (runs already, same pane, new pane) or why not. Whether one
 runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
 shell is marked: a person may have ended it. Blockers are named by id in the log; their text stays in
 the file. Whether a session also runs outside its pane is not
@@ -3773,9 +3773,13 @@ listing of that server does not name it. One merely not named yet stays `unliste
 (`LOST_KEPT`) and not known to have ended is not brought back: it is said and held.
 
 With `[comeback] start = true` in the machine's fleet.toml (off without it) the host also starts
-them, after the list is logged: one per look, in the list's order, and the next one only after
-the machine's load and memory have had their gap and hold room (the `[heavy]` rule; what it waits
-for is in the host log and `doctor`). A `[heavy]` section without a load ceiling
+them, after the list is logged: one per look, in the list's order, and the next one only while the
+machine has room (the `[heavy]` rule; what it waits for is in the host log and `doctor`). A look comes
+every 10 s, and the next start 3 s after the last one ended at the earliest. It waits 60 s with less than half of the
+memory available, and 20 s while one of the last two starts, or any of the last minute, came to nothing or an agent this return
+started stands stopped on its account or a limit; the log says why each time that begins. Each start of the last minute
+counts as a load of 1 and 1 GiB, as the machine does not show it yet. `return.json` keeps the starts (`starts`) and
+the reason for going slowly (`braked`), so a host that restarts goes on with both. A `[heavy]` section without a load ceiling
 (`max_load_per_core` 0, the default) sets the return none. Before a start, and again right before each time its line is typed,
 it searches every process of this user for the session's id and the agent's own
 `fleet-settings.json` path, each as a word of its own or after `=`, and for the program its last
