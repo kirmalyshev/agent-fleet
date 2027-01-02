@@ -191,7 +191,7 @@ test('words typed in a card are there again after Close', () =>
 test('a filter hides goals, never what needs the person', () =>
   at('goals/order', COMPUTER, async tab => {
     await tab.getByPlaceholder('Filter').fill('no such goal');
-    await tab.getByText('Nothing matches the filter').waitFor();
+    await tab.getByRole('heading', {name: 'Nothing matches the filter'}).waitFor();
     await top(tab).getByRole('heading', {name: 'Needs you: 3'}).waitFor();
   }));
 
