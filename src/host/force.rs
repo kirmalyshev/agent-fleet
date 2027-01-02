@@ -447,6 +447,7 @@ mod tests {
                 pane: Some("w9:p1".into()),
                 worktree: Some(tree.to_str().unwrap().into()),
                 error: None,
+                model: None,
             }),
         );
         let answered = Event {
@@ -749,7 +750,15 @@ mod tests {
                 }),
             }
             let state = host.view().unwrap().state.clone();
-            crate::spawn::execute(&host, &id, &sp, &state, busy(&host)).await;
+            crate::spawn::execute(
+                &host,
+                &id,
+                &sp,
+                &state,
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
             let calls = stub.calls();
             assert_eq!(
                 calls.contains(&"agent.start".to_string()),

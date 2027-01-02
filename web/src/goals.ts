@@ -204,6 +204,8 @@ export type GoalPage = {
   id: string;
   project: string;
   phase: 'proposed' | 'open' | 'closing' | 'reached' | 'dropped';
+  /** Of an ended one; absent from an older hub, and for one ended before it was kept. */
+  ended?: EndedBy;
   /** Every `by` of this file is `you` or an agent id. */
   /** `accepted`: from the log. */
   words: Words & {by: string; at: string; /** "you said yes" */ accepted?: boolean; /** "not accepted by you yet", with Accept. */ canAccept?: boolean};
@@ -324,8 +326,11 @@ export type NoGoal = {
   goals: (GoalName & {project: string})[];
 };
 
+/** Who ended a goal: `you` or an agent id, and the person's words it was ended on (#3306). */
+export type EndedBy = {by: string; words?: string};
+
 /** GET `reached`: the rows that fold under "2 goals reached". */
-export type Reached = {goals: (GoalName & {outcome: 'reached' | 'dropped'; at: string; lead?: string})[]};
+export type Reached = {goals: (GoalName & {outcome: 'reached' | 'dropped'; at: string; lead?: string; ended?: EndedBy})[]};
 
 /** What became of a text sent with Start new: one more field of `board.given.sent`. */
 export type GivenGoal = GoalName & {project: string; isNew: boolean; version: number; known?: string};

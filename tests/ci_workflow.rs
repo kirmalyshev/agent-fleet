@@ -355,10 +355,10 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     }
 }
 
-/// #2374: the program a server may download is attested after every Linux check, and its job holds
-/// no merge.
+/// #2374: the program a server may download is attested after every Linux check. #3273: with no
+/// mark published the job ends red.
 #[test]
-fn the_linux_program_is_attested_after_every_linux_check_and_holds_no_merge() {
+fn the_linux_program_is_attested_after_every_linux_check_and_red_without_its_mark() {
     let text = workflow();
     // What `publish` asks, but the Mac: the same list, so a new check is added to both.
     let asked = |name: &str| -> Vec<String> {
@@ -381,21 +381,193 @@ fn the_linux_program_is_attested_after_every_linux_check_and_holds_no_merge() {
             "a job waits for it: {needs}"
         );
     }
-    // A failure of GitHub's leaves the job green.
+    // Only the cleanup may fail without a red job. A step after a failed one is skipped, so
+    // nothing goes up that was not attested.
     let steps: Vec<&str> = linux.split("\n    - ").skip(1).collect();
     for step in &steps {
+        let cleanup = step.starts_with("name: Keep the newest 20\n");
+        assert_eq!(step.contains("continue-on-error"), cleanup, "{step}");
         let says = step.contains("run: echo \"::error::");
-        assert!(
-            says || step.contains("      continue-on-error: true\n"),
-            "{step}"
-        );
+        assert_eq!(step.contains("      if: "), says, "{step}");
     }
-    // Nothing goes up that was not attested.
-    let up = steps
-        .iter()
-        .find(|s| s.contains("gh release create"))
-        .expect("a step that publishes");
-    assert!(up.contains("if: steps.attest.outcome == 'success'"), "{up}");
+    let at = |what: &str| steps.iter().position(|s| s.contains(what)).expect("a step");
+    assert!(at("actions/attest-build-provenance@") < at("gh release create"));
+}
+
+/// A `gh` that keeps one release in files. `answers` has a line for each `release create`, the
+/// last one for all later ones; `view` likewise for `release view`.
+#[cfg(unix)]
+const STAND_IN_GH: &str = r#"#!/bin/sh
+next() {
+  line=$(head -n 1 "$1" 2>/dev/null)
+  if [ "$(wc -l <"$1" 2>/dev/null || echo 0)" -gt 1 ]; then sed -i.bak 1d "$1"; fi
+  echo "$line"
+}
+fail() {
+  case "$1" in
+    lost) echo 'Post "https://uploads.github.com/x": read: connection reset by peer' >&2 ;;
+    *) echo "HTTP $1: no (https://api.github.com/x)" >&2 ;;
+  esac
+  exit 1
+}
+echo "$1 $2" >>calls
+case "$1 $2" in
+"release view")
+  said=$(next view)
+  case "$said" in ''|ok) ;; *) fail "$said" ;; esac
+  [ -f release ] || { echo 'release not found' >&2; exit 1; }
+  cat release ;;
+"release delete") rm release ;;
+"release create")
+  [ ! -f release ] || { echo 'a second release' >>calls; fail 422; }
+  said=$(next answers)
+  case "$said" in
+    200) echo 'false agent-fleet-x86_64-unknown-linux-gnu' >release ;;
+    draft-*) echo 'true ' >release; fail "${said#draft-}" ;;
+    bare-*) echo 'false ' >release; fail "${said#bare-}" ;;
+    made-*) echo 'false agent-fleet-x86_64-unknown-linux-gnu' >release; fail "${said#made-}" ;;
+    *) fail "$said" ;;
+  esac ;;
+*)
+  case "$2" in
+    *"ref=main") echo "${MAIN_WORKFLOWS:-same}" ;;
+    *) echo same ;;
+  esac ;;
+esac
+"#;
+
+#[cfg(unix)]
+struct Published {
+    ok: bool,
+    said: String,
+    calls: Vec<String>,
+    waited: u32,
+    release: Option<String>,
+}
+
+/// The `Publish` script of `linux-program`, run as the runner runs it, with `gh` and `sleep`
+/// stood in for.
+#[cfg(unix)]
+fn publish_linux(answers: &[&str], view: &[&str], main_workflows: &str) -> Published {
+    use std::os::unix::fs::PermissionsExt;
+    let text = workflow();
+    let (_, script) = step(job(&text, "linux-program"), "Publish")
+        .split_once("      run: |\n")
+        .expect("a script");
+    let script: String = script
+        .lines()
+        .map(|l| format!("{}\n", l.strip_prefix("        ").unwrap_or(l)))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    let lines = |of: &[&str]| of.iter().map(|l| format!("{l}\n")).collect::<String>();
+    write("answers", &lines(answers));
+    write("view", &lines(view));
+    write("script", &script);
+    write("agent-fleet-x86_64-unknown-linux-gnu", "");
+    write("gh", STAND_IN_GH);
+    write("sleep", "#!/bin/sh\necho \"$1\" >>waits\n");
+    for tool in ["gh", "sleep"] {
+        let all = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dir.path().join(tool), all).unwrap();
+    }
+    let path = std::env::var("PATH").unwrap();
+    let out = Command::new("bash")
+        .args(["--noprofile", "--norc", "-eo", "pipefail", "script"])
+        .current_dir(dir.path())
+        .env("PATH", format!("{}:{path}", dir.path().display()))
+        .env("GITHUB_SHA", "0123456789abcdef0123456789abcdef01234567")
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("MAIN_WORKFLOWS", main_workflows)
+        .output()
+        .unwrap();
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+    Published {
+        ok: out.status.success(),
+        said: String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned(),
+        calls: read("calls")
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect(),
+        waited: read("waits")
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.parse::<u32>().unwrap())
+            .sum(),
+        release: read("release"),
+    }
+}
+
+#[cfg(unix)]
+impl Published {
+    fn count(&self, call: &str) -> usize {
+        self.calls.iter().filter(|c| *c == call).count()
+    }
+
+    /// One release, published, with the program.
+    fn whole(&self) {
+        assert!(self.ok, "{}", self.said);
+        assert_eq!(
+            self.release.as_deref(),
+            Some("false agent-fleet-x86_64-unknown-linux-gnu\n"),
+            "{}",
+            self.said
+        );
+        assert_eq!(self.count("a second release"), 0, "{:?}", self.calls);
+    }
+}
+
+/// #3273: a 5xx or a lost connection is tried again, for about 5 minutes.
+#[cfg(unix)]
+#[test]
+fn a_linux_mark_that_gets_a_5xx_is_published_by_a_later_try() {
+    for answers in [["500", "500", "200"], ["lost", "502", "200"]] {
+        let p = publish_linux(&answers, &[], "same");
+        p.whole();
+        assert_eq!(p.count("release create"), 3, "{}", p.said);
+    }
+    // The question whether there is one already is asked again too, and nothing is made blind.
+    let p = publish_linux(&["200"], &["503", "ok"], "same");
+    p.whole();
+    assert_eq!(p.calls, ["release view", "release view", "release create"]);
+
+    let p = publish_linux(&["500"], &[], "same");
+    assert!(!p.ok, "{}", p.said);
+    assert_eq!(p.count("release create"), 5, "{}", p.said);
+    assert!((180..=300).contains(&p.waited), "waited {} s", p.waited);
+    assert_eq!(p.release, None);
+}
+
+/// #3273: what an earlier try left is completed or replaced, never doubled.
+#[cfg(unix)]
+#[test]
+fn a_half_published_linux_mark_is_replaced_and_a_whole_one_kept() {
+    for half in ["draft-500", "bare-lost"] {
+        let p = publish_linux(&[half, "200"], &[], "same");
+        p.whole();
+        assert_eq!(p.count("release delete"), 1, "{}", p.said);
+    }
+    // GitHub made it and the answer was lost.
+    let p = publish_linux(&["made-502"], &[], "same");
+    p.whole();
+    assert_eq!(p.count("release create"), 1, "{}", p.said);
+    assert_eq!(p.count("release delete"), 0, "{}", p.said);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_4xx_ends_the_linux_publish_at_once() {
+    for (answers, view) in [(["422"], ["ok"]), (["200"], ["403"])] {
+        let p = publish_linux(&answers, &view, "same");
+        assert!(!p.ok, "{}", p.said);
+        assert_eq!(p.waited, 0, "{}", p.said);
+        assert!(p.count("release create") <= 1, "{:?}", p.calls);
+        assert!(p.said.contains("HTTP 4"), "{}", p.said);
+    }
+    // A commit whose workflow files are no longer main's may be refused: that is no failure.
+    let p = publish_linux(&["422"], &[], "other");
+    assert!(p.ok && p.said.contains("::notice::"), "{}", p.said);
 }
 
 #[test]

@@ -1,7 +1,8 @@
-//! What the person writes about a task, or under a report of the coordinator's (#3251): `GET` and
-//! `POST /board/say`. The words go out as a tell, as a text of Start new does: to the task's owner
+//! What the person writes about a task, under a report of the coordinator's (#3251), or to the
+//! lead on a goal's page (#2918): `GET` and `POST /board/say`. The words go out as a tell, as a text of Start new does: to the task's owner
 //! when it is up, else its lead, else the coordinator. A tell has no field for what it is about, so
-//! its last line says it, and by that line the page finds what was written before.
+//! its last line says it, and by that line the page finds what was written before. A goal's page
+//! also gets the lead's `goal said`, and older words of both, from the log.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -18,24 +19,35 @@ use crate::state::{GivenPhase, GivenWork};
 use crate::tell::{Mail, MailState};
 
 /// How the last line of such a tell starts; the id and `]` follow.
-const ABOUT: &str = "\n\n[about ";
+pub(super) const ABOUT: &str = "\n\n[about ";
 /// The kind for an owner or a lead: a person's word on the work, which rings at once.
 const TO_AGENT: &str = "DECIDE";
 /// The most questions of a task the page is given, the newest.
 const MOST: usize = 50;
+/// The most of a goal's talk the page is given, the newest: the person's words and the lead's.
+const TALK: usize = 20;
 
-/// A task, or a text handed to the coordinator, by its id.
+/// What the tell about a goal says after its line: the one way an answer comes to the page.
+pub(super) fn goal_hint(id: &str) -> String {
+    format!(
+        "\nAnswer with `agent-fleet goal said {id} \"…\"`. It replaces the sentence on the goal's \
+         card: when where the goal stands did not change, say that again with one more."
+    )
+}
+
+/// A task, a text handed to the coordinator, or a goal, by its id.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum About {
     Task(String),
     Given(String),
+    Goal(String),
 }
 
 impl About {
     fn id(&self) -> &str {
         match self {
-            Self::Task(id) | Self::Given(id) => id,
+            Self::Task(id) | Self::Given(id) | Self::Goal(id) => id,
         }
     }
 }
@@ -44,14 +56,18 @@ impl About {
 pub(super) struct Asked {
     task: Option<String>,
     given: Option<String>,
+    goal: Option<String>,
 }
 
 impl Asked {
     fn about(self) -> Result<About, Reject> {
-        match (self.task, self.given) {
-            (Some(id), None) => Ok(About::Task(id)),
-            (None, Some(id)) => Ok(About::Given(id)),
-            _ => Err(Reject::BadRequest("name one `task` or one `given`".into())),
+        match (self.task, self.given, self.goal) {
+            (Some(id), None, None) => Ok(About::Task(id)),
+            (None, Some(id), None) => Ok(About::Given(id)),
+            (None, None, Some(id)) => Ok(About::Goal(id)),
+            _ => Err(Reject::BadRequest(
+                "name one `task`, `given` or `goal`".into(),
+            )),
         }
     }
 }
@@ -63,6 +79,7 @@ pub(super) struct SayBody {
     text: String,
     task: Option<String>,
     given: Option<String>,
+    goal: Option<String>,
 }
 
 /// Who gets the words.
@@ -98,9 +115,21 @@ pub(super) fn words_of(text: &str) -> &str {
         let is_event = id.len() == 26 && id.bytes().all(|b| b.is_ascii_alphanumeric());
         is_event || (id.starts_with("task:") && !id.contains(char::is_whitespace))
     };
+    let is_id =
+        |id: &str| is_id(id) || (id.starts_with("goal:") && !id.contains(char::is_whitespace));
     let is_title = |t: &str| t.is_empty() || (t.starts_with(" \"") && t.ends_with('"'));
     match line.split_once(']') {
-        Some((id, title)) if is_id(id) && is_title(title) && !title.contains('\n') => words,
+        Some((id, rest)) if is_id(id) => {
+            // A goal's tell to a lead has the hint under the line, one to the coordinator none.
+            let title = match id.starts_with("goal:") {
+                true => rest.strip_suffix(&goal_hint(id)).unwrap_or(rest),
+                false => rest,
+            };
+            match is_title(title) && !title.contains('\n') {
+                true => words,
+                false => text,
+            }
+        }
         _ => text,
     }
 }
@@ -125,13 +154,48 @@ pub(super) async fn get_say(
     Extension(scope): Extension<Scope>,
     Query(q): Query<Asked>,
 ) -> Response {
+    let about = operator_only(&scope).and_then(|()| q.about());
+    // A goal's talk is read from the log: off the lock, as a search for a press is.
+    let logged = match &about {
+        Ok(About::Goal(id)) => talk_outside(&hub, id.clone()).await,
+        _ => Logged::InStore,
+    };
     let hub = hub.lock().unwrap();
-    let said = operator_only(&scope)
-        .and_then(|()| q.about())
-        .and_then(|about| hub.talk(&about, Utc::now()));
+    let said = about.and_then(|about| hub.talk(&about, Utc::now(), logged));
     match said {
         Ok(talk) => Json(talk).into_response(),
         Err(r) => reject(r),
+    }
+}
+
+/// What of a goal's talk was read from the log before the lock was taken.
+enum Logged {
+    /// There is no file to open beside the store (tests): it is read from the store.
+    InStore,
+    Read(Vec<event::Event>),
+    /// The read failed: the talk says so. It is never made up for by a read under the lock,
+    /// which would hold the whole hub for that time.
+    Failed(String),
+}
+
+/// The newest of a goal's talk in the log, one past what the page gets, to say that older exist.
+fn talk_in(store: &Store, goal: &str) -> anyhow::Result<Vec<event::Event>> {
+    let line = format!("[about {goal}]");
+    store.talk(goal, event::BOARD_ACTOR, &line, TALK + 1)
+}
+
+/// `talk_in` off the runtime and the lock.
+async fn talk_outside(hub: &Shared, goal: String) -> Logged {
+    let Some(db) = hub.lock().unwrap().db.clone() else {
+        return Logged::InStore;
+    };
+    let read = tokio::task::spawn_blocking(move || {
+        Store::open_readonly(&db).and_then(|store| talk_in(&store, &goal))
+    });
+    match read.await {
+        Ok(Ok(events)) => Logged::Read(events),
+        Ok(Err(e)) => Logged::Failed(format!("{e:#}")),
+        Err(e) => Logged::Failed(e.to_string()),
     }
 }
 
@@ -144,6 +208,7 @@ pub(super) async fn post_say(
     let about = Asked {
         task: b.task,
         given: b.given,
+        goal: b.goal,
     };
     // As for a task of the board: no search for a press that is refused or still held.
     let search = operator_only(&scope)
@@ -174,6 +239,7 @@ impl Hub {
             About::Given(id) => {
                 self.state.given_work.contains_key(id) || self.state.mail.contains_key(id)
             }
+            About::Goal(id) => self.state.goals.contains_key(id),
         };
         let id = about.id();
         is_known
@@ -188,11 +254,15 @@ impl Hub {
         let root = s.coordinator();
         let task = match about {
             About::Task(id) => s.tasks.get(id),
-            About::Given(_) => None,
+            About::Given(_) | About::Goal(_) => None,
+        };
+        let goal_lead = match about {
+            About::Goal(id) => s.goals.get(id).and_then(|g| g.answers().lead()),
+            _ => None,
         };
         let seats = [
             (task.and_then(|t| t.owner()), "owner"),
-            (task.and_then(|t| t.lead.as_deref()), "lead"),
+            (task.and_then(|t| t.lead.as_deref()).or(goal_lead), "lead"),
         ];
         let up = seats.into_iter().find_map(|(who, role)| {
             let agent = s.running_now(who?);
@@ -237,7 +307,11 @@ impl Hub {
                 true => self.state.coordinator().unwrap_or(&m.msg.to),
                 false => &m.msg.to,
             };
-            let role = if is_root { "coordinator" } else { "owner" };
+            let role = match (is_root, about) {
+                (true, _) => "coordinator",
+                (false, About::Goal(_)) => "lead",
+                (false, _) => "owner",
+            };
             let agent = to.to_string();
             return Ok((To { agent, role }, true));
         }
@@ -254,12 +328,17 @@ impl Hub {
         let is_root = to.role == "coordinator";
         let task = match about {
             About::Task(id) => self.state.tasks.get(id),
-            About::Given(_) => None,
+            About::Given(_) | About::Goal(_) => None,
+        };
+        let goal = match about {
+            About::Goal(id) => self.state.goals.get(id),
+            _ => None,
         };
         let named = match about {
             // A forge's words stay out of a message of the fleet.
             About::Task(id) => task.and_then(|t| t.own_title(id)).map(str::to_string),
             About::Given(id) => self.given_text(id).map(|t| t.chars().take(200).collect()),
+            About::Goal(_) => goal.map(|g| g.words.text.chars().take(200).collect()),
         };
         // On one line: by that the line is known again.
         let named = named.map_or(String::new(), |n| {
@@ -273,6 +352,7 @@ impl Hub {
         let project = task
             .filter(|_| !is_root)
             .map(|t| t.project.clone())
+            .or_else(|| goal.map(|g| g.project.clone()))
             .or_else(session)
             .unwrap_or_default();
         let body = Known::MsgSent(event::MsgSent {
@@ -284,7 +364,14 @@ impl Hub {
             // handed in.
             kind: if is_root { BOARD_TASK } else { TO_AGENT }.into(),
             reference,
-            text: format!("{text}{ABOUT}{}]{named}", about.id()),
+            text: match about {
+                // The coordinator answers by a report: its `goal said` would stand on the goal's
+                // card in the lead's place.
+                About::Goal(id) if !is_root => {
+                    format!("{text}{ABOUT}{id}]{named}{}", goal_hint(id))
+                }
+                _ => format!("{text}{ABOUT}{}]{named}", about.id()),
+            },
             closes: Vec::new(),
             group: None,
             answer_by: None,
@@ -305,7 +392,7 @@ impl Hub {
         text.map(words_of)
     }
 
-    fn talk(&self, about: &About, now: DateTime<Utc>) -> Result<Value, Reject> {
+    fn talk(&self, about: &About, now: DateTime<Utc>, logged: Logged) -> Result<Value, Reject> {
         self.known(about)?;
         let line = format!("{ABOUT}{}]", about.id());
         let mut said: Vec<(&String, &Mail)> = (self.state.mail.iter())
@@ -320,7 +407,7 @@ impl Hub {
             })
             .collect();
         let questions = match about {
-            About::Given(_) => Vec::new(),
+            About::Given(_) | About::Goal(_) => Vec::new(),
             About::Task(id) => self.questions("", |_, task| task == Some(id)),
         };
         let questions: Vec<Value> = questions
@@ -347,7 +434,62 @@ impl Hub {
         if let (About::Task(_), Err(why)) = (about, self.book.read()) {
             talk["missing"] = json!(why);
         }
+        if let About::Goal(id) = about {
+            let logged = match logged {
+                Logged::Read(events) => events,
+                Logged::InStore => {
+                    talk_in(&self.store, id).map_err(|e| Reject::Internal(format!("{e:#}")))?
+                }
+                Logged::Failed(why) => {
+                    talk["missing"] = json!(format!("the log could not be read: {why}"));
+                    Vec::new()
+                }
+            };
+            self.goal_talk(&mut talk, logged);
+        }
         Ok(talk)
+    }
+
+    /// Adds to a goal's talk what only the log has: the lead's `goal said` as `answers`, and the
+    /// person's words whose mail the fleet has let go, with no `state`: nobody knows it now. The
+    /// newest `TALK` of both; `older` says that there is more.
+    fn goal_talk(&self, talk: &mut Value, logged: Vec<event::Event>) {
+        let mut all: BTreeMap<(DateTime<Utc>, String), (bool, Value)> = BTreeMap::new();
+        for m in talk["said"].as_array().into_iter().flatten() {
+            let since = serde_json::from_value(m["since"].clone()).unwrap_or_default();
+            let id = m["id"].as_str().unwrap_or_default().to_string();
+            all.insert((since, id), (true, m.clone()));
+        }
+        for e in logged {
+            let event::Body::Known(body) = &e.body else {
+                continue;
+            };
+            let (is_person, out) = match body {
+                Known::MsgSent(m) => (
+                    true,
+                    json!({ "id": e.id, "text": words_of(&m.text), "to": m.to, "since": e.ts }),
+                ),
+                Known::GoalSaid(said) => (
+                    false,
+                    json!({ "id": e.id, "by": e.actor.id, "text": said.text, "at": e.ts }),
+                ),
+                _ => continue,
+            };
+            all.entry((e.ts, e.id.clone())).or_insert((is_person, out));
+        }
+        let older = all.len() > TALK;
+        let (mut said, mut answers) = (Vec::new(), Vec::new());
+        for (is_person, out) in all.into_values().rev().take(TALK) {
+            match is_person {
+                true => said.push(out),
+                false => answers.push(out),
+            }
+        }
+        said.reverse();
+        answers.reverse();
+        talk["said"] = json!(said);
+        talk["answers"] = json!(answers);
+        talk["older"] = json!(older);
     }
 
     /// Whether the open question `ask` is the person's to answer, as the Inbox has it.

@@ -676,7 +676,10 @@ impl Hub {
                 (events, said.join("; "), "these words cannot be changed so")
             }
             Action::ChangeYes { proposal, .. } => {
-                let d = GoalChangeAccepted { goal: id };
+                let d = GoalChangeAccepted {
+                    goal: id,
+                    said: None,
+                };
                 let events = vec![at(Known::GoalChangeAccepted(d), Some(proposal))];
                 (
                     events,

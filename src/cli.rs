@@ -41,7 +41,8 @@ use crate::*;
 pub(crate) struct Cli {
     /// Which fleet: one instance per project or product, each with its own hub, log, token,
     /// spool, replica and fleet.toml [default: in a herdr pane, the instance named after its
-    /// session when that instance has a hub file; else `default`].
+    /// session when this computer has one (its fleet.toml or its hub file); else `default`].
+    /// One other than `default` with no hub yet stops the command.
     #[arg(
         long,
         global = true,
@@ -51,7 +52,8 @@ pub(crate) struct Cli {
     )]
     pub(crate) instance: String,
     /// Hub URL, or a comma-separated list of the same hub's URLs: the first that answers is used
-    /// until it fails [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
+    /// until it fails [default: the one this instance's hub wrote; for the default instance else
+    /// http://127.0.0.1:7710].
     #[arg(long, global = true, env = "AGENT_FLEET_HUB")]
     pub(crate) hub: Option<String>,
     /// Bearer token file [default: <data dir>/token].
@@ -1828,7 +1830,32 @@ pub(crate) enum GoalCmd {
         #[arg(long)]
         left: Option<String>,
     },
-    /// Take back your proposal to close: the goal is open again.
+    /// End a goal on the person's word, quoted as they wrote it: the coordinator.
+    #[command(group = clap::ArgGroup::new("outcome").required(true))]
+    End {
+        goal: String,
+        /// The goal is reached.
+        #[arg(long, group = "outcome")]
+        reached: bool,
+        /// The goal is given up.
+        #[arg(long, group = "outcome")]
+        given_up: bool,
+        /// Their words; `-` reads them from the standard input.
+        #[arg(long)]
+        said: String,
+    },
+    /// Answer new words you proposed, on the person's word, quoted as they wrote it after
+    /// you proposed them: the coordinator.
+    Answer {
+        goal: String,
+        /// The person keeps the words as they are.
+        #[arg(long, required = true)]
+        refused: bool,
+        /// Their words; `-` reads them from the standard input.
+        #[arg(long)]
+        said: String,
+    },
+    /// Take back your proposal to close, or the new words you proposed.
     Return {
         goal: String,
         /// At most 500 characters.
@@ -2239,6 +2266,13 @@ pub(crate) enum HookCmd {
     /// looks, and says nothing of any other. Always exits 0.
     Look {
         /// Ignored: a hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// SessionStart hook of a spawned claude, after a compaction: names the file of its brief
+    /// again. Says nothing where there is no such file. Always exits 0.
+    Brief {
+        /// The brief's file. A hook exits 0 on any error, argument errors included.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },

@@ -1,0 +1,11 @@
+# The keys `/board` sends, by entry: what a phone waits for on a first visit (#2405). A new key of
+# these types fails `cargo test board_fields`: name the reader or leave the field out. A key with a
+# reader in web/src goes here; one with none goes to the lists in board_fields.rs. Nothing here
+# limits how many there are.
+state: agents agreed answers asked asks batches blockers cards ci closing compacted_peak context context_dropped coordinator_wake delivered detached dismissed episodes escalated first_steps gates given given_back given_work giveups goal_order goals gone hosts hub hung idle jobs last lead_told lead_work limits lost mail merges no_questions no_sandbox numbers_apart owed passed peer_tells pending permission_asks pr_states project_leads project_order prompt_said prompts proposals prs queued quotas reports resets resources restarts retires roles spawns stages_off stuck successors sweep_kept tasks tokens told unknown unmanaged up_in waiting windows withdrawn worktree_procs worktrees
+task: blocked_by due goal lead links owner phase project reason since state title url
+phase: kind last_owner outcome owner released_at sub
+agent: finished host kind life pane session since state usage
+host: agents away behind_since commit disk disk_free disk_total heavy held homebrew machine mux_down no_check programs renames repos rotate_refused session started ts
+blocker: agent by owner pid since started task unblocks_when what
+ask: addressee builds by cause context lead merge_yes not_urgent note_options options question recommendation rule rung_lead rung_root since task why

@@ -39,7 +39,7 @@ const focused = (tab: Page) => tab.evaluate(() => document.activeElement?.getAtt
 
 test('a computer: every goal in the order, its free rows, and whose next one is', () =>
   at('goals/order', COMPUTER, async tab => {
-    await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
+    await tab.getByText('12 goals.', {exact: true}).waitFor();
     for (const words of ['Count the receipts', 'next for shop-lead', 'next for ovens-lead', '1 under way, 1 blocked', '1 more']) await tab.getByText(words).first().waitFor();
     assert.equal(await tab.getByText('Show the opening hours').count(), 0);
     assert.equal(await tab.getByText('waits for the printer').count(), 0);
@@ -120,7 +120,7 @@ test('a refusal that arrives after the new order is still said', () =>
 test('390 px: four segments fit, and the arrows are behind "Change order", for a finger', () => {
   board = ordered(goals(), true);
   return at('goals/order', PHONE, async tab => {
-    await tab.getByText('12 goals: 6 move, 4 wait for you, 2 stuck.').waitFor();
+    await tab.getByText('12 goals.', {exact: true}).waitFor();
     for (const name of ['By project', 'By lead', 'In order', 'Map']) await tab.getByRole('radio', {name}).waitFor();
     await fits(tab);
     assert.equal(await tab.getByRole('button', {name: /^Move /}).count(), 0);

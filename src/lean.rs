@@ -1,6 +1,10 @@
 //! The lean start of an agent program: the settings, hooks, MCP servers and flags the fleet starts
 //! it with in place of the operator's own, and which folders claude trusts.
 
+pub(crate) mod guard;
+pub(crate) mod reminder;
+
+use crate::program::claude_renderer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -8,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::cmdline::sh_quote;
-use crate::fleet_config::{Profile, load_in, profile_env_value};
+use crate::fleet_config::{FleetConfig, Profile, load_in, profile_env_value};
 use crate::program::start::{Setup, claude_setup, setup_of};
 
 /// The lean-start flags for the root coordinator's claude (#1162), through the same
@@ -126,9 +130,11 @@ pub(crate) fn wide_hooks(program: &str) -> serde_json::Map<String, Value> {
     hooks
 }
 
-fn fleet_hooks(config_root: &Path) -> Value {
-    let hooks = hooks("agent-fleet");
-    json!({
+fn fleet_hooks(config_root: &Path) -> Result<Value> {
+    let mut hooks = hooks("agent-fleet");
+    let guard = guard::entry(&guard::program()?);
+    hooks.insert("PreToolUse".into(), json!([guard]));
+    Ok(json!({
         "hooks": hooks,
         "statusLine": status_line(&Value::Null),
         "skipDangerousModePermissionPrompt": true,
@@ -143,8 +149,11 @@ fn fleet_hooks(config_root: &Path) -> Value {
             config_root.join("CLAUDE.md"),
         ],
         "env": { "BASH_DEFAULT_TIMEOUT_MS": "600000" },
-    })
+    }))
 }
+
+/// The folder of an agent's scratch that holds its brief.
+pub(crate) const BRIEF_DIR: &str = "brief";
 
 /// Adds a rule to `settings` that lets claude read under `dir`, beside the operator's own.
 fn allow_read(settings: &mut Value, dir: &Path) {
@@ -192,21 +201,30 @@ fn user_settings(config_root: &Path) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Writes the operator's status line as it is now into the fleet's settings `file`, for a
-/// restart (#1502): claude reads the file only as it starts. The config root is the one the
-/// file's `claudeMdExcludes` was built from.
-pub(crate) fn refresh_status_line(file: &Path) -> Result<()> {
+/// Writes the guard's entry and the operator's status line as they are now into the fleet's
+/// settings `file`, for a restart (#1502): claude reads the file only as it starts. The config
+/// root is the one the file's `claudeMdExcludes` was built from. An error: the guard's entry was
+/// not written. A status line that stays the old one is only said.
+pub(crate) fn refresh_settings(file: &Path) -> Result<()> {
     let text = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
     let mut v: Value =
         serde_json::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
-    let root = v["claudeMdExcludes"][1]
+    let program = guard::program()?;
+    guard::renew(&mut v, &program);
+    reminder::renew(&mut v, &program);
+    let line = v["claudeMdExcludes"][1]
         .as_str()
         .and_then(|p| Path::new(p).parent())
-        .with_context(|| format!("{} names no config root", file.display()))?;
-    v["statusLine"] = status_line(&user_settings(root)?["statusLine"]);
+        .with_context(|| format!("{} names no config root", file.display()))
+        .and_then(user_settings)
+        .map(|theirs| v["statusLine"] = status_line(&theirs["statusLine"]));
     let tmp = file.with_extension("json.tmp");
     std::fs::write(&tmp, v.to_string()).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, file).with_context(|| format!("write {}", file.display()))
+    std::fs::rename(&tmp, file).with_context(|| format!("write {}", file.display()))?;
+    if let Err(e) = line {
+        eprintln!("agent-fleet host: {}: status line: {e:#}", file.display());
+    }
+    Ok(())
 }
 
 /// What a lean claude may do stays what the operator's own settings say (#1162): their
@@ -263,6 +281,40 @@ fn is_browser_server(name: &str, spec: &Value) -> bool {
     }
     hay.iter()
         .any(|h| BROWSER_MCP.iter().any(|b| h.contains(b)))
+}
+
+/// The command that has Claude Code ask about `checkout`, where `prof` is a claude profile whose
+/// agent would be refused there (#3344): the spawn's own question, of that profile's own config,
+/// and also where claude has not written that config yet.
+pub(crate) fn trust_asked(prof: &Profile, checkout: &Path) -> Option<String> {
+    if !claude_setup(&prof.kind) {
+        return None;
+    }
+    // A test never reads the operator's own configs.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        crate::tmpdir::home()
+    }?;
+    let config = pane_config(prof, &home)?;
+    let asks = !config.exists() || claude_trusts_tree(&config, checkout, checkout) == Some(false);
+    asks.then(|| trust_command(checkout, &config, &home, &prof.unset_env))
+}
+
+/// The command to type where every claude profile of the fleet would ask about `checkout`; `None`
+/// where one would not, or there is none.
+pub(crate) fn every_claude_asks(cfg: &FleetConfig, checkout: &Path) -> Option<String> {
+    let claude = cfg.profiles.values().filter(|p| claude_setup(&p.kind));
+    let asked: Option<Vec<String>> = claude.map(|p| trust_asked(p, checkout)).collect();
+    asked?.into_iter().next()
+}
+
+/// The sentence that says which trust is missing, for which folder, and the command.
+pub(crate) fn trust_sentence(repo: &str, checkout: &Path, command: &str) -> String {
+    format!(
+        "Claude Code does not trust {} yet, so no Claude agent can start in {repo}. Only you can allow it: in a terminal, run `{command}`, accept its question about the folder, then /exit.",
+        checkout.display()
+    )
 }
 
 /// The config file `kind` reads its MCP servers from, as the pane will see it: claude's
@@ -510,6 +562,13 @@ pub(crate) struct Keep<'a> {
     /// Leave `--strict-mcp-config` off: it is what drops the account's claude.ai connectors,
     /// and claude has no flag that keeps only those.
     pub connectors: bool,
+    /// The folder the root coordinator starts in, whose settings claude reads (#3253).
+    pub folder: Option<&'a Path>,
+    /// What `claude --version` says for this start; `None` when it says nothing, and then no
+    /// `tui` is written.
+    pub version: Option<&'a str>,
+    /// The profile's environment names a renderer, which claude takes over any setting.
+    pub renderer_by_env: bool,
 }
 
 /// The local-scope MCP servers of claude's config `cfg` for the directory `dir`, under the path
@@ -678,14 +737,30 @@ fn browser_off_args_for(
             // User settings are not read, so the fleet's own hooks ride in a flag file.
             let hooks = scratch.join("fleet-settings.json");
             let root = config.parent().unwrap_or(Path::new("/"));
-            let mut settings = fleet_hooks(root);
+            let mut settings = fleet_hooks(root)?;
             let (policy, herdr) = user_policy(root)?;
             settings.as_object_mut().unwrap().extend(policy);
             if let Some(dir) = keep.received {
                 allow_read(&mut settings, dir);
             }
+            // The brief's file, also for a restart and after a compaction (#3290).
+            allow_read(&mut settings, &scratch.join(BRIEF_DIR));
             if !herdr.is_empty() {
                 settings["hooks"]["SessionStart"] = herdr.into();
+            }
+            // Says nothing where the agent has no brief file, as the root's has none.
+            let brief = reminder::brief_path(scratch);
+            reminder::add(&mut settings, &guard::program()?, &brief);
+            let folders = [
+                (!wt.is_empty()).then(|| Path::new(wt)),
+                keep.checkout,
+                keep.folder,
+            ];
+            let folders = folders.into_iter().flatten();
+            let theirs = user_settings(root)?;
+            if let Some(tui) = claude_renderer(&theirs, keep.version, keep.renderer_by_env, folders)
+            {
+                settings["tui"] = tui.into();
             }
             std::fs::write(&hooks, settings.to_string())
                 .with_context(|| format!("write {}", hooks.display()))?;
@@ -825,6 +900,7 @@ mod tests {
             connectors: false,
             checkout: None,
             received: None,
+            ..Keep::default()
         };
         let args = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap();
         assert!(args.contains(&"--strict-mcp-config".to_string()));
@@ -840,6 +916,7 @@ mod tests {
             connectors: false,
             checkout: None,
             received: None,
+            ..Keep::default()
         };
         let e = lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap_err();
         assert!(format!("{e:#}").contains("`pdf`"), "{e:#}");
@@ -849,6 +926,7 @@ mod tests {
             connectors: true,
             checkout: None,
             received: None,
+            ..Keep::default()
         };
         let with = lean_claude_args(&claude_cfg(&home), &scratch, &on).unwrap();
         let mut lean = lean_claude_args(&claude_cfg(&home), &scratch, &Keep::default()).unwrap();
@@ -895,6 +973,7 @@ mod tests {
                 checkout: Some(&checkout),
                 received: None,
                 connectors: false,
+                ..Keep::default()
             };
             browser_off_args_for("claude", &config, "/wt", &scratch, true, &keep)
         };
@@ -954,15 +1033,29 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let theirs = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
         browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
-        let got: Value = serde_json::from_str(
-            &std::fs::read_to_string(scratch.join("fleet-settings.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            got["hooks"]["SessionStart"],
-            json!([{ "matcher": "*", "hooks": [herdr] }])
+        let file = scratch.join("fleet-settings.json");
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+        let got = read();
+        let start = got["hooks"]["SessionStart"].clone();
+        assert_eq!(start.as_array().unwrap().len(), 2);
+        assert_eq!(start[0], json!({ "matcher": "*", "hooks": [herdr] }));
+        // The fleet's own, for the brief's file in this scratch.
+        assert_eq!(start[1]["matcher"], "compact");
+        let line = start[1]["hooks"][0]["command"].as_str().unwrap();
+        let brief = reminder::brief_path(&scratch);
+        assert!(
+            line.contains(&format!("hook brief {}", brief.display())),
+            "{line}"
         );
+        // The person's own settings are only read.
+        let after = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
+        assert_eq!(after, theirs);
+        // A restart, or a return after a crash, reads the same file and names the same brief.
+        refresh_settings(&file).unwrap();
+        assert_eq!(read()["hooks"]["SessionStart"], start);
         assert!(!got.to_string().contains("mine"));
         assert!(got["hooks"]["Stop"].to_string().contains("hook signal"));
     }
@@ -1148,6 +1241,7 @@ mod tests {
                 checkout: Some(Path::new("/other")),
                 received: None,
                 connectors: false,
+                ..Keep::default()
             };
             browser_launch(&mut prof, config, "/wt", &home.path().join("s"), &keep).unwrap()
         };
@@ -1294,9 +1388,10 @@ mod tests {
             )
             .unwrap()
         };
-        // No settings file: nothing carried.
+        // No settings file: nothing carried, and only the brief's folder is allowed (#3290).
         browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
-        assert!(read()["permissions"].is_null());
+        let brief = format!("Read(/{}/**)", scratch.join(BRIEF_DIR).display());
+        assert_eq!(read()["permissions"], json!({ "allow": [brief] }));
         std::fs::create_dir(home.path().join(".claude")).unwrap();
         let user = home.path().join(".claude/settings.json");
         std::fs::write(
@@ -1641,5 +1736,89 @@ mod tests {
             own["permissions"],
             json!({ "allow": ["Bash(ls)", "Read(//d/received/**)"], "defaultMode": "auto" })
         );
+    }
+
+    /// #3253: what the fleet's settings say of the renderer for a person's own choice.
+    fn tui_for(theirs: &str, folder: Option<&str>, keep: Keep<'_>) -> (Value, Value) {
+        let home = browser_home();
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::write(home.path().join(".claude/settings.json"), theirs).unwrap();
+        let wt = home.path().join("wt");
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        if let Some(text) = folder {
+            std::fs::write(wt.join(".claude/settings.local.json"), text).unwrap();
+        }
+        let scratch = home.path().join("s");
+        let keep = Keep {
+            folder: Some(&wt),
+            ..keep
+        };
+        lean_claude_args(&claude_cfg(&home), &scratch, &keep).unwrap();
+        let text = std::fs::read_to_string(scratch.join("fleet-settings.json")).unwrap();
+        let settings: Value = serde_json::from_str(&text).unwrap();
+        (
+            settings["tui"].clone(),
+            settings["hooks"]["PreToolUse"].clone(),
+        )
+    }
+
+    fn new_claude() -> Keep<'static> {
+        Keep {
+            version: Some("2.1.110 (Claude Code)"),
+            ..Keep::default()
+        }
+    }
+
+    #[test]
+    fn a_claude_starts_classic_and_keeps_the_guards_hooks() {
+        let (tui, hooks) = tui_for("{}", None, new_claude());
+        assert_eq!(tui, "default");
+        assert!(hooks.to_string().contains("hook bash"), "{hooks}");
+    }
+
+    #[test]
+    fn the_persons_renderer_holds_and_only_the_fleets_two_words_are_written() {
+        for (theirs, want) in [
+            (r#"{"tui":"fullscreen"}"#, json!("fullscreen")),
+            (r#"{"tui":"default"}"#, json!("default")),
+            (r#"{"tui":"classic"}"#, Value::Null),
+            (r#"{"tui":7}"#, Value::Null),
+            (
+                r#"{"env":{"CLAUDE_CODE_NO_FLICKER":"1"}}"#,
+                json!("fullscreen"),
+            ),
+            (
+                r#"{"env":{"CLAUDE_CODE_NO_FLICKER":"0"},"tui":"fullscreen"}"#,
+                json!("default"),
+            ),
+            (
+                r#"{"env":{"CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN":"true"},"tui":"fullscreen"}"#,
+                json!("default"),
+            ),
+        ] {
+            assert_eq!(tui_for(theirs, None, new_claude()).0, want, "{theirs}");
+        }
+    }
+
+    #[test]
+    fn a_renderer_named_by_the_folder_or_the_profile_gets_no_word_from_the_fleet() {
+        let folder = Some(r#"{"tui":"fullscreen"}"#);
+        assert_eq!(tui_for("{}", folder, new_claude()).0, Value::Null);
+        let keep = Keep {
+            renderer_by_env: true,
+            ..new_claude()
+        };
+        assert_eq!(tui_for("{}", None, keep).0, Value::Null);
+    }
+
+    #[test]
+    fn a_claude_that_does_not_know_tui_gets_none() {
+        for version in [Some("2.1.109 (Claude Code)"), Some("?"), None] {
+            let keep = Keep {
+                version,
+                ..Keep::default()
+            };
+            assert_eq!(tui_for("{}", None, keep).0, Value::Null, "{version:?}");
+        }
     }
 }

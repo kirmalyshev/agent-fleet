@@ -65,8 +65,20 @@ impl tui::Fleet for Ctx {
         .await
     }
 
-    async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String> {
-        self.client()?.answer(ask, text, approve).await
+    async fn answer(
+        &self,
+        ask: &str,
+        press: &crate::client::Press,
+    ) -> Result<Option<crate::client::Held>> {
+        self.client()?.answer(ask, press).await
+    }
+
+    async fn undo(&self, ask: &str, held: &str) -> Result<()> {
+        self.client()?.undo(ask, held).await
+    }
+
+    async fn send_back(&self, ask: &str) -> Result<Option<String>> {
+        self.client()?.send_back(ask).await
     }
 
     fn open_page(&self, address: &str) -> Option<std::sync::mpsc::Receiver<bool>> {
@@ -104,7 +116,7 @@ impl tui::Fleet for Ctx {
         match self.hub_in_use().await {
             Ok(hub) => hub,
             Err(_) => {
-                let all = self.hubs();
+                let all = self.hubs().unwrap_or_default();
                 all.split(',').next().unwrap_or_default().trim().into()
             }
         }
@@ -127,6 +139,14 @@ impl tui::Fleet for Ctx {
 
     fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
         crate::connected::list(&self.cli.instance)
+    }
+
+    fn kept(
+        &self,
+        own: &State,
+        others: &worktree::Others,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        crate::ownerless::kept(&self.paths.dir, own, others, &self.host_name())
     }
 
     fn never_had_fleet(&self) -> bool {
@@ -279,14 +299,28 @@ impl Ctx {
         host_name(&self.cli)
     }
 
-    /// The hub's address as it was given: one, or a list.
-    fn hubs(&self) -> String {
-        self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url())
+    /// The hub's address as it was given: one, or a list. Refused where this fleet has none:
+    /// nothing meant for it goes to the default fleet's hub (#3016).
+    pub(crate) fn hubs(&self) -> Result<String> {
+        if let Some(hub) = self.cli.hub.clone() {
+            return Ok(hub);
+        }
+        let name = &self.cli.instance;
+        self.paths.hub_url(name).with_context(|| {
+            let config = fleet_config::machine_dir(name);
+            let known = match client::is_known(&self.paths.dir, config.as_deref()) {
+                true => Ok(()),
+                false => Err(Paths::base()
+                    .map(|b| client::known_instances(&b, crate::tmpdir::config_base().as_deref()))
+                    .unwrap_or_default()),
+            };
+            client::no_hub(name, known)
+        })
     }
 
     /// The address a browser takes: of a list, the one that answers.
     pub(crate) async fn hub_in_use(&self) -> Result<String> {
-        let hub = self.hubs();
+        let hub = self.hubs()?;
         if !hub.contains(',') {
             return Ok(hub);
         }
@@ -294,6 +328,8 @@ impl Ctx {
     }
 
     pub(crate) fn client(&self) -> Result<Client> {
+        // Before the token: a fleet with no hub yet has none either.
+        let hubs = self.hubs()?;
         let token_file = self
             .cli
             .token_file
@@ -304,7 +340,7 @@ impl Ctx {
         let named = self.cli.token_file.as_ref() == Some(&self.paths.token());
         Ok(Client::keeping(
             &self.cli.hubs,
-            &self.hubs(),
+            &hubs,
             match crate::hostseal::held().filter(|_| !named) {
                 Some(t) => t.to_string(),
                 None => client::read_token(&token_file)?,
@@ -524,7 +560,8 @@ impl Ctx {
     /// The local replica, without what the hub has refused since the host last ran.
     fn replica(&self) -> Result<Store> {
         let replica = Store::open(&self.paths.replica())?;
-        self.client()?.apply_verdicts(&replica)?;
+        // They are in a file beside the spool: no hub is asked.
+        Client::new("", String::new(), self.paths.spool()).apply_verdicts(&replica)?;
         Ok(replica)
     }
 
@@ -778,13 +815,25 @@ pub(crate) async fn other_instances(own: Option<String>) -> Result<Vec<(String, 
         if own.as_ref() == Some(&dir) || not_an_instance(std::path::Path::new(&dir)) {
             continue;
         }
-        let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
-        let paths = Paths { dir: dir.into() };
-        (cli.instance, cli.hub, cli.token_file) = (name.clone(), None, Some(paths.token()));
-        let ctx = Ctx { cli, paths };
-        out.push((name, ctx.snapshot_state().await.map(|(s, _)| s)));
+        let state = state_of_another(&name, dir.into()).await;
+        out.push((name, state));
     }
     Ok(out)
+}
+
+/// The state of another fleet of this machine. One with no hub's address is as one whose hub is
+/// not reached: its replica is read where it has one. With none it is an error, never an empty
+/// fleet, and that keeps every tree.
+async fn state_of_another(name: &str, dir: std::path::PathBuf) -> Result<State> {
+    let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
+    let paths = Paths { dir };
+    (cli.instance, cli.hub, cli.token_file) = (name.into(), None, Some(paths.token()));
+    let ctx = Ctx { cli, paths };
+    let read = match ctx.hubs() {
+        Err(no_hub) if ctx.paths.replica().exists() => ctx.replica_state(&no_hub),
+        _ => ctx.snapshot_state().await,
+    };
+    read.map(|(state, _)| state)
 }
 
 #[cfg(test)]
@@ -815,6 +864,33 @@ mod tests {
             files.push(read);
             assert!(!not_an_instance(dir(&files).path()), "{read:?}");
         }
+    }
+
+    /// #3016: its agents' trees stay theirs, and it does not keep every other tree for good.
+    #[tokio::test]
+    async fn another_fleet_with_no_hubs_address_is_read_from_its_replica_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || state_of_another("side", dir.path().into());
+        std::fs::write(dir.path().join("token"), "t").unwrap();
+        assert!(read().await.is_err(), "no replica");
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/side/a".into(),
+        };
+        let up = serde_json::json!({ "agent": me.id, "host": "h", "state": "idle" });
+        let up = Known::AgentUp(serde_json::from_value(up).unwrap());
+        let e = Envelope::new(me, "p", up);
+        let e = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+        let replica = Store::open(&dir.path().join("replica.db")).unwrap();
+        replica.append(&e).unwrap();
+        assert!(read().await.unwrap().agents.contains_key("agent:h/side/a"));
+        // The fleet's own commands stop all the same.
+        let mut cli = Cli::try_parse_from(["agent-fleet", "tui"]).unwrap();
+        (cli.instance, cli.hub) = ("side".into(), None);
+        let paths = Paths {
+            dir: dir.path().into(),
+        };
+        assert!(Ctx { cli, paths }.snapshot_state().await.is_err());
     }
 
     #[tokio::test]

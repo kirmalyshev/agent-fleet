@@ -197,7 +197,10 @@ fn proposed_change(on: u32, text: &str) -> Known {
 }
 
 fn change_accepted() -> Known {
-    Known::GoalChangeAccepted(GoalChangeAccepted { goal: G.into() })
+    Known::GoalChangeAccepted(GoalChangeAccepted {
+        goal: G.into(),
+        said: None,
+    })
 }
 
 fn change_refused() -> Known {
@@ -347,6 +350,14 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
         outcome,
         id: "x3",
         at,
+        quoted: false,
+    };
+    let quoted = |re: Option<&'static str>, outcome| E::Close {
+        re,
+        outcome,
+        id: "x3",
+        at,
+        quoted: true,
     };
     // `c1` and `x1` are of an older attempt.
     let events = [
@@ -381,6 +392,11 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
         ("reach c2", close(Some("c2"), Reached)),
         ("drop c2", close(Some("c2"), Dropped)),
         ("late close", close(Some("c1"), Reached)),
+        ("reach quoted", quoted(None, Reached)),
+        ("drop quoted", quoted(None, Dropped)),
+        ("reach c2 quoted", quoted(Some("c2"), Reached)),
+        ("drop c2 quoted", quoted(Some("c2"), Dropped)),
+        ("late close quoted", quoted(Some("c1"), Reached)),
         ("reopen", E::Reopen { re: "x2" }),
         ("late reopen", E::Reopen { re: "x1" }),
     ];
@@ -410,6 +426,14 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
         ("closing", "reach c2", "reached", P),
         ("closing", "drop c2", "dropped", P),
         ("proposed", "drop", "dropped", PR),
+        ("proposed", "drop quoted", "dropped", PR),
+        // The coordinator, on the person's words.
+        ("open", "reach quoted", "reached", PR),
+        ("closing", "reach quoted", "reached", PR),
+        ("open", "drop quoted", "dropped", PR),
+        ("closing", "drop quoted", "dropped", PR),
+        ("closing", "reach c2 quoted", "reached", PR),
+        ("closing", "drop c2 quoted", "dropped", PR),
         ("reached", "reopen", "open", P),
         ("dropped", "reopen", "open", P),
     ];
@@ -510,11 +534,23 @@ fn the_asked_table_lists_every_legal_move_and_no_other() {
         why: "w".into(),
         by: LEAD.into(),
     };
+    let accept = |re| E::Accept {
+        re,
+        actor: OTHER,
+        quoted: false,
+    };
+    let quoted = |actor| E::Accept {
+        re: "p2",
+        actor,
+        quoted: true,
+    };
     let states = [Asked::None, Asked::Waiting(proposal("p2"))];
     let events = [
         ("propose", E::Propose(proposal("p3"))),
-        ("accept", E::Accept { re: "p2" }),
-        ("late accept", E::Accept { re: "p1" }),
+        ("accept", accept("p2")),
+        ("late accept", accept("p1")),
+        ("quoted, own", quoted(LEAD)),
+        ("quoted, another's", quoted(OTHER)),
         (
             "refuse",
             E::Refuse {
@@ -544,6 +580,8 @@ fn the_asked_table_lists_every_legal_move_and_no_other() {
                 let want = match (state, *event) {
                     (Asked::None, "propose") => Some(Asked::Waiting(proposal("p3"))),
                     (Asked::Waiting(_), "accept" | "refuse") if by.person => Some(Asked::None),
+                    (Asked::Waiting(_), "quoted, own") if by.person || by.root => Some(Asked::None),
+                    (Asked::Waiting(_), "quoted, another's") if by.person => Some(Asked::None),
                     (Asked::Waiting(_), "take back" | "fall") => Some(Asked::None),
                     _ => None,
                 };
