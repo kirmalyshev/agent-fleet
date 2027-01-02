@@ -375,6 +375,7 @@ impl Log {
 
     fn asks(&mut self, task: &str) {
         let ask = Known::AskRaised(AskRaised {
+            goal_yes: None,
             question: "which?".into(),
             options: vec![],
             recommendation: None,

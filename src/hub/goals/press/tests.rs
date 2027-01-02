@@ -1545,6 +1545,7 @@ fn a_goal_arrow_does_not_cross_the_place_of_a_project() {
     let mut h = ordered();
     // One project placed, two not: those two share a place.
     let first = Known::ProjectOrdered(crate::event::ProjectOrdered {
+        said: None,
         project: "b".into(),
         before: None,
     });

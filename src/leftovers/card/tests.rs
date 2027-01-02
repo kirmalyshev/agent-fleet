@@ -81,6 +81,7 @@ fn fx() -> Fx {
 /// A card with `question`, `context` and `options`, answered `answer` by `by`.
 fn card(f: &mut Fx, question: &str, context: &str, answer: &str, by: ActorKind) -> String {
     let ask = Known::AskRaised(AskRaised {
+        goal_yes: None,
         question: question.replace("{}", &f.folder),
         options: [
             "Yes, delete it",
@@ -109,6 +110,7 @@ fn card(f: &mut Fx, question: &str, context: &str, answer: &str, by: ActorKind) 
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let id = say(&mut f.s, (ActorKind::Agent, BOSS), None, ask);
     let answered = Known::AskAnswered(AskAnswered {
+        said: None,
         rule: None,
         why: None,
         answer: answer.into(),

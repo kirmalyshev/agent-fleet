@@ -1997,6 +1997,7 @@ impl Hub {
             open,
             now,
             Known::AskAnswered(event::AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable,
@@ -2061,6 +2062,7 @@ impl Hub {
                 question,
                 now,
                 Known::AskAnswered(event::AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     avoidable: sent_back.then_some(true),
@@ -8805,6 +8807,7 @@ console.log("ok");
             agent(who),
             "p",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -8838,6 +8841,7 @@ console.log("ok");
             actor,
             "p",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 note_options: vec![],
                 not_urgent: false,
                 rule: None,
@@ -9216,6 +9220,7 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -9281,6 +9286,7 @@ console.log("ok");
         };
         let answer = || {
             Known::AskAnswered(event::AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,
@@ -9403,6 +9409,7 @@ console.log("ok");
         // The lead's own answer reaches the asker as the lead's.
         let q = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
         let answer = Known::AskAnswered(event::AskAnswered {
+            said: None,
             rule: None,
             why: None,
             avoidable: None,
@@ -9745,6 +9752,7 @@ console.log("ok");
     fn with_the_switch_off_every_order_of_projects_is_taken() {
         let h = hub();
         let body = Known::ProjectOrdered(event::ProjectOrdered {
+            said: None,
             project: "shop".into(),
             before: None,
         });
@@ -9792,6 +9800,7 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -9835,6 +9844,7 @@ console.log("ok");
                     agent(worker),
                     "p",
                     Known::AskRaised(AskRaised {
+                        goal_yes: None,
                         addressee: None,
                         passes: vec![],
                         merge_yes: None,
@@ -9913,6 +9923,7 @@ console.log("ok");
             agent(worker),
             "p",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -12829,6 +12840,7 @@ console.log("ok");
             },
             "p",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -12866,6 +12878,7 @@ console.log("ok");
             agent("agent:h/s/ghost"),
             "p",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,

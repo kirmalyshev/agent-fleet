@@ -326,10 +326,11 @@ impl Hub {
         // stand in it.
         let mut dictated = vec![p.text.as_str()];
         dictated.extend(p.known.as_deref());
-        // Not one from before the words that stand: they may have moved on since.
+        // Not one from before the words that stand, which may have moved on since, or from
+        // before their last no.
         let stands_since = (self.state.goals.get(goal))
-            .and_then(|g| g.versions.last())
-            .map_or(chrono::DateTime::<chrono::Utc>::MIN_UTC, |v| v.at);
+            .and_then(|g| g.versions.last().map(|v| v.at).max(g.words_refused))
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
         let theirs = |r: &event::Event, text: Option<&str>| {
             let said = self.persons_said(r, text, by)?;
             let dictates =

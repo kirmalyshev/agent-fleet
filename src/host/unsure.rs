@@ -23,6 +23,7 @@ fn cause(host: &str) -> String {
 
 pub(crate) fn card(host: &str) -> AskRaised {
     AskRaised {
+        goal_yes: None,
         question: format!(
             "The fleet on {host} cannot tell what was there before it, so it deletes no worktree \
              and stops no program. Run `agent-fleet setup` there."

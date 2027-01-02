@@ -67,6 +67,10 @@ pub struct Goal {
     /// When the person last pressed "Ask me first": words from before skip no questions (#3306).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_first: Option<DateTime<Utc>>,
+    /// When the person last said no to new words, by a press or in words the coordinator
+    /// quoted: a line from before dictates none (#3306).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words_refused: Option<DateTime<Utc>>,
     /// `goal.linked` (#2823), the first added first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
@@ -1009,6 +1013,7 @@ impl State {
                 ended: None,
                 reopened: None,
                 asked_first: None,
+                words_refused: None,
             },
         );
     }
@@ -1089,6 +1094,11 @@ impl State {
                     )
                 {
                     g.asked = next;
+                    // Their no: pressed, or quoted by the coordinator. A writer that takes its
+                    // own words back says nothing of them.
+                    if by.person || d.words.is_some() {
+                        g.words_refused = Some(e.ts);
+                    }
                 }
             }
             Known::GoalAccepted(d) => {

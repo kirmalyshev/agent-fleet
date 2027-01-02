@@ -121,6 +121,7 @@ impl Host {
 
 fn guard_card(host: &str, text: String, cause: String) -> Known {
     Known::AskRaised(crate::event::AskRaised {
+        goal_yes: None,
         addressee: None,
         passes: vec![],
         merge_yes: None,

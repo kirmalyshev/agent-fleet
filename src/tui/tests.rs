@@ -482,6 +482,7 @@ fn fleet_state() -> State {
         ),
         ev(
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,

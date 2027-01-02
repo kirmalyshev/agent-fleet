@@ -816,6 +816,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                 let event = if ask {
                     let (lead, reference, _) = state.ask_names(&me.id, &task, None, None);
                     Known::AskRaised(AskRaised {
+                        goal_yes: None,
                         addressee: Some(to.clone()),
                         passes: vec![],
                         merge_yes: None,

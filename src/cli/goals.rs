@@ -516,7 +516,11 @@ fn stage_command(state: &State, cmd: &GoalCmd) -> Result<Option<(String, Known, 
         }
         GoalCmd::Resume { goal } => {
             let goal = goal_id(goal);
-            (goal.clone(), Known::GoalResumed(GoalResumed { goal }), None)
+            (
+                goal.clone(),
+                Known::GoalResumed(GoalResumed { said: None, goal }),
+                None,
+            )
         }
         GoalCmd::Skip { goal, said } => {
             let goal = goal_id(goal);
@@ -781,6 +785,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     }
     if let GoalCmd::Before { goal, before } = cmd {
         let body = Known::GoalOrdered(GoalOrdered {
+            said: None,
             goal: goal_id(goal),
             before: before.as_deref().map(goal_id),
         });
@@ -1253,6 +1258,7 @@ mod tests {
         // Another's new words wait: that is what is said, not that nothing asks to be closed.
         // The person's yes makes the words theirs, so a change of them waits for one.
         let yes = Known::GoalAccepted(crate::event::GoalAccepted {
+            said: None,
             goal: "goal:a".into(),
             version: 1,
         });

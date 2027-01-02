@@ -1851,6 +1851,7 @@ mod tests {
 
     fn raised(question: &str) -> AskRaised {
         AskRaised {
+            goal_yes: None,
             addressee: None,
             passes: vec![],
             merge_yes: None,
@@ -1888,6 +1889,7 @@ mod tests {
         let mut answer = ev(
             ActorKind::Agent,
             Known::AskAnswered(AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,
@@ -2150,6 +2152,7 @@ mod tests {
             let mut answer = ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     avoidable: None,
@@ -2461,6 +2464,7 @@ mod tests {
             let mut e = by(
                 who,
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     avoidable: None,
@@ -3004,6 +3008,7 @@ mod tests {
         let bid = b.id.clone();
         s.apply(&b.into_event());
         let ask = agent_ev(Known::AskRaised(AskRaised {
+            goal_yes: None,
             addressee: None,
             passes: vec![],
             merge_yes: None,
@@ -3148,6 +3153,7 @@ mod tests {
         let mut e = ev(
             ActorKind::Agent,
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -3294,6 +3300,7 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,
@@ -3361,6 +3368,7 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,
@@ -3395,6 +3403,7 @@ mod tests {
             ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     avoidable: None,
@@ -3590,6 +3599,7 @@ mod tests {
             until,
         };
         let answered = |answer: &str| AskAnswered {
+            said: None,
             rule: None,
             why: None,
             avoidable: None,
@@ -3781,6 +3791,7 @@ mod tests {
             &ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     avoidable: None,
@@ -3862,6 +3873,7 @@ mod tests {
         let sent = |answer: &str, avoidable: bool| {
             human(
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     answer: answer.into(),

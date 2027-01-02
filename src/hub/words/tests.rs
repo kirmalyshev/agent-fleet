@@ -54,6 +54,7 @@ fn tell(to: &str, kind: &str, text: &str) -> Known {
 
 fn answered(words: &str) -> Known {
     Known::AskAnswered(event::AskAnswered {
+        said: None,
         rule: None,
         why: None,
         avoidable: None,
@@ -806,4 +807,77 @@ fn an_agents_tell_between_two_of_the_persons_lines_takes_nothing_from_the_second
     tick();
     pane(&mut h, ROOT, Speaker::Person, said);
     answers(&mut h, ROOT, &p, refusal(Some(said))).unwrap();
+}
+
+/// #3306: their no, pressed or quoted, ends what a dictating line from before it proves. A
+/// writer that takes its own proposal back says nothing of the line.
+#[test]
+fn a_dictating_line_from_before_their_no_accepts_nothing() {
+    let dictated = "Change the goal.\nOpen two shops.";
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(2));
+    let proposes = |h: &mut Hub| {
+        let body = Known::GoalChangeProposed(event::GoalChangeProposed {
+            goal: "goal:a".into(),
+            on: 1,
+            text: Some("Open two shops.".into()),
+            known: None,
+            again: None,
+            why: "they said so".into(),
+        });
+        agent_says(h, ROOT, body).unwrap();
+        match h.state.goals["goal:a"].asked() {
+            Asked::Waiting(p) => p.id.clone(),
+            Asked::None => panic!("no new words wait"),
+        }
+    };
+    let pressed = |h: &mut Hub, re: &str| {
+        let mut e = Envelope::new(board_operator(), "project:p", refusal(None));
+        e.re = Some(re.to_string());
+        h.append_all(vec![checked(e).unwrap()]).unwrap();
+    };
+    type No<'a> = &'a dyn Fn(&mut Hub, &str);
+    let nos: [(&str, No, bool); 3] = [
+        ("their press", &pressed, false),
+        (
+            "their quoted no",
+            &|h, re| {
+                let said = "No, not that.";
+                person_says(h, answered(said));
+                answers(h, ROOT, re, refusal(Some(said))).unwrap();
+            },
+            false,
+        ),
+        (
+            "the writer takes it back",
+            &|h, re| {
+                answers(h, ROOT, re, refusal(None)).unwrap();
+            },
+            true,
+        ),
+    ];
+    for (what, no, accepts) in nos {
+        let mut h = hub(false);
+        pane(&mut h, ROOT, Speaker::Person, dictated);
+        tick();
+        let p = proposes(&mut h);
+        tick();
+        no(&mut h, &p);
+        assert_eq!(
+            h.state.goals["goal:a"].words_refused.is_some(),
+            !accepts,
+            "{what}"
+        );
+        tick();
+        let p = proposes(&mut h);
+        let got = answers(&mut h, ROOT, &p, acceptance(Some("Open two shops.")));
+        assert_eq!(got.is_ok(), accepts, "{what}: {got:?}");
+    }
+    // A snapshot from before holds neither time.
+    let h = hub(false);
+    let mut old = serde_json::to_value(&h.state.goals["goal:a"]).unwrap();
+    for field in ["words_refused", "asked_first"] {
+        old.as_object_mut().unwrap().remove(field);
+    }
+    let old: crate::state::Goal = serde_json::from_value(old).unwrap();
+    assert_eq!((old.words_refused, old.asked_first), (None, None));
 }

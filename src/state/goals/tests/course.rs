@@ -99,7 +99,10 @@ fn paused() -> Known {
 }
 
 fn resumed() -> Known {
-    Known::GoalResumed(GoalResumed { goal: G.into() })
+    Known::GoalResumed(GoalResumed {
+        said: None,
+        goal: G.into(),
+    })
 }
 
 /// The person's goal, given to `LEAD`, in its interview.

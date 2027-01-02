@@ -634,6 +634,13 @@
                 "null"
               ]
             },
+            "said": {
+              "description": "The person's words the coordinator quoted (#3306). Read now, written once every host\nreads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "why": {
               "description": "One sentence: why that rule (#2823). Read now, written once every host reads it.",
               "type": [
@@ -682,6 +689,17 @@
                 "string",
                 "null"
               ]
+            },
+            "goal_yes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GoalYes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The one option that is a yes to a goal or to new words of it, and to which (#3306).\nBuilt like `merge_yes`. Read now, written once every host reads it."
             },
             "lead": {
               "description": "The lead who runs the work the question is about (#1252), an agent id: most asks are\nraised by the root coordinator for somebody else.",
@@ -1243,6 +1261,15 @@
         "DecisionStruck": {
           "additionalProperties": false,
           "description": "The person strikes out the note `re` names. It is not deleted.",
+          "properties": {
+            "said": {
+              "description": "The person's words the coordinator quoted (#3306). Read now, written once every host\nreads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           "type": "object"
         },
         "DeclaredLead": {
@@ -1555,6 +1582,13 @@
           "properties": {
             "goal": {
               "type": "string"
+            },
+            "said": {
+              "description": "The person's words the coordinator quoted (#3306). Read now, written once every host\nreads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "version": {
               "format": "uint32",
@@ -1915,6 +1949,13 @@
             },
             "goal": {
               "type": "string"
+            },
+            "said": {
+              "description": "The person's words the coordinator quoted (#3306). Read now, written once every host\nreads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1978,6 +2019,13 @@
           "properties": {
             "goal": {
               "type": "string"
+            },
+            "said": {
+              "description": "The person's words the coordinator quoted (#3306). Read now, written once every host\nreads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -2215,6 +2263,31 @@
           "required": [
             "goal",
             "mode"
+          ],
+          "type": "object"
+        },
+        "GoalYes": {
+          "additionalProperties": false,
+          "description": "What a yes on a card accepts (#3306).",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "option": {
+              "description": "The text of one of the card's options.",
+              "type": "string"
+            },
+            "proposal": {
+              "description": "The `goal.change_proposed` whose words it takes; none: the proposed goal itself.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "option",
+            "goal"
           ],
           "type": "object"
         },
@@ -3976,6 +4049,13 @@
             },
             "project": {
               "type": "string"
+            },
+            "said": {
+              "description": "The person's words the coordinator quoted (#3306). Read now, written once every host\nreads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -3995,6 +4075,13 @@
             },
             "proposal": {
               "type": "string"
+            },
+            "said": {
+              "description": "The person's words the coordinator quoted (#3306). Read now, written once every host\nreads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "task": {
               "type": [
@@ -10868,6 +10955,14 @@
             "asked": {
               "$ref": "#/$defs/Asked2"
             },
+            "asked_first": {
+              "description": "When the person last pressed \"Ask me first\": words from before skip no questions (#3306).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "course": {
               "$ref": "#/$defs/Course",
               "description": "Its stage (#3035). `None`: the goal works with none."
@@ -10962,6 +11057,14 @@
             },
             "words": {
               "$ref": "#/$defs/GoalWords"
+            },
+            "words_refused": {
+              "description": "When the person last said no to new words, by a press or in words the coordinator\nquoted: a line from before dictates none (#3306).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

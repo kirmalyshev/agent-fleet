@@ -514,6 +514,7 @@ pub(crate) mod tests {
 
     pub(crate) fn answer(s: &mut State, id: &str, answer: &str) {
         let said = AskAnswered {
+            said: None,
             answer: answer.into(),
             approve: false,
             approves: None,

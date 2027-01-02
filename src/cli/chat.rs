@@ -867,6 +867,7 @@ mod tests {
 
     fn question(text: &str) -> Known {
         Known::AskRaised(AskRaised {
+            goal_yes: None,
             question: text.into(),
             options: Vec::new(),
             recommendation: None,

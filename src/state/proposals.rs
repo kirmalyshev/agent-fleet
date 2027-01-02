@@ -299,6 +299,7 @@ mod tests {
 
     fn accepted() -> Known {
         Known::ProposalAccepted(ProposalAccepted {
+            said: None,
             proposal: "one".into(),
             goal: None,
             task: Some("task:p/1".into()),

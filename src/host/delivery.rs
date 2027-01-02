@@ -3385,6 +3385,7 @@ mod tests {
             m.to = "agent:h/s/ghost".into();
         }
         let card = host.presence(Known::AskRaised(crate::event::AskRaised {
+            goal_yes: None,
             addressee: None,
             passes: vec![],
             merge_yes: None,

@@ -212,6 +212,7 @@ fn change_refused() -> Known {
 
 fn accepted(version: u32) -> Known {
     Known::GoalAccepted(GoalAccepted {
+        said: None,
         goal: G.into(),
         version,
     })
@@ -1018,6 +1019,7 @@ fn what_waits_for_the_person_is_counted_once() {
     l.task("task:p/2", ROOT);
     let ask = || {
         Known::AskRaised(AskRaised {
+            goal_yes: None,
             question: "ship?".into(),
             options: vec![],
             recommendation: None,
@@ -1364,6 +1366,7 @@ fn a_wait_on_the_pr_form_ends_with_its_pull_request() {
 
 fn ordered(goal: &str, before: Option<&str>) -> Known {
     Known::GoalOrdered(GoalOrdered {
+        said: None,
         goal: goal.into(),
         before: before.map(str::to_string),
     })
@@ -1608,6 +1611,7 @@ fn only_the_named_project_lead_checks_a_proposed_goal() {
     l.by(
         PERSON,
         Known::GoalAccepted(GoalAccepted {
+            said: None,
             goal: G.into(),
             version: 2,
         }),
@@ -1686,6 +1690,7 @@ fn links_and_the_order_of_projects_are_read() {
 
     let order = |project: &str, before: Option<&str>| {
         Known::ProjectOrdered(ProjectOrdered {
+            said: None,
             project: project.into(),
             before: before.map(str::to_string),
         })

@@ -134,6 +134,7 @@ fn card(chats: &[(Line, String, String)], says: &[String]) -> AskRaised {
         .map(|l| format!("- {l}"))
         .collect();
     AskRaised {
+        goal_yes: None,
         question: match chats.len() {
             1 => "Take this chat into the fleet?".into(),
             n => format!("Take these {n} chats into the fleet?"),

@@ -1554,6 +1554,7 @@ async fn card_refused(host: &Host, s: &State, id: &str) {
         )
     };
     host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+        goal_yes: None,
         addressee: None,
         passes: vec![],
         merge_yes: None,

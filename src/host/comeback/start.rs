@@ -897,6 +897,7 @@ impl Host {
         }
         self.comeback_withdraw(state, None).await;
         let card = Known::AskRaised(AskRaised {
+            goal_yes: None,
             addressee: None,
             passes: vec![],
             merge_yes: None,

@@ -3697,6 +3697,7 @@ mod tests {
         };
         let ask = |q: &str, to: Option<&str>, context: Option<&str>| {
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: to.map(Into::into),
                 passes: vec![],
                 merge_yes: None,

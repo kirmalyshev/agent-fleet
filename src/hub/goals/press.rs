@@ -622,7 +622,11 @@ impl Hub {
                 if *on != version {
                     return Err(stale(g));
                 }
-                let d = GoalAccepted { goal: id, version };
+                let d = GoalAccepted {
+                    said: None,
+                    goal: id,
+                    version,
+                };
                 let events = vec![at(Known::GoalAccepted(d), None)];
                 (
                     events,
@@ -658,7 +662,11 @@ impl Hub {
                 }
                 if *accept {
                     let version = version + u32::from(!same);
-                    let d = GoalAccepted { goal: id, version };
+                    let d = GoalAccepted {
+                        said: None,
+                        goal: id,
+                        version,
+                    };
                     events.push(at(Known::GoalAccepted(d), None));
                 }
                 let mut said = Vec::new();
@@ -903,7 +911,10 @@ impl Hub {
                         format!("paused it: {why}"),
                     ),
                     StageAct::Resume => (
-                        Known::GoalResumed(GoalResumed { goal: id.clone() }),
+                        Known::GoalResumed(GoalResumed {
+                            said: None,
+                            goal: id.clone(),
+                        }),
                         "resumed it".into(),
                     ),
                 };
@@ -1074,7 +1085,7 @@ impl Hub {
             let refused = because("only a note that holds can be struck out", why);
             return Err(conflict(&refused));
         }
-        let strike = Known::DecisionStruck(DecisionStruck {});
+        let strike = Known::DecisionStruck(DecisionStruck { said: None });
         let (to, strike) = self.write_on(note, note, strike, "struck out", press, now)?;
         // It does not come back as new with an Undo.
         self.clear_notes(&[note.to_string()])?;
@@ -1348,6 +1359,7 @@ impl Hub {
             return Err(Reject::Conflict(why).into());
         }
         let accepted = Known::ProposalAccepted(crate::event::ProposalAccepted {
+            said: None,
             proposal: name.into(),
             goal: Some(goal.clone()),
             task: None,
@@ -1539,6 +1551,7 @@ impl Hub {
         let mut events = Vec::new();
         for project in self.state.project_moves(wanted) {
             let last = Known::ProjectOrdered(crate::event::ProjectOrdered {
+                said: None,
                 project: project.clone(),
                 before: None,
             });
@@ -1604,6 +1617,7 @@ impl Hub {
         let e = match goal {
             Some(_) => {
                 let body = Known::GoalOrdered(GoalOrdered {
+                    said: None,
                     goal: id.into(),
                     before: Some(before.into()),
                 });
