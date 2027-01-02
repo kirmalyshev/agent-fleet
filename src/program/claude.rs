@@ -6,12 +6,14 @@ use super::screen::{
     Blocking, Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open,
     draft,
 };
-use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
+use super::start::{At, BeforeBrief, Coordinator, Guard, Old, SessionFile, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, SignIn, TokenLog};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod sessions;
 
@@ -44,12 +46,22 @@ pub(super) const CLAUDE: Program = Program {
         setup: Setup::Claude,
         home: Some(("CLAUDE_CONFIG_DIR", ".claude")),
         before_brief: BeforeBrief::InputBox,
+        first_message: Some(&["--", "{line}"]),
+        session_file: Some(SessionFile {
+            env: "CLAUDE_CONFIG_DIR",
+            dot: ".claude",
+            folders: session_folders,
+            said: user_said,
+        }),
         args: Some(args),
+        proof: None,
         log_flag: None,
         resume: Some(resume),
         resume_word: "--resume",
+        says_late: false,
         command_env: Some("CLAUDE_ENV_FILE"),
         coordinator: Coordinator::PromptFile,
+        guard: Guard::OnStart(None),
         strongest: &["fable", "opus", "sonnet", "haiku"],
         t3code: Some("claudeAgent"),
     },
@@ -66,6 +78,7 @@ pub(super) const CLAUDE: Program = Program {
         sessions: Sessions::Claude,
     },
     version_of: Some(version_of),
+    model_words: Some(model_words),
     asking: super::Asking {
         levels: &[
             &["--permission-mode", "acceptEdits"],
@@ -87,6 +100,19 @@ pub(super) const CLAUDE: Program = Program {
         login: "claude auth login",
     }),
 };
+
+/// `claude-opus-5-6` is `Opus 5.6`.
+fn model_words(id: &str) -> Option<String> {
+    let (family, version) = id.strip_prefix("claude-")?.split_once('-')?;
+    // A date after the version is the build's, not a name anybody says.
+    let version: Vec<&str> = version.split('-').filter(|p| p.len() < 8).collect();
+    let is_number = |p: &&str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    let is_named = family.starts_with(|c: char| c.is_ascii_lowercase());
+    (is_named && !version.is_empty() && version.iter().all(is_number)).then(|| {
+        let (first, rest) = family.split_at(1);
+        format!("{}{rest} {}", first.to_ascii_uppercase(), version.join("."))
+    })
+}
 
 /// Its native install keeps `…/claude/versions/<x.y.z>`, one executable each, and links
 /// `claude` to one of them. An npm install runs as `node` and tells nothing.
@@ -198,8 +224,105 @@ fn typed(ansi: &str) -> Option<String> {
 /// It draws its trust dialog from the top of a fresh pane: on a tall one it sits above a run of
 /// blank rows, so the whole pane is read, the dialog anchored to its layout.
 fn blocking(lines: &[String]) -> Option<&'static str> {
-    claude_trust_dialog(lines).then_some(CLAUDE_TRUST_CAUSE)
+    if claude_trust_dialog(lines) {
+        return Some(CLAUDE_TRUST_CAUSE);
+    }
+    offer_dialog(lines).then_some(CLAUDE_OFFER_CAUSE)
 }
+
+/// Why its offer of the fullscreen renderer holds an agent (#3253): the choice is a person's.
+pub(crate) const CLAUDE_OFFER_CAUSE: &str = "claude offers its fullscreen renderer: answer it once in a claude of your own, then start the agent again";
+
+/// The offer by its layout: the title on its own line, both options, and its footer as the last
+/// line. Text that quotes it has the input box below, so it is no dialog.
+fn offer_dialog(lines: &[String]) -> bool {
+    let mut up = lines
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
+    up.next() == Some("enter to confirm · esc to cancel")
+        && up.next().is_some_and(|l| l.ends_with("2. not now"))
+        && up.next().is_some_and(|l| l.ends_with("1. yes, try it"))
+        && up.any(|l| l == "try the new fullscreen renderer?")
+}
+
+/// `tui` of its settings file came in this version, by its changelog.
+const TUI_SINCE: &str = "2.1.110";
+
+/// The variables that choose its renderer, whatever `tui` says.
+pub(crate) const RENDERER_VARS: [&str; 2] = [
+    "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN",
+    "CLAUDE_CODE_NO_FLICKER",
+];
+
+/// What `claude --version` says for the program `path` finds, the host's `PATH` by default.
+pub(crate) fn claude_version(path: Option<&str>) -> Option<String> {
+    // A test never runs the operator's own program: it is told a claude that knows `tui`.
+    if cfg!(test) {
+        return Some("2.1.358 (Claude Code)".into());
+    }
+    let program = std::env::split_paths(&path.map_or_else(
+        || std::env::var_os("PATH").unwrap_or_default(),
+        std::ffi::OsString::from,
+    ))
+    .map(|dir| dir.join("claude"))
+    .find(|p| p.is_file())?;
+    let within = std::time::Duration::from_secs(20);
+    crate::platform::tools::output_within(program.to_str()?, &["--version"], within)
+}
+
+/// The `tui` the fleet's settings file names for a claude of `version`: what the person saved
+/// (`theirs`, their settings, which a spawned claude does not read), and the classic renderer,
+/// whose text the multiplexer keeps, when they saved none. Always one of these two words and never
+/// a text from a file: a value claude does not take drops the whole file, the fleet's guard with
+/// it. None where that claude does not know the key, and where the renderer was named for the
+/// start: a variable of the profile, or `tui` in the settings of one of `folders`, which the
+/// fleet's file would override.
+pub(crate) fn renderer<'a>(
+    theirs: &Value,
+    version: Option<&str>,
+    asked_by_env: bool,
+    folders: impl IntoIterator<Item = &'a Path>,
+) -> Option<&'static str> {
+    let said = version?.split_whitespace().next()?;
+    if crate::version::triple(said) < crate::version::triple(TUI_SINCE) || asked_by_env {
+        return None;
+    }
+    let names_tui = |file: std::path::PathBuf| {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| !v["tui"].is_null())
+    };
+    let mut files = folders.into_iter().flat_map(|dir| {
+        ["settings.json", "settings.local.json"].map(|f| dir.join(".claude").join(f))
+    });
+    if files.any(names_tui) {
+        return None;
+    }
+    let on = |name: &str| {
+        let v = theirs["env"][name].as_str()?.to_ascii_lowercase();
+        match v.as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    };
+    let [classic, fullscreen] = RENDERER_VARS;
+    match (on(classic), on(fullscreen), &theirs["tui"]) {
+        (Some(true), _, _) | (_, Some(false), _) => Some("default"),
+        (_, Some(true), _) => Some("fullscreen"),
+        (_, _, Value::Null) => Some("default"),
+        (_, _, v) if v == "default" => Some("default"),
+        (_, _, v) if v == "fullscreen" => Some("fullscreen"),
+        _ => None,
+    }
+}
+
+/// How the refusal of a claude start begins where its config would ask about the folder, before
+/// any pane is made (#489).
+pub(crate) const CLAUDE_WOULD_ASK: &str = "Claude Code would ask to trust";
 
 /// Why Claude Code's folder-trust dialog holds an agent (#487): trusting a folder is the
 /// operator's decision, never the fleet's.
@@ -279,6 +402,24 @@ fn args(at: &At<'_>) -> Result<Vec<String>> {
     })
 }
 
+/// The folder name for `path` under `<config dir>/projects/` and the scratch root: every char
+/// that is not an ASCII letter or digit a `-`.
+pub fn project_folder(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn session_folders(root: &Path, tree: &str, _: DateTime<Utc>) -> Vec<PathBuf> {
+    let tree = project_folder(&crate::scan::real(tree));
+    vec![root.join("projects").join(tree)]
+}
+
+fn user_said(entry: &Value) -> Option<&Value> {
+    (entry["type"] == "user" && entry["message"]["role"] == "user")
+        .then(|| &entry["message"]["content"])
+}
+
 fn resume(session: &str, args: &[String]) -> Vec<String> {
     let mut out = vec!["--resume".to_string(), session.to_string()];
     out.extend(kept(args, |a| match a {
@@ -301,6 +442,35 @@ fn endpoint(_: &[String], env: &BTreeMap<String, String>) -> Option<Endpoint> {
 mod tests {
     use super::*;
     use crate::spawn::tests::{CLAUDE_TRUST, READY_BOX};
+
+    /// As Claude Code 2.1.358 drew it in a trial that forced it.
+    const OFFER: &str = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+  Try the new fullscreen renderer?\n\
+\n\
+  · Flicker-free output: no more flashing during long responses\n\
+  · Mouse support: click to move your cursor or expand results\n\
+  · Selected text auto-copies to your clipboard\n\
+\n\
+  ❯ 1. Yes, try it\n\
+    2. Not now\n\
+\n\
+  enter to confirm · esc to cancel\n";
+
+    #[test]
+    fn claudes_offer_of_its_renderer_is_a_blocked_cause_and_a_quote_of_it_is_none() {
+        let tall = format!("{OFFER}{}", "\n".repeat(40));
+        for screen in [OFFER, &tall] {
+            assert_eq!(
+                blocking_screen(Some("claude"), screen),
+                Some(CLAUDE_OFFER_CAUSE)
+            );
+        }
+        assert_eq!(blocking_screen(Some("codex"), OFFER), None);
+        let quoted = format!("{OFFER}{READY_BOX}");
+        assert_eq!(blocking_screen(Some("claude"), &quoted), None);
+        let loose = "Try the new fullscreen renderer?\n";
+        assert_eq!(blocking_screen(Some("claude"), loose), None);
+    }
 
     #[test]
     fn claudes_folder_trust_dialog_is_a_blocked_cause_for_the_operator() {

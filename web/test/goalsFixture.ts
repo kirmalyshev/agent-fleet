@@ -1,4 +1,5 @@
 // Invented data: the goals of one invented shop, with the hard cases of the approved pictures.
+import type {Talk} from '../src/say.ts';
 import type {Board} from '../src/board.ts';
 import type {Decisions, History, NoGoal, Reached, GoalPage, GoalRow, GoalsBoard, GoalTask} from '../src/goals.ts';
 import {BOARD} from './fixture.ts';
@@ -238,4 +239,18 @@ export const proposedPage = (): GoalPage => ({
   ],
   decisions: [],
   decisionsAll: 0,
+});
+
+/** `GET /board/say?goal=` of the checkout goal: nothing said yet, or with the lead's answers. */
+export const goalTalk = (isAnswered: boolean): Talk => ({
+  to: {agent: agent('checkout-lead'), as: 'lead'},
+  questions: [],
+  said: isAnswered ? [{id: 'm1', text: 'Can a customer pay by invoice on the new page?', to: agent('checkout-lead'), since: ago(2 * H), state: 'read'}] : [],
+  answers: isAnswered
+    ? [
+        {id: 'a1', by: agent('checkout-lead'), text: 'Address, delivery and card are on one page now.', at: ago(3 * H)},
+        {id: 'a2', by: agent('checkout-lead'), text: 'Not yet: invoices are for firms only, and that field comes next week.', at: ago(H + 40)},
+        {id: 'a3', by: agent('checkout-lead'), text: 'The page is nearly done; the words on the order button wait for you.', at: ago(H + 39)},
+      ]
+    : [],
 });

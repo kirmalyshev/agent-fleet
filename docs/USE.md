@@ -62,12 +62,14 @@ The board shows the same things, and it is where you answer.
 - The fleet on this machine: run `agent-fleet ui` in your own terminal.
 - On a server: [The hub on your own server](../README.md#the-hub-on-your-own-server).
 
+A task's name opens its page, with its questions and your answers and a field to write about it;
+**Reply** under a report goes on from that report. Both say who gets your words before you send them.
 A task you type into the board reaches the coordinator as your own words. One that your program
 sends reaches it as a message from an agent.
 
 The coordinator hands the work to leads and agents. A lead carries one goal, or looks after one
 repository, and answers its agents' questions; on the board, a goal's page shows the questions the
-leads answer among themselves.
+leads answer among themselves. There you also write to the goal's lead and read what it answers.
 
 ## Good to know
 
@@ -83,7 +85,9 @@ leads answer among themselves.
 - **Questions and the report back in your chat.** The fleet has two more commands for that,
   `hand-in` and `follow`, and a skill that tells a chat how to use them: `agent-fleet setup
   --chat-skill` writes it for the programs on that machine. It is on trial, and the text above
-  does not use it.
+  does not use it. In T3 Code, choose the access mode and the model of a chat before your first
+  message: a new chat may start with Full access, where it runs anything without asking. To be
+  asked first, pick Supervised; what your own settings allow still runs without asking.
 - Your program is not one of the fleet's agents. [Any other program](START.md#any-other-program)
   says what it does not get.
 

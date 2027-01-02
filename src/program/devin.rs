@@ -10,7 +10,7 @@ use super::screen::{
     Lines, ProgramScreen, RL_DEFAULT, Screen, StateReader, alert_icon, last_said, notice_text,
     plain, retry_in,
 };
-use super::start::{BeforeBrief, Coordinator, Setup, Start};
+use super::start::{BeforeBrief, Coordinator, Guard, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
@@ -43,12 +43,17 @@ pub(super) const DEVIN: Program = Program {
         setup: Setup::Untouched,
         home: None,
         before_brief: BeforeBrief::Nothing,
+        first_message: None,
+        session_file: None,
         args: None,
+        proof: None,
         log_flag: None,
         resume: None,
         resume_word: "--resume",
+        says_late: false,
         command_env: None,
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::USUAL,
+        guard: Guard::ByHand,
         strongest: &[],
         t3code: None,
     },
@@ -73,6 +78,7 @@ pub(super) const DEVIN: Program = Program {
         sessions: Sessions::Devin,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking {
         levels: &[
             &["--permission-mode", "accept-edits"],

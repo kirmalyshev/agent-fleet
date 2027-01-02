@@ -10,7 +10,7 @@ use super::*;
 use crate::fleet_config::{Profile, host_profile, no_checkout};
 use crate::lean::{mcp_with, pane_config};
 use crate::program::Program;
-use crate::program::start::{BeforeBrief, before_brief, claude_setup};
+use crate::program::start::{BeforeBrief, before_brief, claude_setup, says_late};
 use crate::restart::{IDLE_BOUND_MIN, Move, Phase};
 use crate::right::Stage;
 
@@ -24,6 +24,8 @@ struct Waits {
     exit: Duration,
     shell: Duration,
     proof: Duration,
+    /// For herdr to name the session of a program that shows its own resume and its prompt.
+    named: Duration,
     poll: Duration,
 }
 
@@ -36,6 +38,7 @@ const WAITS: Waits = Waits {
     exit: ms(300, 5 * 60_000),
     shell: ms(100, 5 * 60_000),
     proof: ms(300, 3 * 60_000),
+    named: ms(30, 10_000),
     poll: ms(5, 1_000),
 };
 
@@ -50,6 +53,9 @@ struct Run {
     /// The command that brings the agent back by hand, once something was typed.
     #[serde(default)]
     recover: String,
+    /// Who named the session it came back in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<Named>,
     /// The host's own, to put a bare program right: no request and no result of it (#2215).
     #[serde(default)]
     right: bool,
@@ -69,6 +75,25 @@ pub(crate) struct Runs {
     unnamed: HashSet<String>,
     /// The panes a start from a record is under way in ([`right::Outcome`]).
     starting: HashSet<String>,
+}
+
+/// Who says which session the program came back in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Named {
+    Herdr,
+    /// The arguments it runs with.
+    Arguments,
+}
+
+impl Run {
+    /// Why it failed, with the way back where there is one.
+    fn failure(&self, why: &str) -> String {
+        match self.recover.is_empty() {
+            true => why.to_string(),
+            false => format!("{why}. Recover it with: {}", self.recover),
+        }
+    }
 }
 
 impl Runs {
@@ -118,6 +143,9 @@ pub(super) struct Plan {
     settings: Option<PathBuf>,
     args: Vec<String>,
     cwd: String,
+    /// What the program is asked with before its start (`Start::proof`).
+    env: BTreeMap<String, String>,
+    unset: Vec<String>,
 }
 
 /// Why a restart stopped short.
@@ -126,6 +154,18 @@ pub(super) enum Stop {
     Fail(String),
     /// The host is draining for a new binary; nothing was typed, so the next one takes it.
     Later,
+}
+
+/// A claude whose guard cannot be found is not ended either.
+async fn guard_found() -> Result<(), Stop> {
+    let found = crate::lean::guard::admitted(None).await;
+    found.map_err(|e| Stop::Refuse(format!("{e:#}. Nothing was closed")))
+}
+
+/// The guard's entry as it is now, before `/exit`: without it the agent is not ended.
+fn settings_afresh(file: &Path) -> Result<(), Stop> {
+    let written = crate::lean::refresh_settings(file);
+    written.map_err(|e| Stop::Refuse(format!("the guard's entry: {e:#}. Nothing was closed")))
 }
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, Stop> {
@@ -241,6 +281,7 @@ impl Host {
                     pane: pane.unwrap_or_default(),
                     phase,
                     recover: String::new(),
+                    proof: None,
                     right: false,
                 };
                 r.runs.insert(id.clone(), run);
@@ -279,6 +320,10 @@ impl Host {
     /// The last move of a run, what follows from it, and its answer.
     async fn restart_end(self: &Arc<Self>, id: &str, m: Move) {
         let failed = matches!(m, Move::Fail(_));
+        let m = match m {
+            Move::Fail(why) => Move::Fail(self.way_back(id, why).await),
+            m => m,
+        };
         let run = {
             // No doorbell between releasing the pane and taking a lost agent down.
             let _typing = self.typing.lock().await;
@@ -307,10 +352,7 @@ impl Host {
                 .at_shell_leads(&run.agent)
                 .into_iter()
                 .map(|to| {
-                    let text = format!(
-                        "restart of {name} failed: {why}. Recover it with: {}",
-                        run.recover
-                    );
+                    let text = format!("restart of {name} failed: {}", run.failure(why));
                     (to, "BLOCKED", text)
                 })
                 .collect(),
@@ -338,6 +380,27 @@ impl Host {
         }
     }
 
+    /// `why`, and the run's command to recover kept only where the pane's shell stands alone: it
+    /// begins with a line for a shell, which a program there would take as its prompt.
+    async fn way_back(&self, id: &str, why: String) -> String {
+        let run = self.restarts.lock().unwrap().runs.get(id).cloned();
+        let Some(run) = run.filter(|r| !r.recover.is_empty()) else {
+            return why;
+        };
+        let (mux, pane) = (&self.cfg.mux, &run.pane);
+        if program_missing(mux, pane).await {
+            return why;
+        }
+        let there = match crate::pane_shell::shell_alone(mux, pane).await {
+            Some(false) => "a program runs in",
+            _ => "it cannot be told whether a program runs in",
+        };
+        if let Some(run) = self.restarts.lock().unwrap().runs.get_mut(id) {
+            run.recover = String::new();
+        }
+        format!("{why}; {there} {pane}: look there, and type no command into it")
+    }
+
     /// Writes a finished run's result; kept, and tried again next tick, until it is written.
     async fn restart_answer(&self, id: &str) {
         let run = self.restarts.lock().unwrap().runs.get(id).cloned();
@@ -349,15 +412,19 @@ impl Host {
         let (outcome, text) = match &run.phase {
             Phase::Restarted => (
                 RestartOutcome::Restarted,
-                format!("{name} restarted in {} with its session", run.pane),
+                match run.proof {
+                    Some(Named::Arguments) => format!(
+                        "{name} restarted in {} with its session, read from the program's own \
+                         arguments: herdr has not named it yet",
+                        run.pane
+                    ),
+                    _ => format!("{name} restarted in {} with its session", run.pane),
+                },
             ),
             Phase::Refused { why } => (RestartOutcome::Refused, format!("{name}: {why}")),
-            Phase::Failed { why } if run.recover.is_empty() => {
-                (RestartOutcome::Failed, format!("{name}: {why}"))
-            }
             Phase::Failed { why } => (
                 RestartOutcome::Failed,
-                format!("{name}: {why}. Recover it with: {}", run.recover),
+                format!("{name}: {}", run.failure(why)),
             ),
             _ => return,
         };
@@ -468,7 +535,32 @@ impl Host {
             settings,
             args,
             cwd,
+            // The pane's shell keeps its environment, so the resumed one has the running one's.
+            // A test's process is no program's: its PATH would name the machine's own.
+            env: (proc["pid"].as_u64().filter(|_| !cfg!(test)))
+                .and_then(|p| crate::platform::environ(u32::try_from(p).ok()?))
+                .map(|e| variables(&e))
+                .unwrap_or_default(),
+            unset: Vec::new(),
         })
+    }
+
+    /// What the program must say before it is started again, since it may be another version by now,
+    /// and the arguments that version needs beside the plan's.
+    async fn restart_asked(&self, agent: &str, plan: &Plan) -> Result<Vec<String>, Stop> {
+        let Plan {
+            kind, args, cwd, ..
+        } = plan;
+        let bin = crate::tmpdir::bin(agent);
+        let program = crate::program::start::found(kind, &plan.env, bin.as_deref());
+        let proof = crate::program::Program::of(kind).and_then(|p| p.start.proof);
+        let told = match cfg!(test) {
+            true => Some(Default::default()),
+            false => told_by(&plan.env, proof.map_or(&[], |p| p.env)),
+        };
+        crate::program::start::proved(kind, program, told, args, cwd, &plan.env, &plan.unset)
+            .await
+            .map_err(|e| Stop::Refuse(format!("{e:#}. Nothing was closed")))
     }
 
     /// Why the prompt line or the screen forbids `/exit` now.
@@ -516,11 +608,17 @@ impl Host {
             return refuse("this host does not widen a permission level; nothing was done");
         }
         // What can never work is said at once, not after the wait.
-        self.restart_plan(agent, pane, &mcp).await?;
+        let plan = self.restart_plan(agent, pane, &mcp).await?;
+        self.restart_asked(agent, &plan).await?;
         let deadline = tokio::time::Instant::now() + WAITS.idle;
         let (plan, _busy) = loop {
             let got = self.restart_agent(pane).await?;
             if resting(&got) {
+                // Again: the wait may have been long. Before the typing lock, never under it.
+                let more = self.restart_asked(agent, &plan).await?;
+                if plan.settings.is_some() {
+                    guard_found().await?;
+                }
                 let Some(_typing) = self.typing_lock().await else {
                     return refuse("another program is typing into a pane; nothing was sent");
                 };
@@ -529,7 +627,8 @@ impl Host {
                     let Some(busy) = self.busy_guard(format!("restart of {agent}")) else {
                         return Err(Stop::Later);
                     };
-                    let plan = self.restart_plan(agent, pane, &mcp).await?;
+                    let mut plan = self.restart_plan(agent, pane, &mcp).await?;
+                    plan.args.extend(more);
                     self.restart_screen(pane, &plan.kind).await?;
                     // Before `/exit`, so a failed write leaves the agent as it is; claude reads
                     // the file only as it starts.
@@ -538,11 +637,8 @@ impl Host {
                     {
                         return refuse(format!("{e:#}"));
                     }
-                    // A line that stays the old one is no reason to refuse the restart.
-                    if let Some(file) = &plan.settings
-                        && let Err(e) = crate::lean::refresh_status_line(file)
-                    {
-                        eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
+                    if let Some(file) = &plan.settings {
+                        settings_afresh(file)?;
                     }
                     self.restart_exit(id, agent, pane, &plan).await?;
                     break (plan, busy);
@@ -562,7 +658,10 @@ impl Host {
         self.restart_move(id, Move::Start);
         self.restart_start(agent, pane, &plan).await?;
         self.restart_move(id, Move::Started);
-        self.restart_prove(agent, pane, &plan).await?;
+        let named = self.restart_prove(agent, pane, &plan).await?;
+        if let Some(run) = self.restarts.lock().unwrap().runs.get_mut(id) {
+            run.proof = Some(named);
+        }
         self.program_started(agent);
         self.record_restart(agent, pane).await;
         Ok(())
@@ -679,7 +778,7 @@ impl Host {
     }
 
     /// The program in the pane was started to resume the plan's session: the proof when herdr
-    /// names no session.
+    /// names no session. The one before it has left by then.
     async fn resumes(&self, pane: &str, plan: &Plan) -> bool {
         let procs = self.restart_procs(pane, &plan.kind).await;
         procs.is_ok_and(|p| {
@@ -690,26 +789,36 @@ impl Host {
 
     /// [`Self::pane_proof`], and the fleet still has the agent up, so no role, lead, task or keep
     /// was touched.
-    async fn restart_prove(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
-        self.pane_proof(agent, pane, plan).await?;
+    async fn restart_prove(&self, agent: &str, pane: &str, plan: &Plan) -> Result<Named, Stop> {
+        let named = self.pane_proof(agent, pane, plan).await?;
         if !self
             .view()
             .is_ok_and(|v| v.state.agents.contains_key(agent))
         {
             return Err(Stop::Fail("the fleet no longer has it up".into()));
         }
-        Ok(())
+        Ok(named)
     }
 
     /// The program is back in the pane, under the agent's name, in the same session, at its
-    /// prompt or working.
-    async fn pane_proof(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
+    /// prompt or working. Where herdr named the session before, its word is waited for. Of a program
+    /// that tells it only at the next turn (`Start::says_late`) the program's own arguments are the
+    /// proof after a while, with its empty prompt line on the screen.
+    async fn pane_proof(&self, agent: &str, pane: &str, plan: &Plan) -> Result<Named, Stop> {
         let deadline = tokio::time::Instant::now() + WAITS.proof;
+        let by_herdr = plan.herdr && !says_late(&plan.kind);
+        let mut shown: Option<tokio::time::Instant> = None;
         let name = short(agent);
-        loop {
+        let named = loop {
+            // Any other look than the one below begins the time anew.
+            let since = shown.take();
             let missing = match self.restart_agent(pane).await {
                 Ok(got) => {
                     let session = got["agent_session"]["value"].as_str();
+                    let named = match session {
+                        Some(_) => Named::Herdr,
+                        None => Named::Arguments,
+                    };
                     if session.is_some_and(|s| s != plan.session) {
                         return Err(Stop::Fail(format!(
                             "it came back in another session ({})",
@@ -722,19 +831,20 @@ impl Host {
                             eprintln!("agent-fleet host: restart: name {pane} {name}: {e:#}");
                         }
                         "under its name"
-                    } else if session.is_none() && (plan.herdr || !self.resumes(pane, plan).await) {
+                    } else if session.is_none() && (by_herdr || !self.resumes(pane, plan).await) {
                         "with a session herdr reports"
-                    } else if got["agent_status"] == "working" {
-                        break;
-                    } else {
-                        let screen = crate::stuck::screen_of(self, pane).await;
-                        let ready = screen.is_some_and(|s| {
-                            before_brief(&plan.kind) != BeforeBrief::InputBox
-                                || crate::program::screen::input_box_shows(&plan.kind, &s)
-                        });
-                        if resting(&got) && ready {
-                            break;
+                    } else if session.is_none() && plan.herdr {
+                        if resting(&got) && self.at_empty_prompt(pane, &plan.kind).await {
+                            let first = since.unwrap_or_else(tokio::time::Instant::now);
+                            if first.elapsed() >= WAITS.named {
+                                break named;
+                            }
+                            shown = Some(first);
                         }
+                        "with a session herdr reports, or at its prompt (a dialog?)"
+                    } else if self.at_prompt(pane, &plan.kind, &got).await {
+                        break named;
+                    } else {
                         "at its prompt (a dialog?)"
                     }
                 }
@@ -744,8 +854,49 @@ impl Host {
                 return Err(Stop::Fail(format!("it did not come back {missing}")));
             }
             tokio::time::sleep(WAITS.poll).await;
+        };
+        Ok(named)
+    }
+
+    /// Whether the program in `pane`, `got` by herdr's word, works, or rests with its input box on
+    /// the screen where its kind's start waits for one.
+    async fn at_prompt(&self, pane: &str, kind: &str, got: &Value) -> bool {
+        if got["agent_status"] == "working" {
+            return true;
         }
-        Ok(())
+        let screen = crate::stuck::screen_of(self, pane).await;
+        resting(got)
+            && screen.is_some_and(|s| {
+                before_brief(kind) != BeforeBrief::InputBox
+                    || crate::program::screen::input_box_shows(kind, &s)
+            })
+    }
+
+    /// The same of what is in `pane` now. A kind whose start waits for no input box is past
+    /// asking; a pane that cannot be read shows none.
+    pub(super) async fn prompt_shows(&self, pane: &str, kind: &str) -> bool {
+        before_brief(kind) != BeforeBrief::InputBox
+            || match self.restart_agent(pane).await {
+                Ok(got) => self.at_prompt(pane, kind, &got).await,
+                Err(_) => false,
+            }
+    }
+
+    /// The program's input line is on the screen with nothing in it, and no dialog is: read as
+    /// before `/exit`.
+    async fn at_empty_prompt(&self, pane: &str, kind: &str) -> bool {
+        let params = json!({ "target": pane, "source": "visible", "format": "ansi",
+            "strip_ansi": false });
+        let got = herdr_call(&self.cfg.mux, "agent.read", params).await;
+        let Some(ansi) = got
+            .ok()
+            .and_then(|v| v["read"]["text"].as_str().map(str::to_string))
+        else {
+            return false;
+        };
+        let plain = crate::program::screen::plain(&ansi);
+        crate::program::screen::typed(kind, &ansi) == Some(false)
+            && crate::program::screen::blocking_screen(Some(kind), &plain).is_none()
     }
 }
 
@@ -764,6 +915,22 @@ pub(super) fn procs_of(info: &Value, kind: &str) -> Vec<(Value, Vec<String>)> {
         .collect();
     procs.sort_by_key(|(p, _)| p["pid"] != info["foreground_process_group_id"]);
     procs
+}
+
+/// A process's variables, as `platform::environ` reads them.
+fn variables(environ: &[u8]) -> BTreeMap<String, String> {
+    let text = String::from_utf8_lossy(environ);
+    let pairs = text.split('\0').filter_map(|v| v.split_once('='));
+    pairs.map(|(k, v)| (k.into(), v.into())).collect()
+}
+
+/// What a program started where `env` is read from gets of `vars`, and none of this process's own.
+/// `None`: it could not be read. A Mac leaves a protected program's out and says nothing, so one
+/// with neither `HOME` nor `PATH` is no answer.
+fn told_by(env: &BTreeMap<String, String>, vars: &[&str]) -> Option<crate::program::start::Told> {
+    let read = ["HOME", "PATH"].iter().any(|v| env.contains_key(*v));
+    let told = vars.iter().map(|v| (v.to_string(), env.get(*v).cloned()));
+    read.then(|| told.collect())
 }
 
 /// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
@@ -897,6 +1064,8 @@ mod tests {
         /// `/exit` leaves the program there: with `dialog` it shows claude's exit dialog.
         stays: bool,
         dialog: bool,
+        /// herdr cannot read a screen.
+        unread: bool,
         start_fails: bool,
         /// This many starts answer `agent_name_taken`, listing `holder` as the panes.
         taken: u32,
@@ -909,6 +1078,14 @@ mod tests {
         /// herdr refuses `/exit`.
         exit_refused: bool,
         comes_back_as: Option<String>,
+        /// herdr names no session after a start.
+        unnamed: bool,
+        /// What a codex shows once it is started again.
+        shows: String,
+        /// herdr cannot tell a pane's processes once the program is started again.
+        no_info: bool,
+        /// What the program runs with after a start, when not what it was given.
+        runs_as: Option<Vec<String>>,
         start_ms: u64,
         prompts: Vec<String>,
         /// The lines typed into the pane's shell.
@@ -1010,6 +1187,12 @@ mod tests {
             if !self.running {
                 return "$ \n".into();
             }
+            if self.kind == "codex" {
+                return match self.starts.is_empty() {
+                    true => "› \n\n".into(),
+                    false => self.shows.clone(),
+                };
+            }
             let rule = "─".repeat(20);
             format!("{rule}\n❯ {}\n{rule}\n{}\n", self.typed, self.below)
         }
@@ -1039,12 +1222,16 @@ mod tests {
                     }
                     json!({ "agent": self.agent() })
                 }
+                "agent.read" if self.unread => return Err("pane_unreadable"),
                 "agent.read" => json!({ "read": { "text": self.screen() } }),
+                "pane.process_info" if self.no_info && !self.starts.is_empty() => {
+                    return Err("unknown_method");
+                }
                 "pane.process_info" => {
-                    let mut argv = vec!["claude".to_string()];
+                    let mut argv = vec![self.kind.clone()];
                     match self.starts.last() {
                         _ if p["pane_id"] != "w:1" => argv.extend(self.other_args.clone()),
-                        Some(s) => argv.extend(args_of(s)),
+                        Some(s) => argv.extend(self.runs_as.clone().unwrap_or_else(|| args_of(s))),
                         None => argv.extend(self.args.iter().cloned()),
                     }
                     let procs = match self.argv && self.running {
@@ -1103,6 +1290,9 @@ mod tests {
                     self.name = p["name"].as_str().unwrap().into();
                     if let Some(s) = &self.comes_back_as {
                         self.session = Some(s.clone());
+                    }
+                    if self.unnamed {
+                        self.session = None;
                     }
                     json!({})
                 }
@@ -1248,6 +1438,7 @@ mod tests {
             gets: 0,
             stays: false,
             dialog: false,
+            unread: false,
             start_fails: false,
             taken: 0,
             holder: vec!["w:1"],
@@ -1256,6 +1447,10 @@ mod tests {
             exit_unanswered: false,
             exit_refused: false,
             comes_back_as: None,
+            unnamed: false,
+            shows: "› \n\n".into(),
+            runs_as: None,
+            no_info: false,
             start_ms: 0,
             prompts: Vec::new(),
             lines: Vec::new(),
@@ -1428,6 +1623,7 @@ mod tests {
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         };
         let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
         answered.re = Some(id);
@@ -1613,7 +1809,12 @@ mod tests {
         let state = f.host.view().unwrap().state.clone();
         let mut cannot = Default::default();
         f.host.comeback_unreturned(&state, &mut cannot).await;
-        assert!(cannot[UNNAMED].contains(why), "{cannot:?}");
+        assert!(cannot[UNNAMED].ends_with(why), "{cannot:?}");
+        // It does not end by itself, so nobody is told to wait for the host.
+        assert!(
+            why.contains("By hand") && !why.contains("by itself"),
+            "{why}"
+        );
         // The same asked of a start itself, as of one that runs bare.
         let got = f.host.start_recorded(&record, "w:1", || true).await;
         assert!(
@@ -1808,6 +2009,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_return_waits_for_the_guard_and_then_starts_the_agent() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        let away = crate::tmpdir::base().unwrap().join("no-guard");
+        std::fs::create_dir_all(&away).unwrap();
+        step(&f).await;
+        let e = on_list(&f)["agents"][AGENT].clone();
+        assert_eq!(e["state"]["name"], "held", "{e}");
+        let why = e["state"]["why"].as_str().unwrap();
+        assert!(why.contains("the fleet's guard is not at"), "{why}");
+        {
+            let fake = f.fake.lock().unwrap();
+            assert!(fake.starts.is_empty() && fake.lines.is_empty());
+        }
+        std::fs::remove_dir(&away).unwrap();
+        // The guard is there, and its entry cannot be written.
+        let crate::starts::Read::Found(r) = crate::starts::read(&f.host.cfg.data_dir, AGENT) else {
+            panic!("a record");
+        };
+        let args = r.args.unwrap();
+        let file = args.iter().skip_while(|a| *a != "--settings").nth(1);
+        let tmp = Path::new(file.unwrap()).with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let later = chrono::Utc::now() + chrono::Duration::minutes(10);
+        f.host.comeback_due(later).await;
+        f.host.comeback_step(roomy, later).await;
+        let e = on_list(&f)["agents"][AGENT].clone();
+        let why = e["state"]["why"].as_str().unwrap();
+        assert!(why.contains("the guard's entry"), "{e}");
+        assert!(f.fake.lock().unwrap().starts.is_empty());
+        std::fs::remove_dir(&tmp).unwrap();
+        let later = later + chrono::Duration::minutes(10);
+        f.host.comeback_due(later).await;
+        f.host.comeback_step(roomy, later).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", on_list(&f));
+    }
+
+    #[tokio::test]
     async fn with_the_switch_off_or_no_room_nothing_is_started() {
         let (f, _repo, _) = listed(|f| f.returns = false, json!({})).await;
         step(&f).await;
@@ -1836,6 +2074,230 @@ mod tests {
         };
         f.host.comeback_step(low, chrono::Utc::now()).await;
         assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
+    }
+
+    const OTHER: &str = "agent:h/s/other";
+
+    /// `AGENT` is wanted, the last start ended `last` seconds before `now`, and those of `OTHER`
+    /// began `starts` seconds before. `other`: the state of `OTHER`, started by this return.
+    fn after_starts(
+        f: &Fx,
+        now: chrono::DateTime<chrono::Utc>,
+        last: i64,
+        starts: &[i64],
+        other: Option<Value>,
+    ) {
+        let ago = |s: i64| now - chrono::Duration::seconds(s);
+        let mut list = on_list(f);
+        list["at"] = json!(ago(600));
+        list["last_start"] = json!(ago(last));
+        let starts = starts
+            .iter()
+            .map(|s| json!({ "agent": OTHER, "at": ago(*s) }));
+        list["starts"] = starts.collect();
+        if let Some(state) = other {
+            let mut e = list["agents"][AGENT].clone();
+            e["state"] = state;
+            e["typed"] = true.into();
+            e["gave"] = true.into();
+            e["pane"] = "w:9".into();
+            list["agents"][OTHER] = e;
+        }
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_return_starts_quickly_while_there_is_room_and_no_start_fails() {
+        let gone = || Some(json!({ "name": "back" }));
+        let given_up = || Some(json!({ "name": "given_up", "why": "a dialog?" }));
+        // Free memory of 64 GiB, the last start so many seconds ago, and how it went.
+        for (free, last, other, started) in [
+            (64, 2, None, 0),
+            (64, 4, None, 1),
+            (20, 4, None, 0),
+            (20, 59, None, 0),
+            (20, 61, None, 1),
+            // Given up, or its program gone from its pane again.
+            (64, 4, given_up(), 0),
+            (64, 21, given_up(), 1),
+            (64, 4, gone(), 0),
+            (64, 21, gone(), 1),
+        ] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let now = chrono::Utc::now();
+            let braked = other.is_some();
+            after_starts(&f, now, last, &[last + 5], other);
+            let measure = || crate::heavy::Measure {
+                memory_free: Some(free << 30),
+                ..roomy()
+            };
+            f.host.comeback_step(measure, now).await;
+            let list = on_list(&f);
+            let of = format!("{free} GiB, {last} s: {list}");
+            assert_eq!(f.fake.lock().unwrap().starts.len(), started, "{of}");
+            assert_eq!(list["braked"].is_string(), braked, "{of}");
+            let noted = list["starts"].as_array().unwrap();
+            let noted = noted.iter().filter(|s| s["agent"] == AGENT).count();
+            assert_eq!(noted, started, "{of}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_that_came_to_nothing_slows_the_return_for_a_while() {
+        // How long ago it began, whether the three begun since typed their line, and the starts.
+        for (began, typed, started) in [(40, true, 0), (70, true, 1), (70, false, 0)] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let now = chrono::Utc::now();
+            after_starts(&f, now, 4, &[began], Some(json!({ "name": "back" })));
+            let mut list = on_list(&f);
+            for s in [30, 20, 10] {
+                let (agent, at) = (format!("agent:h/s/{s}"), now - chrono::Duration::seconds(s));
+                let start = json!({ "agent": agent, "at": at });
+                list["starts"].as_array_mut().unwrap().push(start);
+                let mut e = list["agents"][OTHER].clone();
+                e["typed"] = typed.into();
+                e["state"] = match typed {
+                    true => json!({ "name": "starting" }),
+                    false => json!({ "name": "held", "why": "its shell" }),
+                };
+                list["agents"][&agent] = e;
+            }
+            let file = f.host.cfg.data_dir.join("return.json");
+            std::fs::write(file, list.to_string()).unwrap();
+            f.host.comeback_step(roomy, now).await;
+            let list = on_list(&f);
+            let made = f.fake.lock().unwrap().starts.len();
+            let of = format!("begun {began} s before, typed {typed}: {list}");
+            assert_eq!(made, started, "{of}");
+            assert_eq!(list["braked"].is_string(), started == 0, "{of}");
+        }
+    }
+
+    /// Half of the memory is free as the machine reads, and not with the fresh starts counted.
+    #[tokio::test]
+    async fn the_gap_is_by_the_memory_as_it_reads() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        let now = chrono::Utc::now();
+        after_starts(&f, now, 4, &[39, 29, 19, 9], None);
+        let measure = || crate::heavy::Measure {
+            memory_free: Some(33 << 30),
+            ..roomy()
+        };
+        f.host.comeback_step(measure, now).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", on_list(&f));
+    }
+
+    #[tokio::test]
+    async fn one_started_and_stopped_on_its_account_slows_the_return() {
+        use crate::event::{AgentStuck, StuckCause};
+        let hour = chrono::Duration::hours(1);
+        for (cause, until, old, started) in [
+            (StuckCause::Account, None, false, 0),
+            (StuckCause::Quota, Some(hour), false, 0),
+            (StuckCause::RateLimit, Some(hour), false, 0),
+            // Over, from before this return, or another stop.
+            (StuckCause::RateLimit, Some(-hour), false, 1),
+            (StuckCause::Account, None, true, 1),
+            (StuckCause::Question, None, false, 1),
+        ] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            comes_up(&f, OTHER, "w:9");
+            let now = chrono::Utc::now();
+            let stuck = AgentStuck {
+                agent: OTHER.into(),
+                cause: Some(cause),
+                detail: "said".into(),
+                until: until.map(|d| now + d),
+                session: None,
+            };
+            by_host(&f, Known::AgentStuck(stuck));
+            after_starts(&f, now, 4, &[], Some(json!({ "name": "back" })));
+            if old {
+                let mut list = on_list(&f);
+                list["at"] = json!(now + chrono::Duration::seconds(30));
+                let file = f.host.cfg.data_dir.join("return.json");
+                std::fs::write(file, list.to_string()).unwrap();
+            }
+            f.host.comeback_step(roomy, now).await;
+            let list = on_list(&f);
+            let of = format!("{cause:?}, until {until:?}, old {old}: {list}");
+            assert_eq!(f.fake.lock().unwrap().starts.len(), started, "{of}");
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_of_the_last_minute_count_in_memory_and_load() {
+        let floor = crate::state::Limits::default().min_memory_free;
+        let little = crate::heavy::Measure {
+            memory_free: Some(floor + (3 << 30)),
+            ..roomy()
+        };
+        let loaded = crate::heavy::Measure {
+            load_per_core: 0.3,
+            ..roomy()
+        };
+        let small = crate::heavy::Measure {
+            cores: 1,
+            ..roomy()
+        };
+        let cases = [
+            (little, vec![5, 15, 25, 35], "memory"),
+            (little, vec![65, 75, 85, 95], ""),
+            (loaded, vec![5, 15, 25, 35], "load"),
+            (loaded, vec![65, 75, 85, 95], ""),
+            // The next one itself is not counted: one core would never get one.
+            (small, vec![], ""),
+        ];
+        for (measure, starts, short) in cases {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let file = f.host.cfg.config_dir.as_ref().unwrap().join("fleet.toml");
+            let text = "[comeback]\nstart = true\n[heavy]\nmax_load_per_core = 0.5\n";
+            std::fs::write(file, text).unwrap();
+            let now = chrono::Utc::now();
+            after_starts(&f, now, 61, &starts, None);
+            f.host.comeback_step(|| measure, now).await;
+            let why = on_list(&f)["waiting"]["why"].clone();
+            let made = f.fake.lock().unwrap().starts.len();
+            assert_eq!(made, usize::from(short.is_empty()), "{starts:?}: {why}");
+            if !short.is_empty() {
+                let why = why.as_str().unwrap();
+                assert!(why.starts_with(short), "{why}");
+                assert!(why.ends_with("4 just started counted in"), "{why}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_heavy_section_with_no_load_ceiling_holds_no_return() {
+        let busy = || crate::heavy::Measure {
+            load_per_core: 1.0,
+            ..roomy()
+        };
+        let full = || crate::heavy::Measure {
+            memory_free: Some(1 << 20),
+            ..roomy()
+        };
+        let set = |f: &Fx, heavy: &str| {
+            let file = f.host.cfg.config_dir.as_ref().unwrap().join("fleet.toml");
+            let text = format!("[comeback]\nstart = true\n[heavy]\n{heavy}\n");
+            std::fs::write(file, text).unwrap();
+        };
+        let waits = |f: &Fx| on_list(f)["waiting"]["why"].to_string();
+
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        set(&f, "min_battery_percent = 5");
+        f.host.comeback_step(full, chrono::Utc::now()).await;
+        assert!(waits(&f).contains("memory"), "{}", waits(&f));
+        assert!(f.fake.lock().unwrap().starts.is_empty());
+        f.host.comeback_step(busy, chrono::Utc::now()).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", waits(&f));
+
+        // A ceiling that is set holds it as before.
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        set(&f, "max_load_per_core = 0.5");
+        f.host.comeback_step(busy, chrono::Utc::now()).await;
+        assert!(waits(&f).contains("load"), "{}", waits(&f));
+        assert!(f.fake.lock().unwrap().starts.is_empty());
     }
 
     #[tokio::test]
@@ -1907,8 +2369,14 @@ mod tests {
         assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", held(&f));
     }
 
-    #[tokio::test]
-    async fn an_agent_that_is_back_gets_its_work_and_is_told_once() {
+    /// `AGENT` back after a crash that took its task, with `blockers` held: the log of the hub
+    /// once the return has given back what it held, and the id of the first `task.assigned`.
+    /// `unread`: a tell of that sender and kind to it, sent before and rung so many times. A
+    /// `TICK` is the coordinator's, so `AGENT` is the coordinator then.
+    async fn given_back(
+        blockers: Value,
+        unread: Option<(ActorKind, &str, &str, u32)>,
+    ) -> (Value, Vec<crate::event::Event>, String) {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1916,20 +2384,22 @@ mod tests {
         let app = crate::hub::router(crate::hub::Hub::new(store).unwrap(), "t".into());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let task = "task:r/1";
         let entry = json!({ "state": { "name": "back" }, "typed": true,
-            "holds": { "tasks": [task], "blockers": {
-                "gone": { "task": task, "what": "the build machine" } } } });
+            "holds": { "tasks": [TASK], "blockers": blockers } });
         let (f, _repo, _) = listed(|f| f.hub = Some(base), entry).await;
         // In both, as the sync would: the hub orders it, the host folds it.
-        let put = async |body: Value| {
-            let by = Actor {
-                kind: ActorKind::Host,
-                id: "host:h".into(),
-            };
+        let put = async |kind: ActorKind, id: &str, body: Value, re: Option<String>| {
             let body: Known = serde_json::from_value(body).unwrap();
-            let mut e = Envelope::new(by, "p", body);
-            e.task = e.body.type_name().starts_with("task.").then(|| task.into());
+            let mut e = Envelope::new(
+                Actor {
+                    kind,
+                    id: id.into(),
+                },
+                "p",
+                body,
+            );
+            e.re = re;
+            e.task = e.body.type_name().starts_with("task.").then(|| TASK.into());
             if e.body.type_name() == "task.assigned" {
                 f.host.client.write_exclusive(&e).await.unwrap();
             } else {
@@ -1940,32 +2410,87 @@ mod tests {
             f.append(event);
             id
         };
+        let by_host = async |body: Value| put(ActorKind::Host, "host:h", body, None).await;
         let up = json!({ "type": "agent.up", "data": {
             "agent": AGENT, "host": "h", "kind": "claude", "pane": "w:1", "state": "idle" } });
-        put(up.clone()).await;
-        put(json!({ "type": "task.created", "data": { "title": "t" } })).await;
+        by_host(up.clone()).await;
+        by_host(json!({ "type": "task.created", "data": { "title": "t" } })).await;
         let given = json!({ "type": "task.assigned", "data": { "agent": AGENT } });
-        let first = put(given).await;
+        let first = by_host(given).await;
         let down = json!({ "type": "agent.down", "data": {
             "agent": AGENT, "reason": "gone from herdr" } });
-        put(down).await;
-        put(up).await;
-        let settled = |f: &Fx| on_list(f)["agents"][AGENT]["settled"].clone();
-
-        step(&f).await;
-        step(&f).await;
-        assert_eq!(on_list(&f)["agents"][AGENT]["gave"], true);
-        assert_eq!(settled(&f), json!([task, "gone"]));
+        by_host(down).await;
+        by_host(up).await;
+        if let Some((by, id, kind, rings)) = unread {
+            if kind == "TICK" {
+                let role = json!({ "type": "agent.role", "data": {
+                    "agent": AGENT, "level": "root-coordinator" } });
+                by_host(role).await;
+            }
+            let tell = json!({ "type": "msg.sent", "data": {
+                "to": AGENT, "kind": kind, "ref": "x", "text": "before" } });
+            let sent = put(by, id, tell, None).await;
+            for n in 1..=rings {
+                let rung = json!({ "type": "msg.delivered", "data": {
+                    "to": AGENT, "observed": "working", "attempts": n, "ack": true } });
+                put(ActorKind::Host, "host:h", rung, Some(sent.clone())).await;
+            }
+            let state = f.host.view().unwrap().state.clone();
+            let unread = state.unread().get(&sent).map(|u| u.rings);
+            assert_eq!(unread, (rings > 0).then_some(rings));
+        }
+        for _ in 0..3 {
+            step(&f).await;
+        }
         let log = f.host.client.events_after(None).await.unwrap();
-        let is =
-            |e: &crate::event::Event, kind: &str| serde_json::to_value(e).unwrap()["type"] == kind;
-        let count = |kind: &str| log.iter().filter(|e| is(e, kind)).count();
-        assert_eq!(count("task.assigned"), 2);
-        assert_eq!(count("blocker.raised"), 1);
-        let again = log.iter().rfind(|e| is(e, "task.assigned"));
-        assert_eq!(again.unwrap().re.as_deref(), Some(first.as_str()));
+        (on_list(&f)["agents"][AGENT].clone(), log, first)
+    }
+
+    const TASK: &str = "task:r/1";
+
+    /// The events of `log` of that type, as JSON.
+    fn of_type(log: &[crate::event::Event], kind: &str) -> Vec<Value> {
+        let all = log.iter().map(|e| serde_json::to_value(e).unwrap());
+        all.filter(|e| e["type"] == kind).collect()
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_is_back_gets_its_work_and_is_told_once() {
+        let gone = json!({ "gone": { "task": TASK, "what": "the build machine" } });
+        let (entry, log, first) = given_back(gone, None).await;
+        assert_eq!(entry["gave"], true);
+        assert_eq!(entry["settled"], json!([TASK, "gone"]));
+        let assigned = of_type(&log, "task.assigned");
+        assert_eq!(assigned.len(), 2);
+        assert_eq!(assigned[1]["re"], json!(first));
+        assert_eq!(of_type(&log, "blocker.raised").len(), 1);
         // A blocker waits on it, so it stands quietly.
-        assert_eq!(count("msg.sent"), 0);
+        assert!(of_type(&log, "msg.sent").is_empty());
+    }
+
+    /// #2548: a host's `INFO` never rings, so the agent stood idle with its open task. What else
+    /// it has unread gives it a turn late or never, and says nothing of the crash.
+    #[tokio::test]
+    async fn an_agent_that_is_back_with_open_work_gets_one_turn_whatever_is_unread() {
+        let lead = (ActorKind::Agent, "agent:h/s/lead");
+        let host = (ActorKind::Host, "host:h");
+        for unread in [
+            None,
+            Some((lead.0, lead.1, "ASK", 0)),
+            // Rung again only 20 minutes after the third.
+            Some((lead.0, lead.1, "ASK", 3)),
+            Some((host.0, host.1, "INFO", 0)),
+            // The coordinator's, which waits for its digest.
+            Some((host.0, host.1, "TICK", 0)),
+        ] {
+            let (_, log, _) = given_back(json!({}), unread).await;
+            let sent = of_type(&log, "msg.sent");
+            let kind = |e: &&Value| e["data"]["kind"] == "BACK";
+            let back: Vec<_> = sent.iter().filter(kind).collect();
+            assert_eq!(back.len(), 1, "{unread:?}: {sent:?}");
+            let text = back[0]["data"]["text"].as_str().unwrap();
+            assert!(text.contains(TASK), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -2025,6 +2550,323 @@ mod tests {
         assert_eq!(cards(&f), 0);
     }
 
+    /// Its program runs in its pane, and its start was given up as it never came to its prompt.
+    async fn at_a_dialog() -> (Fx, tempfile::TempDir) {
+        let (f, repo, _) = listed(|_| {}, json!({})).await;
+        step(&f).await;
+        give_up(&f);
+        f.fake.lock().unwrap().dialog = true;
+        (f, repo)
+    }
+
+    fn give_up(f: &Fx) {
+        let mut list = on_list(f);
+        let why = "it did not come back at its prompt (a dialog?)";
+        list["agents"][AGENT]["state"] = json!({ "name": "given_up", "why": why });
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_given_up_at_a_dialog_is_back_once_its_prompt_or_a_turn_is_seen() {
+        let (f, _repo) = at_a_dialog().await;
+        let mut looked = Default::default();
+        let look = async || {
+            f.host.comeback_due(chrono::Utc::now()).await;
+            let name = on_list(&f)["agents"][AGENT]["state"]["name"].clone();
+            // The next listing makes the one of the other.
+            match name == "unlisted" {
+                true => "back".into(),
+                false => name,
+            }
+        };
+        for unread in [false, true] {
+            f.fake.lock().unwrap().unread = unread;
+            for _ in 0..2 {
+                assert_eq!(look().await, "given_up", "unread {unread}");
+                passes(&f, &mut looked, 1).await;
+            }
+        }
+        // Nobody is up to hear of it here: one card, with the place and nothing of the screen.
+        let said: Vec<_> = (f.events().into_iter())
+            .filter_map(|k| match k {
+                Known::AskRaised(a) => a.context,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("at its prompt (a dialog?), in pane w:1"));
+        assert!(!said[0].contains("Background work"), "{said:?}");
+
+        // Its prompt is there, and cannot be read: that proves nothing.
+        f.fake.lock().unwrap().dialog = false;
+        assert_eq!(look().await, "given_up");
+        f.fake.lock().unwrap().unread = false;
+        assert_eq!(look().await, "back");
+
+        give_up(&f);
+        {
+            let mut fake = f.fake.lock().unwrap();
+            fake.dialog = true;
+            fake.status = "working".into();
+        }
+        assert_eq!(look().await, "back");
+    }
+
+    #[tokio::test]
+    async fn a_kind_whose_start_waits_for_no_input_box_is_not_asked_for_one() {
+        let (f, _repo) = at_a_dialog().await;
+        for (kind, shows) in [("claude", false), ("codex", true), ("devin", true)] {
+            assert_eq!(f.host.prompt_shows("w:1", kind).await, shows, "{kind}");
+        }
+    }
+
+    const ROOT: &str = "agent:h/s/coordinator";
+
+    fn by_host(f: &Fx, body: Known) -> String {
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let event = Envelope::new(by, "p", body).into_event();
+        let id = event.id.clone();
+        f.append(event);
+        id
+    }
+
+    /// `AGENT` leads under the coordinator `ROOT`, which is up only after `root_up`.
+    fn under_a_coordinator(f: &Fx) {
+        use crate::event::{AgentRole, Level};
+        for (agent, level, lead) in [
+            (ROOT, Level::RootCoordinator, None),
+            (AGENT, Level::DomainLead, Some(ROOT.to_string())),
+        ] {
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead,
+                domain: None,
+            });
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: agent.into(),
+            };
+            f.append(Envelope::new(actor, "p", role).into_event());
+        }
+    }
+
+    fn root_up(f: &Fx) {
+        comes_up(f, ROOT, "w:2");
+    }
+
+    fn comes_up(f: &Fx, agent: &str, pane: &str) {
+        let up = AgentUp {
+            agent: agent.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some(pane.into()),
+        };
+        by_host(f, Known::AgentUp(up));
+    }
+
+    /// The card that no coordinator is up (#3163) holds back a coordinator's line alone.
+    #[tokio::test]
+    async fn the_card_that_no_coordinator_is_up_hides_no_other_agent() {
+        let (f, _repo) = at_a_dialog().await;
+        under_a_coordinator(&f);
+        let none_up = json!({ "question": "No coordinator runs", "options": [],
+            "cause": "comeback:coordinator@h" });
+        let none_up = by_host(
+            &f,
+            Known::AskRaised(serde_json::from_value(none_up).unwrap()),
+        );
+        let named = async || {
+            passes(&f, &mut Default::default(), 1).await;
+            let view = f.host.view().unwrap();
+            let open = view
+                .state
+                .asks
+                .values()
+                .filter_map(|a| a.open()?.context.clone());
+            let open: Vec<String> = open.collect();
+            assert_eq!(open.len(), 1, "{open:?}");
+            [ROOT, AGENT].map(|a| open[0].contains(&format!("{a}: ")))
+        };
+        // It is gone: that is the other card's.
+        let mut list = on_list(&f);
+        list["agents"][ROOT] = list["agents"][AGENT].clone();
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+        assert_eq!(named().await, [false, true]);
+        // Its program is there, at a dialog: its line comes once the other card is gone.
+        root_up(&f);
+        assert_eq!(named().await, [false, true]);
+        let over = json!({ "reason": "a coordinator is up" });
+        let over = Known::AskWithdrawn(serde_json::from_value(over).unwrap());
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        f.append(Envelope::new(by, "p", over).re(&none_up).into_event());
+        assert_eq!(named().await, [true, true]);
+    }
+
+    /// Exactly one that is up hears of one that is stuck, or the one card of the crash names it.
+    #[tokio::test]
+    async fn of_one_given_up_somebody_up_hears_or_the_card_names_it() {
+        let (f, _repo) = at_a_dialog().await;
+        under_a_coordinator(&f);
+        root_up(&f);
+        let entry = on_list(&f)["agents"][AGENT].clone();
+        let mut looked = Default::default();
+        // Who is stuck, whom the open card names, how many were told of `AGENT` by then, and how
+        // many cards were ever raised.
+        for (stuck, card, told, raised) in [
+            // Only the coordinator, with its lead up: a person's, and nobody is told.
+            (&[ROOT][..], Some(&[ROOT][..]), 0, 1),
+            // The lead too, later: the card is made anew with both.
+            (&[ROOT, AGENT], Some(&[ROOT, AGENT]), 0, 2),
+            // The coordinator is back: no card, and it hears of its lead.
+            (&[AGENT], None, 1, 2),
+            (&[], None, 1, 2),
+            // Both at once.
+            (&[ROOT, AGENT], Some(&[ROOT, AGENT]), 1, 3),
+            (&[], None, 1, 3),
+        ] {
+            let mut list = on_list(&f);
+            for agent in [ROOT, AGENT] {
+                let mut e = entry.clone();
+                if !stuck.contains(&agent) {
+                    e["state"] = json!({ "name": "back" });
+                }
+                list["agents"][agent] = e;
+            }
+            let file = f.host.cfg.data_dir.join("return.json");
+            std::fs::write(file, list.to_string()).unwrap();
+            // One pass does it, and the next on the same list changes nothing.
+            for _ in 0..2 {
+                passes(&f, &mut looked, 1).await;
+                let view = f.host.view().unwrap();
+                let open: Vec<String> = (view.state.asks.values())
+                    .filter_map(|a| a.open()?.context.clone())
+                    .collect();
+                assert_eq!(
+                    open.len(),
+                    usize::from(card.is_some()),
+                    "{stuck:?}: {open:?}"
+                );
+                for agent in [ROOT, AGENT] {
+                    let on = open.iter().any(|c| c.contains(&format!("{agent}: ")));
+                    let wanted = card.is_some_and(|c| c.contains(&agent));
+                    assert_eq!(on, wanted, "{stuck:?}: {open:?}");
+                }
+                let tells = f.told("BLOCKED");
+                assert_eq!(tells.len(), told, "{stuck:?}: {tells:?}");
+                let right = |m: &MsgSent| m.to == ROOT && m.text.contains("in pane w:1");
+                assert!(tells.iter().all(right), "{tells:?}");
+                let cards = f
+                    .events()
+                    .into_iter()
+                    .filter(|k| matches!(k, Known::AskRaised(_)));
+                assert_eq!(cards.count(), raised, "{stuck:?}");
+            }
+        }
+    }
+
+    /// The list as made `min` minutes ago, with `agent` alone on it, held or waiting for room.
+    fn waits_since(f: &Fx, agent: &str, held: bool, min: i64) {
+        let at = chrono::Utc::now() - chrono::Duration::minutes(min);
+        let mut list = on_list(f);
+        let mut e = (list["agents"].as_object().unwrap().values().next().unwrap()).clone();
+        e["state"] = match held {
+            true => json!({ "name": "held", "why": "it may run already" }),
+            false => json!({ "name": "wanted" }),
+        };
+        list["at"] = json!(at);
+        list["waiting"] = match held {
+            true => Value::Null,
+            false => json!({ "since": at, "why": "memory" }),
+        };
+        list["agents"] = json!({ agent: e });
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn of_one_held_one_that_is_up_hears_early_and_the_person_later() {
+        // Who waits and for what, whether one is up to hear, and after how many minutes what was
+        // said: how many tells, and how many cards, each after two passes.
+        for (agent, held, up, said) in [
+            (AGENT, true, true, [(3, 0, 0), (5, 1, 0), (16, 1, 0)]),
+            (AGENT, true, false, [(3, 0, 0), (5, 0, 0), (16, 0, 1)]),
+            (AGENT, false, true, [(3, 0, 0), (5, 0, 0), (16, 1, 0)]),
+            (ROOT, true, true, [(3, 0, 0), (5, 0, 0), (16, 1, 0)]),
+        ] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            under_a_coordinator(&f);
+            if up {
+                match agent == ROOT {
+                    true => comes_up(&f, AGENT, "w:1"),
+                    false => root_up(&f),
+                }
+            }
+            let mut looked = Default::default();
+            for (min, tells, cards) in said {
+                waits_since(&f, agent, held, min);
+                passes(&f, &mut looked, 2).await;
+                let told = f.told("BLOCKED");
+                let of = format!("{agent}, held {held}, up {up}, {min} min: {told:?}");
+                assert_eq!(told.len(), tells, "{of}");
+                let raised = f.events().into_iter();
+                let raised = raised.filter(|k| matches!(k, Known::AskRaised(_)));
+                assert_eq!(raised.count(), cards, "{of}");
+            }
+        }
+    }
+
+    /// Held, started once the hold ended, and given up at a dialog: the second is news.
+    #[tokio::test]
+    async fn who_heard_of_one_held_hears_once_more_when_its_start_is_given_up() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        under_a_coordinator(&f);
+        root_up(&f);
+        // Every pass is a host just started, which knows only what is on the disk.
+        let told = async || {
+            passes(&f, &mut Default::default(), 1).await;
+            f.told("BLOCKED")
+        };
+        for min in [5, 6, 16] {
+            waits_since(&f, AGENT, true, min);
+            let told = told().await;
+            assert_eq!(told.len(), 1);
+        }
+        let mut list = on_list(&f);
+        list["agents"][AGENT]["state"] = json!({ "name": "given_up", "why": "a dialog?" });
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+        for _ in 0..3 {
+            let told = told().await;
+            assert_eq!(told.len(), 2, "{told:?}");
+            assert!(told[1].text.contains("a dialog?"), "{told:?}");
+        }
+        // An older host reads the same list of names, and finds the agent's own there.
+        let names = std::fs::read(f.host.cfg.data_dir.join("starts-told.json")).unwrap();
+        let names: Vec<String> = serde_json::from_slice(&names).unwrap();
+        assert!(names.iter().any(|n| n == AGENT), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn one_that_comes_up_later_still_hears_once_of_one_held() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        under_a_coordinator(&f);
+        let mut looked = Default::default();
+        waits_since(&f, AGENT, true, 5);
+        passes(&f, &mut looked, 1).await;
+        assert!(f.told("BLOCKED").is_empty());
+        root_up(&f);
+        passes(&f, &mut looked, 2).await;
+        let told = f.told("BLOCKED");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].to, ROOT);
+    }
+
     #[tokio::test]
     async fn a_start_lost_with_the_host_is_typed_again_only_if_its_line_never_was() {
         let before = chrono::Utc::now() - chrono::Duration::hours(1);
@@ -2051,13 +2893,14 @@ mod tests {
         child.wait().unwrap();
         let e = on_list(&f)["agents"][AGENT].clone();
         assert_eq!(e["state"]["name"], "held", "{e}");
-        assert!(
-            e["state"]["why"]
-                .as_str()
-                .unwrap()
-                .contains("may run already"),
-            "{e}"
-        );
+        let why = e["state"]["why"].as_str().unwrap();
+        for part in [
+            "may run already: look at it, do not end it",
+            "starts the agent once that process has ended",
+            "do not start it anew or hand its task on before",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
         // Nothing typed, so the one try of this crash is not used.
         assert!(e["typed"] != true);
         assert!(f.fake.lock().unwrap().starts.is_empty());
@@ -2310,6 +3153,7 @@ mod tests {
             pane: "w:1".into(),
             phase: Phase::AtShell,
             recover: String::new(),
+            proof: None,
             right: true,
         };
         f.host
@@ -2447,6 +3291,7 @@ mod tests {
                 pane: "w:1".into(),
                 phase: Phase::Waiting,
                 recover: String::new(),
+                proof: None,
                 right: true,
             };
             f.host.restarts.lock().unwrap().runs.insert(id, run);
@@ -2773,6 +3618,7 @@ mod tests {
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         };
         let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
         answered.re = Some(id);
@@ -2935,7 +3781,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_restart_is_a_start_and_is_recorded() {
-        let f = fx(|f| f.args = settings_args()).await;
+        let args = settings_args();
+        let file = Path::new(&args[3]);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "{}").unwrap();
+        let f = fx(|f| f.args = args.clone()).await;
         let data = f.host.cfg.data_dir.clone();
         let old = crate::starts::Record {
             agent: AGENT.into(),
@@ -2988,6 +3838,80 @@ mod tests {
         let view = f.host.view().unwrap();
         assert_eq!(view.state.agents.get(AGENT).unwrap().session, session);
         assert!(!f.host.restart_holds("w:1"));
+    }
+
+    /// The codex it runs as may be another version by now, which would skip the guard: it is
+    /// asked before `/exit`. One from before the guard has none to ask about.
+    #[tokio::test]
+    async fn a_codex_that_would_skip_its_guard_is_not_restarted() {
+        let guard = crate::program::codex_guard_args();
+        let none = json!({ "id": 2, "result": { "data": [] } });
+        for (args, said, done) in [
+            (guard.clone(), None, true),
+            (
+                guard
+                    .iter()
+                    .cloned()
+                    .chain(["--no-daemon".into()])
+                    .collect(),
+                None,
+                true,
+            ),
+            (guard, Some(none.clone()), false),
+            (
+                vec!["--model".to_string(), "x".to_string()],
+                Some(none),
+                true,
+            ),
+        ] {
+            crate::program::codex_stand_in(said);
+            let f = fx(|f| {
+                f.kind = "codex".into();
+                f.args = args.clone();
+            })
+            .await;
+            let r = f.restart().await;
+            let fake = f.fake.lock().unwrap();
+            if done {
+                assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+                // One from before the switch gets it now; one with no guard stays as it was.
+                let started = args_of(&fake.starts[0])[2..].to_vec();
+                let mut want = args.clone();
+                if args.len() == 4 {
+                    want.push("--no-daemon".into());
+                }
+                assert_eq!(started, want);
+            } else {
+                assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+                assert!(
+                    r.text.contains("does not run the fleet's guard"),
+                    "{}",
+                    r.text
+                );
+                assert!(fake.prompts.is_empty() && fake.starts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_environment_that_is_empty_was_not_read() {
+        let vars = ["CODEX_HOME", "HOME"];
+        for none in [&b""[..], b"\0\0", b"CODEX_HOME=/x\0"] {
+            assert_eq!(told_by(&variables(none), &vars), None);
+        }
+        let told = told_by(&variables(b"HOME=/h\0PATH=/a\0"), &vars).unwrap();
+        assert_eq!(told["HOME"].as_deref(), Some("/h"));
+        assert_eq!(
+            told["CODEX_HOME"], None,
+            "taken out, not left to the host's own"
+        );
+    }
+
+    #[test]
+    fn a_process_s_variables_are_read_whole() {
+        let got = variables(b"PATH=/a:/b\0CODEX_HOME=/x=y\0odd\0");
+        let want = [("PATH", "/a:/b"), ("CODEX_HOME", "/x=y")];
+        assert_eq!(got, want.map(|(k, v)| (k.into(), v.into())).into());
     }
 
     /// #1271: a lean claude runs without herdr's session hook, so herdr never names its session;
@@ -3053,7 +3977,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restart_reads_the_operators_status_line_afresh() {
+    async fn a_restart_writes_the_status_line_and_the_guard_afresh() {
         let home = crate::tmpdir::base().unwrap();
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         std::fs::write(
@@ -3069,6 +3993,7 @@ mod tests {
             "statusLine": { "type": "command", "command": "old" },
             "claudeMdExcludes": [home.join(".claude/CLAUDE.md"), home.join("CLAUDE.md")],
             "env": { "K": "v" },
+            "hooks": crate::lean::hooks("agent-fleet"),
         });
         std::fs::write(&file, had.to_string()).unwrap();
         let args = vec!["--settings".to_string(), file.to_string_lossy().into()];
@@ -3083,7 +4008,35 @@ mod tests {
                 .ends_with("--line -- /bin/sh -c new-line"),
             "{got}"
         );
-        assert_eq!(got["env"], had["env"], "only the status line");
+        assert_eq!(got["env"], had["env"], "only these two");
+        let entry = &got["hooks"]["PreToolUse"][0];
+        let named = crate::lean::guard::named_in(&got).unwrap();
+        assert_eq!(*entry, crate::lean::guard::entry(&named));
+        assert_eq!(got["hooks"]["Stop"], had["hooks"]["Stop"]);
+
+        // Nor when the file cannot be written.
+        let before = std::fs::read(&file).unwrap();
+        let tmp = file.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let args = vec!["--settings".to_string(), file.to_string_lossy().into()];
+        let f = fx(|f| f.args = args).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+        assert!(r.text.contains("the guard's entry"), "{}", r.text);
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::remove_dir(&tmp).unwrap();
+
+        // With no guard to be found nothing is closed, and the file stays.
+        std::fs::create_dir(home.join("no-guard")).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let args = vec!["--settings".to_string(), file.to_string_lossy().into()];
+        let f = fx(|f| f.args = args).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Refused, "{}", r.text);
+        assert!(r.text.contains("the fleet's guard is not at"), "{}", r.text);
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
     }
 
     #[tokio::test]
@@ -3239,11 +4192,110 @@ mod tests {
             assert!(r.text.contains(why), "{why}: {}", r.text);
             let told = f.told("BLOCKED");
             assert_eq!(told.len(), 1, "{why}: {told:?}");
-            assert!(told[0].text.contains("--kind claude"), "{}", told[0].text);
+            // Only an empty pane takes the command.
             let start = "herdr agent start a --kind claude --pane w:1 -- --resume s1";
-            assert!(told[0].text.contains(start), "{why}: {}", told[0].text);
+            let empty = why == "did not start";
+            assert_eq!(told[0].text.contains(start), empty, "{}", told[0].text);
             assert_eq!(f.downs(), downs, "{why}");
             assert!(!f.host.restart_holds("w:1"));
+        }
+    }
+
+    /// #3292: herdr hears of a resumed codex only after its next turn.
+    #[tokio::test]
+    async fn a_codex_back_with_its_own_resume_at_its_prompt_needs_no_word_of_herdr() {
+        type Change = fn(&mut Fake);
+        let cases: [(Change, Option<&str>); 7] = [
+            (|_| {}, None),
+            (
+                |f| f.runs_as = Some(Vec::new()),
+                Some("a session herdr reports"),
+            ),
+            (|f| f.shows = "starting\n".into(), Some("a dialog?")),
+            (|f| f.shows = "› half a line\n\n".into(), Some("a dialog?")),
+            (
+                |f| f.shows = crate::spawn::tests::HOOKS_DIALOG.into(),
+                Some("a dialog?"),
+            ),
+            (
+                |f| f.runs_as = Some(vec!["resume".into(), "s2".into()]),
+                Some("a session herdr reports"),
+            ),
+            (
+                |f| {
+                    f.unnamed = false;
+                    f.comes_back_as = Some("s2".into());
+                },
+                Some("another session"),
+            ),
+        ];
+        let codex = |f: &mut Fake| {
+            f.kind = "codex".into();
+            f.args = vec!["--model".into(), "x".into()];
+            f.unnamed = true;
+        };
+        crate::program::codex_stand_in(None);
+        let check = async |f: Fx, why: Option<&str>| {
+            let r = f.restart().await;
+            let Some(why) = why else {
+                assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+                assert!(r.text.contains("the program's own arguments"), "{}", r.text);
+                assert!(f.told("BLOCKED").is_empty());
+                return;
+            };
+            assert_ne!(r.outcome, RestartOutcome::Restarted, "{why}: {}", r.text);
+            assert!(r.text.contains(why), "{why}: {}", r.text);
+            assert_eq!(f.downs(), 0, "{why}");
+        };
+        for (change, why) in cases {
+            let f = fx(|f| {
+                codex(f);
+                change(f);
+            });
+            check(f.await, why).await;
+        }
+    }
+
+    /// Every other program is proved by herdr's word, as before.
+    #[tokio::test]
+    async fn a_claude_herdr_names_no_session_of_is_not_back() {
+        let f = fx(|f| f.unnamed = true).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Failed, "{}", r.text);
+        assert!(
+            r.text.contains("with a session herdr reports"),
+            "{}",
+            r.text
+        );
+    }
+
+    /// The command begins with a line for a shell: a program would take it as its prompt.
+    #[tokio::test]
+    async fn the_way_back_is_told_only_for_a_pane_whose_shell_stands_alone() {
+        type Change = fn(&mut Fake);
+        let cases: [(Change, &str); 3] = [
+            (|f| f.unnamed = true, "a program runs in w:1"),
+            (
+                |f| f.no_info = true,
+                "it cannot be told whether a program runs in w:1",
+            ),
+            (|f| f.start_fails = true, "Recover it with: herdr pane run"),
+        ];
+        for (change, says) in cases {
+            let f = fx(|f| {
+                f.unnamed = true;
+                change(f);
+            })
+            .await;
+            let r = f.restart().await;
+            assert_eq!(r.outcome, RestartOutcome::Failed, "{}", r.text);
+            let told = f.told("BLOCKED");
+            assert_eq!(told.len(), 1, "{told:?}");
+            for text in [&r.text, &told[0].text] {
+                assert!(text.contains(says), "{says}: {text}");
+                let way = text.contains("herdr pane run") || text.contains("Recover it with");
+                assert_eq!(way, says.starts_with("Recover"), "{text}");
+            }
         }
     }
 
@@ -3373,12 +4425,14 @@ mod tests {
             pane: "w:1".into(),
             phase: Phase::AtShell,
             recover: "the command".into(),
+            proof: None,
             right: false,
         };
         f.host.restarts.lock().unwrap().runs.insert(id.clone(), run);
         f.host.restarts.lock().unwrap().save(&f.host.cfg.data_dir);
         let loaded = Runs::load(&f.host.cfg.data_dir);
         assert_eq!(loaded.runs[&id].phase, Phase::AtShell);
+        f.fake.lock().unwrap().running = false;
         f.host.restarts_serve().await;
         let r = f.answer(&id).await;
         assert_eq!(r.outcome, RestartOutcome::Failed);

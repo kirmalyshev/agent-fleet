@@ -11,10 +11,12 @@
 # about a fifth of a tree; a backtrace still names their functions, without file and line). At most 4 compile jobs per tree: several agents build at
 # once on one machine, and uncapped each takes every core (16 Dec: load 275 on 12 cores).
 # CARGO_BUILD_JOBS in the agent's environment still overrides it.
+# What cargo runs here reads tests/no-upkeep.gitconfig as git's system settings (#2306), so the
+# tests' clones start no upkeep nobody waits for. cargo makes the path absolute.
 set -e
 W=$(cd "$1" && pwd -P)
 mkdir -p "$W/.cargo"
-printf '[build]\ntarget-dir = "target"\nincremental = false\njobs = 4\n\n[profile.dev]\ndebug = "line-tables-only"\n\n[profile.dev.package."*"]\ndebug = false\n\n[profile.test]\ndebug = "line-tables-only"\n\n[profile.test.package."*"]\ndebug = false\n' > "$W/.cargo/config.toml"
+printf '[build]\ntarget-dir = "target"\nincremental = false\njobs = 4\n\n[profile.dev]\ndebug = "line-tables-only"\n\n[profile.dev.package."*"]\ndebug = false\n\n[profile.test]\ndebug = "line-tables-only"\n\n[profile.test.package."*"]\ndebug = false\n\n[env]\nGIT_CONFIG_SYSTEM = { value = "tests/no-upkeep.gitconfig", relative = true }\n' > "$W/.cargo/config.toml"
 CD=$(cd "$W" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
 mkdir -p "$CD/info"
 EX="$CD/info/exclude"

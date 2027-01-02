@@ -1179,6 +1179,7 @@ mod tests {
                     pane: Some("w9:p2".into()),
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&asked.id)
@@ -1730,6 +1731,7 @@ mod tests {
             pane: Some("w:1".into()),
             worktree: old.worktree.clone(),
             error: None,
+            model: None,
         }));
 
         hand_off(
@@ -1969,6 +1971,18 @@ mod tests {
             "implementer brief",
             "no machine dir: the brief as before"
         );
+        // No program loses the role for want of a guard.
+        handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &sp,
+            "devin",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
         let mut r = req(Some("/w".into()));
         r.level = Some(Level::Implementer);
         let sp = spawn_of(r);
@@ -2002,6 +2016,7 @@ mod tests {
             pane: Some("w:1".into()),
             worktree: Some("/main".into()),
             error: None,
+            model: None,
         }));
         let out = handoff_request(
             &State::default(),
@@ -2040,6 +2055,7 @@ mod tests {
             pane: Some("w:1".into()),
             worktree: Some("/main".into()),
             error: None,
+            model: None,
         }));
         let out = handoff_request(
             &State::default(),
@@ -2181,6 +2197,7 @@ mod tests {
             pane: Some("w:1".into()),
             worktree: Some("/w".into()),
             error: None,
+            model: None,
         }));
         let to = |sp: &Spawn| {
             handoff_request(
@@ -2263,6 +2280,7 @@ mod tests {
                     pane: Some("w:1".into()),
                     worktree: Some("/w".into()),
                     error: None,
+                    model: None,
                 }),
                 Some(Utc::now()),
             );

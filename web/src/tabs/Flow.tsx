@@ -24,7 +24,7 @@ const columns = (project: string, isMobile: boolean): Column<Row>[] => [
     key: 'pr', header: 'PR', width: 90, phoneWidth: 90,
     cell: w => (
       <VStack gap={0}>
-        <ExtLink href={`https://github.com/${project}/pull/${w.pr}`} hasUnderline style={isMobile ? {display: 'inline-flex', alignItems: 'center', minHeight: 44, minWidth: 44} : undefined}>
+        <ExtLink href={`https://github.com/${project}/pull/${w.pr}`} style={isMobile ? {display: 'inline-flex', alignItems: 'center', minHeight: 44, minWidth: 44} : undefined}>
           {`#${w.pr}`}
         </ExtLink>
         {/* A phone has no room for a column of its own: the state stands under the number. */}

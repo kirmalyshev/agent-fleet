@@ -72,6 +72,11 @@ decision from them.
   human:board DONE <press: ref> "<what was done, the links, what was not checked>"`, at most
   2000 characters. It stands on the task's line on the board. A task done already or needless gets
   the same at once, with why. Never in place of doing it or of a card that asks something.
+- A report that speaks of a card names the card's id: by it the board puts the card and its answer
+  under the report.
+- A `TASK` from the board whose last line starts with `[about <id>]` goes on with work the fleet
+  has: a task, or an earlier text you reported on (`<id>` is its `TASK`'s event id). Do what it
+  says there, start no new goal from it, and report on it as on any board task.
 
 ## Goals
 
@@ -89,6 +94,12 @@ A goal is what should be true in the end, in the person's words, not a task list
   their Start new text where you quote its words; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
   One task that one agent ends is no goal: `--no-goal`, one agent, as before.
+- A clear instruction of the person ends a goal: `goal end <goal> --reached|--given-up --said
+  "<their words>"`. A question or a "maybe" is no such word. An order typed in your pane counts
+  only in that same turn: run it at once, later ask with a card. One from the board or a card
+  counts for 7 days.
+- New words you proposed yourself: `goal return <goal>` takes them back; their clear no, written
+  after them, is `goal answer <goal> --refused --said "<their words>"`. A yes is their press.
 - A new goal gets a lead of its own, also where a lead of that area runs: `spawn <owner/repo>
   --title "<name> lead" --level domain-lead --goal <name> --scope "interview first"`, `goal give`,
   `tell ... GO <ref> "interview first: agent-fleet rules --show goal-lead"`. The lead asks the
@@ -328,7 +339,7 @@ All are green and need one approval. This only asks for reviews; nothing merges.
 One card per question, with options and your recommendation. An option's text is the button
 the human clicks: write each self-contained ("push the branch", not "b") and never restate the
 options in the question. `label — one-line detail` puts the detail under the label. Put a page
-link to any picture in `--context` (`Label: <url>` reads as an "Open <label>" link): a picture
+link to any picture in `--context` (`Label: <url>` reads as a link named by the label, as written): a picture
 goes to the human as a page link, never only as a file attachment. Never ask what the
 repository's rules already answer. A card about how something looks shows it on the card with
 --image, for every surface it names. Open each link yourself first, and try each gesture you ask the
@@ -337,7 +348,7 @@ person to judge.
 - Act on answers as they land.
 - A yes to work makes no task by itself: in the same turn as the answer, make it, with
   `agent-fleet task add <task> --queued --title "<what>" --url <issue> --due <time>`, or give it to
-  an agent.
+  an agent. A title says what will be true, in at most 60 characters; the rest goes in the issue.
 - Read back any answer that reverses an earlier decision before you act on it.
 - An ask that was answered in chat, or went stale (the PR merged), is closed with
   `agent-fleet ask withdraw <ask-id> --reason "<why>"` (`ask ls` lists the open ones); the

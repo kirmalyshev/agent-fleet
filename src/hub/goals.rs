@@ -22,6 +22,7 @@ use crate::state::{
 use crate::tell::MailState;
 
 pub(super) mod decisions;
+mod groups;
 mod order;
 pub(super) mod press;
 pub(super) mod proposals;
@@ -206,12 +207,23 @@ struct GoalName {
 /// repository, the project whose Rules screen answers, for the card's links (#2881).
 #[derive(Serialize)]
 pub(super) struct Shown {
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "without_unread")]
     item: InboxItem,
     #[serde(skip_serializing_if = "Option::is_none")]
     goal: Option<GoalName>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rules: Option<String>,
+}
+
+/// The item without what no reader of `/board` uses: `answer.ask`, a second copy of its `ask`
+/// (#3114), and the unread fields of `ask` itself (#2405).
+fn without_unread<S: serde::Serializer>(item: &InboxItem, s: S) -> Result<S::Ok, S::Error> {
+    let mut item = serde_json::to_value(item).map_err(serde::ser::Error::custom)?;
+    if let Some(answer) = item["answer"].as_object_mut() {
+        answer.remove("ask");
+    }
+    super::board_fields::leave_out_of_ask(&mut item["ask"]);
+    item.serialize(s)
 }
 
 #[derive(Serialize)]
@@ -450,6 +462,21 @@ fn name(id: &str, g: &Goal) -> GoalName {
 /// `by` as the page takes it: `you`, or an agent id.
 fn who(by: &str) -> String {
     if by == BOARD_ACTOR { "you" } else { by }.into()
+}
+
+/// Who ended a goal, and on which of the person's words (#3306).
+#[derive(Debug, Serialize)]
+struct PageEnded {
+    by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<String>,
+}
+
+fn ended_by(g: &Goal) -> Option<PageEnded> {
+    g.ended.as_ref().map(|e| PageEnded {
+        by: who(&e.by),
+        words: e.words.clone(),
+    })
 }
 
 /// `owner/repo#n` of a wait. GitHub's addresses only, here and in `reference`: another forge
@@ -715,6 +742,9 @@ pub(super) struct GoalPage {
     id: String,
     project: String,
     phase: &'static str,
+    /// Of an ended one; absent for one that ended before it was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended: Option<PageEnded>,
     words: Words,
     versions: u32,
     waits: usize,
@@ -1335,6 +1365,7 @@ pub(super) fn page(
         id: id.into(),
         project: g.project.clone(),
         phase,
+        ended: ended_by(g),
         words: Words {
             version: g.words.version,
             text: g.words.text.clone(),
@@ -1647,6 +1678,8 @@ struct Ended {
     text: String,
     outcome: &'static str,
     at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended: Option<PageEnded>,
 }
 
 /// The ended goals of `project`, the latest first. An ended goal keeps no lead.
@@ -1664,6 +1697,7 @@ fn reached(state: &State, project: &str) -> Reached {
                 text: g.words.text.clone(),
                 outcome,
                 at,
+                ended: ended_by(g),
             })
         })
         .collect();
@@ -1720,4 +1754,4 @@ pub(super) async fn get_reached(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::hub) mod tests;

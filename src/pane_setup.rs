@@ -15,6 +15,7 @@ use crate::pane_shell::{
     pane_interrupt, pane_wait_marker, permanent_pane_error,
 };
 use crate::program::Program;
+use crate::program::start::Told;
 
 /// How early the kernel takes an agent when memory runs out (`oom_score_adj`, 0 to 1000): before
 /// the hub, the host, the multiplexer and the person's own programs, which stay at or near 0.
@@ -117,13 +118,115 @@ pub(crate) fn goes_first_line(score: &str, env: Option<(&str, &Path)>) -> (Strin
     (line, guard)
 }
 
-/// Arithmetic guard proving the pane's shell would start `file` for `name`: an alias, a function
-/// or another `PATH` entry in front of it fails the guard.
-pub(crate) fn resolves_guard(name: &str, file: &Path) -> String {
-    output_guard(
-        &format!("command -v {name}"),
-        &format!("{}\n", file.display()),
+/// A word that must start one checked file in a pane, and no other program of that name: the pane
+/// has a `PATH` and start-up files of its own.
+pub(crate) struct Checked {
+    pub(crate) word: &'static str,
+    /// As it was found, a shim or a link itself: an update swaps what lies behind it.
+    pub(crate) file: PathBuf,
+    /// The agent's own folder, first on the pane's `PATH`; the word is a link in it.
+    pub(crate) bin: PathBuf,
+    /// Variables whose values the start depends on.
+    pub(crate) vars: &'static [&'static str],
+}
+
+impl Checked {
+    pub(crate) fn link(&self) -> PathBuf {
+        self.bin.join(self.word)
+    }
+
+    /// Makes the word start the file, and returns what the shell `told`. Call it after every other
+    /// setup line, and type nothing between it and the start.
+    pub(crate) async fn first(&self, sock: &Mux, pane: &str, agent: &str) -> Result<Told> {
+        let (bin, link) = (&self.bin, self.link());
+        std::fs::create_dir_all(bin).with_context(|| format!("make {}", bin.display()))?;
+        if let Err(e) = std::fs::remove_file(&link)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).with_context(|| format!("replace {}", link.display()));
+        }
+        std::os::unix::fs::symlink(&self.file, &link)
+            .with_context(|| format!("link {}", self.file.display()))?;
+        let use_ = format!("{} PATH export", self.word);
+        pane_run_confirmed(sock, pane, agent, &use_, &path_first_line(bin), "").await?;
+        self.told(sock, pane, agent).await
+    }
+
+    /// What the next start meets, by a line of its own: what a shell runs at each prompt may
+    /// change the `PATH` or a variable again after the line that set it. Errs when the word is not
+    /// the link, or there is no whole and new answer.
+    pub(crate) async fn told(&self, sock: &Mux, pane: &str, agent: &str) -> Result<Told> {
+        let Checked {
+            word, file, vars, ..
+        } = self;
+        let said = self.bin.join(format!(".{word}-told"));
+        let _ = std::fs::remove_file(&said);
+        let mark = ulid::Ulid::new().to_string();
+        let line = told_line(word, vars, &mark, &said);
+        // With the mark: an earlier line's confirmation may still be on the screen.
+        let use_ = format!("what {word} starts {mark}");
+        let ran = pane_run_confirmed(sock, pane, agent, &use_, &line, "").await;
+        let text = std::fs::read_to_string(&said);
+        let _ = std::fs::remove_file(&said);
+        ran?;
+        let (means, told) = text
+            .ok()
+            .and_then(|t| read_told(&t, vars, &mark))
+            .with_context(|| format!("the pane's shell does not say what `{word}` starts"))?;
+        if Path::new(&means) != self.link() {
+            bail!(
+                "`{word}` in the pane's shell is not the program that was checked ({}), but \
+                 {means}. A start-up file of that shell sets it: take it out there, or leave it \
+                 out where the shell is not a person's own",
+                file.display()
+            );
+        }
+        Ok(told)
+    }
+}
+
+/// Writes into `said`, each after a `mark`: what kind of thing `word` is to the shell, or the path
+/// of its file, then the value of each of `vars` a program gets, after a `=`. Never the text of an
+/// alias or a function: people keep keys there, and this goes into the log. What `command -v`
+/// prints is the same in sh, bash and zsh.
+fn told_line(word: &str, vars: &[&str], mark: &str, said: &Path) -> String {
+    let said = crate::cmdline::sh_quote(&said.to_string_lossy());
+    let vars: String = vars
+        .iter()
+        .map(|v| {
+            format!(
+                "printf %s {mark}; if /usr/bin/printenv {v} > /dev/null; then printf =; \
+                 /usr/bin/printenv {v}; fi; "
+            )
+        })
+        .collect();
+    format!(
+        "( /usr/bin/printenv PATH > /dev/null || exit 1; printf %s {mark}; \
+         m=$(command -v {word}); case \"$m\" in \"alias \"*) echo 'an alias';; \
+         {word}) echo 'a function';; \
+         /*) if [ -f \"$m\" ]; then printf '%s\\n' \"$m\"; else echo 'something else'; fi;; \
+         *) echo 'something else';; esac; {vars}printf %s {mark} ) >| {said}"
     )
+}
+
+/// What [`told_line`] wrote, if it is whole and has this `mark`.
+fn read_told(text: &str, vars: &[&str], mark: &str) -> Option<(String, Told)> {
+    let parts: Vec<&str> = text.split(mark).collect();
+    let [before, means, values @ .., after] = &parts[..] else {
+        return None;
+    };
+    if !before.is_empty() || !after.is_empty() || values.len() != vars.len() {
+        return None;
+    }
+    let mut told = Told::new();
+    for (name, value) in vars.iter().zip(values) {
+        let value = match *value {
+            "" => None,
+            v => Some(v.strip_prefix('=')?.strip_suffix('\n')?.to_string()),
+        };
+        told.insert(name.to_string(), value);
+    }
+    Some((means.strip_suffix('\n')?.to_string(), told))
 }
 
 /// Compares what `command` prints, as hex, with `said`; see [`env_arithmetic_guard`].
@@ -419,6 +522,199 @@ pub fn cargo_debuginfo_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shells of this machine, as a person's: each shows prompts and runs its hooks there.
+    fn shells() -> Vec<(&'static str, PathBuf, &'static [&'static str])> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let flags: [(&str, &[&str]); 3] = [
+            ("sh", &["-i"]),
+            ("bash", &["--norc", "--noprofile", "-i"]),
+            ("zsh", &["-f", "-i"]),
+        ];
+        let found = flags
+            .into_iter()
+            .filter_map(|(name, flags)| Some((name, crate::setup::on(&path, name)?, flags)));
+        found.collect()
+    }
+
+    /// A pane with a real shell in it, which has run `startup`.
+    fn pane(dir: &Path, (shell, flags): (&Path, &[&str]), startup: &str) -> Mux {
+        use std::io::{Read, Write};
+        use std::os::unix::process::CommandExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut shell = std::process::Command::new(shell);
+        shell.args(flags).env_remove("ENV").env("HOME", dir);
+        shell.env_remove("CODEX_HOME").env_remove("PROMPT_COMMAND");
+        // SAFETY: setsid(2) is safe between fork and exec. An interactive shell would take the
+        // terminal the tests run in.
+        unsafe {
+            shell.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut shell = shell
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut keys = shell.stdin.take().unwrap();
+        let mut out = shell.stdout.take().unwrap();
+        writeln!(keys, "{startup}").unwrap();
+        let screen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let shown = screen.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                shown.lock().unwrap().push_str(&text);
+            }
+            let _ = shell.wait();
+        });
+        let sock = dir.join("s");
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let call: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let mut answer = serde_json::json!({ "id": call["id"], "result": {} });
+                    if let Some(text) = call["params"]["text"].as_str() {
+                        writeln!(keys, "{text}").unwrap();
+                    }
+                    if let Some(want) = call["params"]["match"]["value"].as_str() {
+                        let until = std::time::Instant::now() + Duration::from_secs(2);
+                        while !screen.lock().unwrap().contains(want) {
+                            if std::time::Instant::now() > until {
+                                answer = serde_json::json!({ "id": call["id"],
+                                    "error": { "code": "timeout", "message": "timeout" } });
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                }
+            }
+        });
+        Mux::herdr(sock)
+    }
+
+    /// A checked codex in `dir`, and the folder of another one.
+    fn checked(dir: &Path) -> (Checked, PathBuf) {
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        crate::write_script(&other.join("codex"), "#!/bin/sh\n");
+        let file = dir.join("found");
+        std::os::unix::fs::symlink(other.join("codex"), &file).unwrap();
+        let checked = Checked {
+            word: "codex",
+            file,
+            bin: dir.join("a bin"),
+            vars: &["CODEX_HOME", "HOME", "PATH"],
+        };
+        (checked, other)
+    }
+
+    /// Another program of the name on the `PATH` gives way to the checked one. A function, an
+    /// alias or a `PATH` set anew at each prompt does not, and the refusal says what it is, with
+    /// no text of an alias.
+    #[tokio::test]
+    async fn a_word_starts_the_checked_file_or_the_refusal_says_what_it_is() {
+        let d = tempfile::tempdir().unwrap();
+        let (it, other) = checked(d.path());
+        let first = format!("PATH='{}':\"$PATH\"", other.display());
+        let theirs = format!("but {}.", other.join("codex").display());
+        let alias = "alias codex='OPENAI_API_KEY=made-up-key /opt/codex --made-up-key'";
+        for (name, shell, flags) in shells() {
+            let mut cases = vec![
+                (first.clone(), None),
+                ("codex() { :; }".into(), Some("but a function.")),
+                (alias.into(), Some("but an alias.")),
+            ];
+            match name {
+                "bash" => cases.push((
+                    format!("PROMPT_COMMAND='{}'", first.replace('\'', "")),
+                    Some(&theirs),
+                )),
+                "zsh" => cases.push((format!("precmd() {{ {first}; }}"), Some(&theirs))),
+                _ => {}
+            }
+            for (startup, means) in cases {
+                let mux = pane(d.path(), (&shell, flags), &startup);
+                let done = it.first(&mux, "w:1", "cx-1").await;
+                let left: Vec<_> = std::fs::read_dir(&it.bin).unwrap().flatten().collect();
+                assert_eq!(left.len(), 1, "the link alone: {left:?}");
+                let Some(means) = means else {
+                    done.unwrap();
+                    assert_eq!(std::fs::read_link(it.link()).unwrap(), it.file);
+                    continue;
+                };
+                let why = format!("{:#}", done.unwrap_err());
+                for said in [means, "start-up file", &*it.file.to_string_lossy()] {
+                    assert!(why.contains(said), "{name} {startup}: {why}");
+                }
+                assert!(!why.contains("made-up"), "{why}");
+            }
+        }
+    }
+
+    /// What is told is what a program would get: exported values alone, as they are, and as they
+    /// are after the shell's own work at a prompt.
+    #[tokio::test]
+    async fn the_shell_tells_what_a_program_gets() {
+        let d = tempfile::tempdir().unwrap();
+        let (it, _) = checked(d.path());
+        let odd = "/a b'\"$x\n=/c\n";
+        let odd_line = "export CODEX_HOME='/a b'\\''\"$x\n=/c\n'";
+        for (name, shell, flags) in shells() {
+            let mut cases = vec![
+                ("unset CODEX_HOME", None),
+                ("CODEX_HOME=/only/here", None),
+                ("export CODEX_HOME=", Some("")),
+                ("export CODEX_HOME='~/x'", Some("~/x")),
+                (odd_line, Some(odd)),
+            ];
+            match name {
+                "bash" => cases.push(("PROMPT_COMMAND='export CODEX_HOME=/late'", Some("/late"))),
+                "zsh" => cases.push(("precmd() { export CODEX_HOME=/late; }", Some("/late"))),
+                _ => {}
+            }
+            for (startup, want) in cases {
+                let mux = pane(d.path(), (&shell, flags), startup);
+                let told = it.first(&mux, "w:1", "cx-1").await;
+                let told = told.unwrap_or_else(|e| panic!("{name} {startup}: {e:#}"));
+                assert_eq!(told["CODEX_HOME"].as_deref(), want, "{name} {startup}");
+                assert_eq!(told["HOME"].as_deref(), d.path().to_str(), "{name}");
+                let path = told["PATH"].as_deref().unwrap();
+                assert!(path.starts_with(&*it.bin.to_string_lossy()), "{path}");
+                // Told again before another try: the same, by a new answer.
+                assert_eq!(it.told(&mux, "w:1", "cx-1").await.unwrap(), told);
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_or_an_old_answer_is_none() {
+        let vars = ["A", "B"];
+        let whole = "M/x/codex\nM=/h\nMM";
+        let (means, told) = read_told(whole, &vars, "M").unwrap();
+        assert_eq!(means, "/x/codex");
+        assert_eq!((told["A"].as_deref(), &told["B"]), (Some("/h"), &None));
+        for broken in [
+            "",
+            "M/x/codex\nM=/h\nM",
+            "M/x/codex\nM=/hMM",
+            "M/x/codex\nM/h\nMM",
+            "xM/x\nMMM",
+        ] {
+            assert!(read_told(broken, &vars, "M").is_none(), "{broken:?}");
+        }
+        assert!(read_told(whole, &vars, "N").is_none());
+    }
 
     /// #2481: macOS asks this program by its full path for the shell's own pid; Linux asks
     /// `nice`, as before.

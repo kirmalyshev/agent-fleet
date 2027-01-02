@@ -84,7 +84,7 @@ fn terminal() -> (std::fs::File, OwnedFd) {
 
 /// The binary with `home` as its own, and nothing of a fleet the test may run under.
 fn fleet(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    let mut cmd = common::agent_fleet();
     for (name, _) in std::env::vars_os() {
         let ours = ["AGENT_FLEET_", "HERDR_", "TMUX"];
         if ours.iter().any(|p| name.to_string_lossy().starts_with(p)) {

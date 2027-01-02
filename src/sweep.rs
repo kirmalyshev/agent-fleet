@@ -7,6 +7,7 @@
 
 use crate::cleared::Cleared;
 use crate::platform::{Apple, Held};
+use crate::scratch_files::Keeping;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,9 @@ mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
 pub(crate) use scratchpad::kept_by_name;
-pub use scratchpad::sweep_scratchpads;
+pub(crate) use scratchpad::sweep_scratchpads;
+#[cfg(test)]
+pub(crate) use tmp::tests as tmp_tests;
 pub use tmp::{Around, memory_full, sweep_tmp, tmp_roots};
 
 const FILE: &str = "agent-trees.json";
@@ -72,6 +75,23 @@ pub type PrHead = for<'a> fn(
     &'a Path,
     &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+
+/// The trees a person answered "keep" for, read each time it is asked (#3301).
+pub(crate) type Answer<'a> = Pin<Box<dyn Future<Output = crate::worktree::Kept> + Send + 'a>>;
+pub(crate) type Answers<'a> = &'a (dyn Fn() -> Answer<'a> + Sync + 'a);
+
+/// The first of `trees` a person keeps, and why it stays. Asked as the last thing before they go.
+async fn kept_by_person(trees: &[PathBuf], kept: Answers<'_>) -> Option<(PathBuf, Keep)> {
+    if trees.is_empty() {
+        return None;
+    }
+    let kept = kept().await;
+    trees.iter().find_map(|t| {
+        let real = crate::scan::real(&t.to_string_lossy());
+        let why = crate::worktree::kept_by_answer(&kept, &real).err()?;
+        Some((t.clone(), why))
+    })
+}
 
 pub fn real_probe(p: &Path) -> Pin<Box<dyn Future<Output = Result<Probe, String>> + Send + '_>> {
     Box::pin(crate::scan::open_in(p))
@@ -915,6 +935,7 @@ pub(crate) enum Phrase {
     SessionLive,
     FreshLeftovers,
     KeptByName,
+    KeptByAnswer,
     BeforeFleet,
     BeforeProject,
     NotConnected,
@@ -945,6 +966,7 @@ impl Phrase {
             Self::SessionLive => "its session is live",
             Self::FreshLeftovers => "files git cannot judge, written under 24 h ago",
             Self::KeptByName => "a person keeps it: it holds a `keep`",
+            Self::KeptByAnswer => "a person keeps it: they answered \"keep\" on the card about it",
             Self::BeforeFleet => "from before the fleet, or of unknown age",
             Self::BeforeProject => "from before its project was connected, or of unknown age",
             Self::NotConnected => "its repository is not connected",
@@ -1236,16 +1258,20 @@ fn submodule_work() -> Keep {
 
 /// `judge`'s git half: the HEAD of a tree that holds no unique work, or why it stays.
 pub(crate) async fn vet(tree: &Path, pr_head: PrHead) -> Result<String, Keep> {
-    vet_reviewed(tree, pr_head, |_| Vec::new()).await
+    let vetted = vet_reviewed(tree, pr_head, |_| Vec::new(), false).await;
+    vetted.map(|(tip, _)| tip)
 }
 
 /// `vet`, where the HEAD may also be saved in the repository of a pull request that was reviewed
-/// (#2882): `reviewed` names those on record for a commit.
+/// (#2882): `reviewed` names those on record for a commit. With `landed` changed files keep no
+/// tree when the default branch has them all (#3100): then with the proof, which says what
+/// `deletions::clear` must put back before the tree is removed.
 pub(crate) async fn vet_reviewed(
     tree: &Path,
     pr_head: PrHead,
     reviewed: impl Fn(&str) -> crate::retire::reviewed::Prs,
-) -> Result<String, Keep> {
+    landed: bool,
+) -> Result<(String, Option<deletions::Proof>), Keep> {
     if kept_by_name(tree) {
         return Err(Keep::quiet(Phrase::KeptByName.text()));
     }
@@ -1259,14 +1285,27 @@ pub(crate) async fn vet_reviewed(
         return Err(Keep::work(Phrase::Rebase.text()));
     }
     // Named flags: a `status.showUntrackedFiles=no` must not hide work.
+    let mut proof = None;
     if !ask(tree, &STATUS).await?.trim().is_empty() {
-        let why = Keep::work(Phrase::Dirty.text());
-        return Err(match named_changes(tree, Submodules::Moved).await? {
-            Some(files) => why.seen_now(&files),
-            None => why,
-        });
+        if landed {
+            let t = tree.to_path_buf();
+            // Whether HEAD is saved is asked below, as of any other tree.
+            let prove = move || deletions::prove_default(&t, SystemTime::now(), &|_| Some(true));
+            let proved = tokio::task::spawn_blocking(prove).await;
+            proof = proved.map_err(Keep::unproven)?.ok();
+        }
+        if proof.is_none() {
+            let why = Keep::work(Phrase::Dirty.text());
+            return Err(match named_changes(tree, Submodules::Moved).await? {
+                Some(files) => why.seen_now(&files),
+                None => why,
+            });
+        }
     }
     let tip = ask(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
+    if proof.as_ref().is_some_and(|p| p.tip != tip) {
+        return Err(Keep::plain("HEAD moved since the proof"));
+    }
     if ask(tree, &["branch", "-r", "--contains", &tip])
         .await?
         .trim()
@@ -1294,7 +1333,7 @@ pub(crate) async fn vet_reviewed(
         return Err(submodule_work());
     }
     tree_hides_nothing(tree).await?;
-    Ok(tip)
+    Ok((tip, proof))
 }
 
 /// `Ok` when `dir` has no change that `git status` does not show (#2960). `Err` names the files,
@@ -1453,13 +1492,17 @@ async fn reap_tree(
     probe: Prober,
     idle: Option<Duration>,
     pr_head: PrHead,
+    kept: Answers<'_>,
     rep: &mut Report,
 ) {
     let size = measured_sizes(tree).await;
     let repo = crate::retire::repo_name(tree);
     let path = tree.display().to_string();
     let verdict = match judge(tree, probe, idle, pr_head).await {
-        Ok(tip) => match before_fleet(&path) {
+        Ok(tip) => match before_fleet(&path).or(kept_by_person(&[tree.to_path_buf()], kept)
+            .await
+            .map(|k| k.1))
+        {
             None => remove_tree(tree, &tip)
                 .await
                 .map_err(|why| not_removed(tree, why)),
@@ -1613,7 +1656,8 @@ pub fn orphan_candidates(
 
 /// Everything no living agent owns: the `trees` `orphan_candidates` let through, per-agent
 /// cargo targets, and the uv cache.
-pub async fn sweep_orphans(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sweep_orphans(
     trees: &[PathBuf],
     attr: &Attribution,
     live: &BTreeSet<String>,
@@ -1621,6 +1665,7 @@ pub async fn sweep_orphans(
     cache: Option<&Path>,
     probe: Prober,
     pr_head: PrHead,
+    kept: Answers<'_>,
 ) -> Report {
     let mut rep = Report::default();
     for tree in trees {
@@ -1636,7 +1681,7 @@ pub async fn sweep_orphans(
         if owned {
             continue;
         }
-        reap_tree(&tree, probe, Some(TREE_IDLE), pr_head, &mut rep).await;
+        reap_tree(&tree, probe, Some(TREE_IDLE), pr_head, kept, &mut rep).await;
     }
     if let Some(cache) = cache {
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(cache)
@@ -3412,7 +3457,8 @@ fn held_build_output(base: &Path) -> Vec<PathBuf> {
 /// The floor pass's candidates (#577): build output under `cache` (a cargo target, a
 /// `*-target` dir), cargo targets anywhere under the agents' scratch `base`, every child of
 /// each of `build` (ccache, DerivedData; files there stay), and the `retired` agents'
-/// scratch dirs. A dot-name only when it is a removal that failed half way.
+/// scratch dirs. A dot-name only when it is a removal that failed half way. No cargo target of
+/// an agent's folder with a `keep` seen in it (#3235).
 pub fn floor_candidates(
     cache: Option<&Path>,
     base: Option<&Path>,
@@ -3460,8 +3506,15 @@ pub fn floor_candidates(
     // under `SCRATCH_MIN_DEPTH`, so a scratchpad itself is never taken.
     for agent in base.into_iter().flat_map(dirs).flat_map(|s| dirs(&s)) {
         if !retired.contains(&agent) {
+            let mut targets = Vec::new();
             for c in dirs(&agent) {
-                cargo_targets(&c, 0, &mut out);
+                cargo_targets(&c, 0, &mut targets);
+            }
+            // A `keep` keeps the whole folder. The agent may be alive: no rights are given back,
+            // and only a `keep` that is seen holds, or the locked folders that test runs leave
+            // would keep build output from the floor.
+            if !targets.is_empty() && crate::scratch_files::keep_of(&agent) != Keeping::There {
+                out.append(&mut targets);
             }
         }
     }
@@ -3743,6 +3796,24 @@ pub async fn relieve<F: Future<Output = ()>>(
         // #2567: a retired agent's scratch with a repository in it that may be work is never
         // removed whole: it is moved aside and proved, as at the pane's close.
         if c.class == Regen::Retired {
+            // A person's `keep` holds against the floor (#3235).
+            let at = c.path.clone();
+            let keep = tokio::task::spawn_blocking(move || {
+                // Below a locked folder nothing is seen, and the move aside would open it.
+                crate::tmpdir::repos::open_all(&at);
+                crate::scratch_files::keep_of(&at)
+            });
+            let why = match keep.await {
+                Ok(Keeping::No) => None,
+                Ok(Keeping::There) => Some("a person keeps it: it holds a `keep`"),
+                Ok(Keeping::NotKnown) | Err(_) => {
+                    Some("not all of it can be looked into for a `keep`")
+                }
+            };
+            if let Some(why) = why {
+                rep.keep(path, measured_size(&c.path).await, Keep::plain(why));
+                continue;
+            }
             match aside_first(&c.path, probe, &stop, since).await {
                 Ok(false) => {}
                 Ok(true) => {
@@ -3903,6 +3974,9 @@ mod tests {
         assert_eq!(due(&mut after, now + wait + 2), None);
         assert_eq!(daily(&mut after, now + wait + 2), 0);
     }
+
+    /// Nobody answered "keep".
+    pub(crate) const NONE_KEPT: Answers<'static> = &|| Box::pin(async { Ok(BTreeSet::new()) });
 
     #[test]
     fn a_run_that_stops_the_host_every_time_is_not_started_without_end() {
@@ -4276,6 +4350,7 @@ mod tests {
             None,
             idle_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(assumed.exists() && skipped.exists(), "{rep:?}");
@@ -4304,6 +4379,7 @@ mod tests {
                 None,
                 idle_probe(),
                 no_pr,
+                NONE_KEPT,
             )
             .await
         };
@@ -5297,7 +5373,17 @@ mod tests {
         let sweep = async || {
             let none = (Attribution::new(), set(&[]));
             let trees = [tree.clone()];
-            sweep_orphans(&trees, &none.0, &none.1, &none.1, None, idle_probe(), no_pr).await
+            sweep_orphans(
+                &trees,
+                &none.0,
+                &none.1,
+                &none.1,
+                None,
+                idle_probe(),
+                no_pr,
+                NONE_KEPT,
+            )
+            .await
         };
         for line in crate::since::tests::sparing() {
             let _line = crate::since::tests::pretend(line);
@@ -5321,7 +5407,15 @@ mod tests {
         let sweep = async || {
             old(&tree);
             let mut rep = Report::default();
-            reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+            reap_tree(
+                &tree,
+                idle_probe(),
+                Some(TREE_IDLE),
+                no_pr,
+                NONE_KEPT,
+                &mut rep,
+            )
+            .await;
             rep
         };
         let kept = |rep: &Report, why: &str| {
@@ -5384,6 +5478,7 @@ mod tests {
             Some(&cache),
             idle_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(!clean.exists(), "{rep:?}");
@@ -5407,6 +5502,7 @@ mod tests {
             None,
             busy_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(rep.removed.is_empty(), "{rep:?}");
@@ -5433,7 +5529,17 @@ mod tests {
             old(&tree);
             let (none, trees) = (set(&[]), [tree.clone()]);
             let a = Attribution::new();
-            sweep_orphans(&trees, &a, &none, &none, None, idle_probe(), no_pr).await
+            sweep_orphans(
+                &trees,
+                &a,
+                &none,
+                &none,
+                None,
+                idle_probe(),
+                no_pr,
+                NONE_KEPT,
+            )
+            .await
         };
         // On no branch, as the 6 hours hold for; the lock as the lines of `setup` write it.
         git(&["checkout", "-q", "--detach"]);
@@ -5461,7 +5567,15 @@ mod tests {
         let (_, tree) = repo_with_tree(&root, "wt", false);
         old(&tree);
         let mut rep = Report::default();
-        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), locks, &mut rep).await;
+        reap_tree(
+            &tree,
+            idle_probe(),
+            Some(TREE_IDLE),
+            locks,
+            NONE_KEPT,
+            &mut rep,
+        )
+        .await;
         assert!(tree.exists() && rep.removed.is_empty(), "{rep:?}");
         assert_eq!(&*rep.kept[0].2, "locked", "{rep:?}");
     }
@@ -5475,7 +5589,15 @@ mod tests {
         sh(&repo, &["worktree", "lock", "--reason", &reason, &path]);
         old(&tree);
         let mut rep = Report::default();
-        reap_tree(&tree, idle_probe(), Some(TREE_IDLE), no_pr, &mut rep).await;
+        reap_tree(
+            &tree,
+            idle_probe(),
+            Some(TREE_IDLE),
+            no_pr,
+            NONE_KEPT,
+            &mut rep,
+        )
+        .await;
         assert!(!tree.exists(), "{rep:?}");
     }
 
@@ -5518,6 +5640,7 @@ mod tests {
             None,
             idle_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(!gate.exists(), "clean, pushed, idle, detached: {rep:?}");
@@ -5555,6 +5678,7 @@ mod tests {
             None,
             idle_probe(),
             a_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(!squashed.exists(), "{rep:?}");
@@ -5574,6 +5698,7 @@ mod tests {
             None,
             idle_probe(),
             gh_down,
+            NONE_KEPT,
         )
         .await;
         assert!(local.exists());
@@ -5596,6 +5721,7 @@ mod tests {
             None,
             idle_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(
@@ -5757,6 +5883,7 @@ mod tests {
                 None,
                 idle_probe(),
                 no_pr,
+                NONE_KEPT,
             )
             .await;
             assert!(t.exists(), "{mark}: {rep:?}");
@@ -6336,6 +6463,7 @@ mod tests {
             Some(&cache),
             busy_probe(),
             no_pr,
+            NONE_KEPT,
         )
         .await;
         assert!(busy.exists() && dead.exists(), "{rep:?}");
@@ -7451,6 +7579,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
             Some(at),
         );
@@ -7910,6 +8039,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
                 None,
             );
@@ -8190,6 +8320,81 @@ mod tests {
             .collect();
         assert_eq!(moved.len(), 1, "{moved:?}");
         assert!(moved[0].join("repo/.git/config").is_file(), "{rep:?}");
+    }
+
+    /// #3235: the floor takes no cargo target of an agent's folder with a `keep`; a folder that
+    /// is only locked somewhere holds none back.
+    #[test]
+    fn the_floor_takes_no_target_of_a_folder_with_a_keep() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tmp("t3235t");
+        let agents = [
+            ("top", Some("keep")),
+            ("pad", Some("claude-1/s/x/scratchpad/keep")),
+            ("above", Some("claude-1/keep")),
+            ("locked", None),
+        ];
+        let mut targets = Vec::new();
+        for (name, keep) in agents {
+            let agent = base.join("sess").join(name);
+            let target = agent.join("claude-1/s/x/scratchpad/target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+            std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+            if let Some(keep) = keep {
+                std::fs::write(agent.join(keep), "").unwrap();
+            }
+            targets.push(target);
+        }
+        let shut = base.join("sess/locked/shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let got = floor_candidates(None, Some(&base), &[], &[]);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let got: Vec<_> = got.into_iter().map(|c| c.path).collect();
+        assert_eq!(got, [targets[3].clone()]);
+    }
+
+    /// #3235: a `keep` holds a retired agent's folder against the floor, also one below a
+    /// locked folder; without one the folder goes.
+    #[tokio::test]
+    async fn the_floor_pass_leaves_a_folder_with_a_keep() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tmp("t3235f");
+        let (top, locked, plain) = (
+            root.join("sess/top"),
+            root.join("sess/locked"),
+            root.join("sess/plain"),
+        );
+        for dir in [&top, &locked, &plain] {
+            std::fs::create_dir_all(dir.join("claude-1/s/scratchpad")).unwrap();
+            std::fs::write(dir.join("f"), "x").unwrap();
+        }
+        std::fs::write(top.join("keep"), "").unwrap();
+        std::fs::write(locked.join("claude-1/keep"), "").unwrap();
+        let none = std::fs::Permissions::from_mode(0o0);
+        std::fs::set_permissions(locked.join("claude-1"), none.clone()).unwrap();
+        // Its own locked folders are opened first: one alone holds nothing back.
+        std::fs::create_dir(plain.join("shut")).unwrap();
+        std::fs::set_permissions(plain.join("shut"), none).unwrap();
+        let retired = [top.clone(), locked.clone(), plain.clone()];
+        let cands = floor_candidates(None, None, &retired, &[]);
+        let mut rep = Report::default();
+        relieve(
+            cands,
+            u64::MAX,
+            |_| Some(0),
+            idle_probe(),
+            |_, _| async {},
+            |_| Some(None),
+            &mut rep,
+        )
+        .await;
+        assert!(top.join("f").is_file(), "{rep:?}");
+        assert!(locked.join("claude-1/keep").is_file(), "{rep:?}");
+        assert!(!plain.exists(), "{rep:?}");
+        let said = format!("{rep:?}");
+        assert!(!said.contains("looked into for a `keep`"), "{said}");
     }
 
     /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
@@ -8488,5 +8693,29 @@ mod tests {
         let mut rep = Report::default();
         sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
         assert!(pad.join("photo").exists(), "{rep:?}");
+    }
+
+    /// #3301: the pass over temporary trees on no branch leaves one a person keeps, and every one
+    /// while the record of it cannot be read.
+    #[tokio::test]
+    async fn an_orphan_a_person_kept_stays_and_goes_without_the_keep() {
+        let root = tmp("orphan-kept");
+        let (_, tree) = repo_with_tree(&root, "t", true);
+        old(&tree);
+        let real = crate::scan::real(&tree.to_string_lossy());
+        let sweep = async |kept: Answers<'_>| {
+            let none = (Attribution::new(), set(&[]));
+            let (trees, probe) = ([tree.clone()], idle_probe());
+            sweep_orphans(&trees, &none.0, &none.1, &none.1, None, probe, no_pr, kept).await
+        };
+        let keeps =
+            || -> crate::sweep::Answer { Box::pin(async { Ok(BTreeSet::from([real.clone()])) }) };
+        let rep = sweep(&keeps).await;
+        assert!(tree.exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, Phrase::KeptByAnswer.text());
+        let rep = sweep(&|| Box::pin(async { Err(anyhow::anyhow!("torn")) })).await;
+        assert!(tree.exists() && rep.kept[0].2.contains("torn"), "{rep:?}");
+        let rep = sweep(NONE_KEPT).await;
+        assert!(!tree.exists(), "{rep:?}");
     }
 }

@@ -824,6 +824,8 @@ const GROK_SHELL: &[&str] = &["run_terminal_command", "run_terminal_cmd"];
 const GROK_WRITES: &[&str] = &["write", "search_replace", "Delete"];
 
 /// Its tools that change no file and start nothing. A tool on neither list is refused.
+/// `web_search` is asked at x.ai: what is opened there for an answer no guard sees. The page
+/// tool, `web_fetch`, is left out on purpose.
 const GROK_HARMLESS: &[&str] = &[
     "read_file",
     "list_dir",
@@ -831,6 +833,7 @@ const GROK_HARMLESS: &[&str] = &[
     "glob",
     "todo_write",
     "search_tool",
+    "web_search",
     "ask_user_question",
     "exit_plan_mode",
 ];
@@ -988,7 +991,23 @@ pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
     Some(real)
 }
 
-/// The PreToolUse hook for Claude Code and Devin CLI (same format): the tool call on stdin,
+/// Ends this process with a refusal (exit 2) once the time `var` gives is over, whatever the
+/// guard waits for. In the process itself: a Mac has no `timeout` program.
+pub(crate) fn refuse_after(var: impl Fn(&str) -> Option<String>) {
+    let Some(secs) = var(crate::program::start::HOOK_SECS).and_then(|s| s.parse().ok()) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        eprintln!(
+            "agent-fleet: the fleet's guard had no answer after {secs} s, so this call is refused. \
+             Try it again"
+        );
+        std::process::exit(2);
+    });
+}
+
+/// The PreToolUse hook for Claude Code, Codex and Devin CLI (same format): the tool call on stdin,
 /// refused with exit 2 when it is a shell command running a raw kill or starting an agent
 /// program outside herdr. Anything it cannot read passes.
 pub fn hook(stdin: &str) -> Option<String> {
@@ -1826,6 +1845,7 @@ pub(super) mod tests {
                 "hook signal",
                 "hook answered",
                 "hook look",
+                "hook brief",
                 "hook mail",
                 "hook unread",
                 "tell",
@@ -2870,6 +2890,51 @@ pub(super) mod tests {
             ("image_gen", json!({})),
         ] {
             assert_eq!(call(tool, input), Err(GROK_UNKNOWN_CALL), "{tool}");
+        }
+    }
+
+    /// Grok Build 2.0.25's web calls, by the names and inputs its guard was asked with.
+    fn grok_asks(tool: &str, input: serde_json::Value) -> Result<String, &'static str> {
+        let call = json!({"toolName": tool, "cwd": "/w", "toolInput": input,
+                          "toolInputTruncated": false});
+        from_grok(&call.to_string(), None)
+    }
+
+    #[test]
+    fn groks_web_search_passes() {
+        let passed = grok_asks("web_search", json!({ "query": "rust release" })).unwrap();
+        assert_eq!(hook(&passed), None);
+    }
+
+    #[test]
+    fn groks_page_tool_is_refused() {
+        let page = json!({ "url": "https://example.com/" });
+        assert_eq!(grok_asks("web_fetch", page), Err(GROK_UNKNOWN_CALL));
+    }
+
+    #[test]
+    fn a_tool_of_groks_nobody_knows_is_refused() {
+        for input in [json!({ "query": "x" }), json!({})] {
+            assert_eq!(grok_asks("made_up_tool", input), Err(GROK_UNKNOWN_CALL));
+        }
+    }
+
+    #[test]
+    fn a_name_that_only_looks_like_groks_web_search_is_refused() {
+        for name in [
+            "web_search_2",
+            "my_web_search",
+            "mcp__x__web_search",
+            "Web_Search",
+            "WebSearch",
+            "web-search",
+            " web_search",
+            "web_search\n",
+            "web_search/web_fetch",
+            "",
+        ] {
+            let query = json!({ "query": "x" });
+            assert_eq!(grok_asks(name, query), Err(GROK_UNKNOWN_CALL), "{name:?}");
         }
     }
 

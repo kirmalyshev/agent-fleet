@@ -843,6 +843,7 @@ impl Host {
                     pane: None,
                     worktree: None,
                     error: Some("the agent is gone; its stale claim is resolved".into()),
+                    model: None,
                 }))
                 .re(&id),
             )
@@ -1469,7 +1470,7 @@ impl Host {
             )) => {
                 let stash = match &o {
                     crate::retire::Outcome::Stashed(f) => {
-                        format!("; changes stashed in {}", f.display())
+                        format!("; changes stashed in {f}")
                     }
                     _ => String::new(),
                 };
@@ -1549,12 +1550,18 @@ impl Host {
             && !found.is_empty()
             && let Ok(f) = crate::retire::save_patch(tree, &patches, &name, &found)
         {
-            let fixed = patches.join(format!("{}-uncommitted.patch", name.replace('/', "-")));
-            if std::fs::rename(&f, &fixed).is_ok() {
-                wrote.push(format!("changes in {}", fixed.display()));
-            } else {
-                wrote.push(format!("changes in {}", f.display()));
-            }
+            let fix = |f: PathBuf, what: &str| {
+                let fixed = patches.join(format!("{}-{what}.patch", name.replace('/', "-")));
+                match std::fs::rename(&f, &fixed) {
+                    Ok(()) => fixed,
+                    Err(_) => f,
+                }
+            };
+            let fixed = crate::retire::Saved {
+                file: fix(f.file, "uncommitted"),
+                staged: f.staged.map(|f| fix(f, "staged")),
+            };
+            wrote.push(format!("changes in {fixed}"));
         }
         (!wrote.is_empty()).then(|| wrote.join(" and "))
     }
@@ -2144,6 +2151,7 @@ mod tests {
             pane: ok.then(|| "p".into()),
             worktree: ok.then(|| "/w/a".into()),
             error: (!ok).then(|| "x".into()),
+            model: None,
         }))
         .re(&request.id);
         let mut evs = vec![request, result];
@@ -2810,6 +2818,7 @@ mod tests {
                 pane: Some("w:1".into()),
                 worktree: Some("/wt/free".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(ask.id.clone());
@@ -3074,6 +3083,7 @@ mod tests {
             pane: Some("w:9".into()),
             worktree: Some("/w/d".into()),
             error: None,
+            model: None,
         });
         let ev = Envelope::new(
             Actor {
@@ -3356,6 +3366,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: Some(format!("worktree.create: {error}")),
+                    model: None,
                 }),
             )
             .re(&ask.id);
@@ -3518,6 +3529,7 @@ mod tests {
                 pane: None,
                 worktree: Some(wt.to_string_lossy().into_owned()),
                 error: None,
+                model: None,
             }),
         )
         .re(&ask.id);
@@ -3601,6 +3613,7 @@ mod tests {
                     pane: Some("w:9".into()),
                     worktree: Some(wt.to_string_lossy().into_owned()),
                     error: None,
+                    model: None,
                 }),
             )
             .re(&ask.id);
@@ -4271,6 +4284,7 @@ mod tests {
                 pane: Some("w:9".into()),
                 worktree: Some(wt.to_string_lossy().into_owned()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req.id);
@@ -4410,6 +4424,7 @@ mod tests {
                 pane: None,
                 worktree: Some(tree),
                 error: None,
+                model: None,
             }),
         )
         .re(&ask.id);
@@ -4593,6 +4608,7 @@ mod tests {
             pane: None,
             worktree: Some(wt.to_string_lossy().into_owned()),
             error: None,
+            model: None,
         });
         let mut answer = Envelope::new(by(), "p", answer).re(&ask.id);
         let long_ago = chrono::Utc::now() - chrono::Duration::hours(30);
@@ -5059,6 +5075,7 @@ mod tests {
                     pane: Some("w:10".into()),
                     worktree: Some(wt.to_string_lossy().into_owned()),
                     error: None,
+                    model: None,
                 }),
             )
             .re(&ask.id);

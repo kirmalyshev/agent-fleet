@@ -913,7 +913,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   const {now, later, gone} = inboxOrder(live);
   // With nothing in it the prompt is the page; a hub without the prompt has the empty state.
   const isEmpty = !!board.given && !onGoals.count && isEmptyInbox(all, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
-  const waiting = live.filter(i => !folded(i, mine[i.id])).length;
+  const waiting = live.filter(i => !i.isKept && !folded(i, mine[i.id])).length;
   // A card is long: a few now, the rest after the paint. A link to one has them all at once.
   let left = useGrowing(live.length + sent.length, 4, address.card !== null);
   const take = (items: Item[]) => {
@@ -989,7 +989,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       {onGoals.suggested}
       {board.given && (
         <div style={{width: '100%', maxWidth: isEmpty && hasNone ? 680 : 'none', marginInline: 'auto'}}>
-          <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />
+          <SentTasks given={board.given} token={token} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />
         </div>
       )}
     </VStack>

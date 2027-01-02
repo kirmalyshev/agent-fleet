@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 use super::Program;
 use crate::event::AgentState;
 
-pub(crate) use super::claude::CLAUDE_TRUST_CAUSE;
+pub(crate) use super::claude::{CLAUDE_OFFER_CAUSE, CLAUDE_TRUST_CAUSE, CLAUDE_WOULD_ASK};
 pub(crate) use super::codex::{HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE, limit_reset};
 pub(crate) use super::devin::{queued_text, reset_at};
 

@@ -676,7 +676,10 @@ impl Hub {
                 (events, said.join("; "), "these words cannot be changed so")
             }
             Action::ChangeYes { proposal, .. } => {
-                let d = GoalChangeAccepted { goal: id };
+                let d = GoalChangeAccepted {
+                    goal: id,
+                    said: None,
+                };
                 let events = vec![at(Known::GoalChangeAccepted(d), Some(proposal))];
                 (
                     events,
@@ -1912,7 +1915,7 @@ impl Hub {
 
     /// The board shows the held presses, and no event says when they change.
     fn holds_changed(&mut self) {
-        self.board_cache = [None, None];
+        self.board_cache = [None, None, None];
         self.waiters.changed();
     }
 

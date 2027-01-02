@@ -4,18 +4,20 @@ use serde_json::{Value, json};
 use super::*;
 use crate::event::*;
 
-pub(super) const ROOT: &str = "agent:h/s/root";
-pub(super) const LEAD: &str = "agent:h/s/lead";
+mod groups;
+
+pub(in crate::hub) const ROOT: &str = "agent:h/s/root";
+pub(in crate::hub) const LEAD: &str = "agent:h/s/lead";
 const IDLE: &str = "agent:h/s/idle";
 const WORKER: &str = "agent:h/s/worker";
 
-pub(super) struct Log {
-    pub(super) s: State,
+pub(in crate::hub) struct Log {
+    pub(in crate::hub) s: State,
     at: DateTime<Utc>,
 }
 
 impl Log {
-    pub(super) fn new() -> Self {
+    pub(in crate::hub) fn new() -> Self {
         let mut l = Log {
             s: State::default(),
             at: "2026-01-05T10:00:00Z".parse().unwrap(),
@@ -786,6 +788,48 @@ fn a_row_whose_lead_was_at_work_a_while_ago_says_who_and_when() {
             json!({"goals": 1, "moving": 1, "waiting": 0, "stuck": 0})
         );
     }
+}
+
+/// #3254: one that is no lead has ten minutes, and what it was told is said with its own time.
+#[test]
+fn a_row_whose_agent_was_told_something_says_so_until_it_has_not_answered() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.owned("task:p/1", "goal:a", WORKER);
+    for state in [AgentState::Working, AgentState::Done] {
+        let turn = Known::AgentState(AgentStateChanged {
+            agent: WORKER.into(),
+            state,
+            session: None,
+            bg_job: None,
+        });
+        l.say("host:h", turn, None);
+    }
+    let says = |l: &Log, line: &str, text: &str| {
+        let row = l.board()["rows"][0].clone();
+        assert_eq!(row["holds"]["text"], text, "{row}");
+        assert_eq!(row["holds"]["line"], line, "{row}");
+        let mark = if line == "moves" { "working" } else { "idle" };
+        assert_eq!(row["mark"], mark, "{row}");
+        row["holds"]["since"].is_string()
+    };
+    l.at += Duration::minutes(7);
+    assert!(!says(&l, "moves", "worker was at work 7 min ago"));
+    let tell = Known::MsgSent(crate::event::MsgSent {
+        to: WORKER.into(),
+        kind: "FYI".into(),
+        reference: "task:p/1".into(),
+        text: "look at it".into(),
+        closes: vec![],
+        group: None,
+        answer_by: None,
+    });
+    l.say(LEAD, tell, None);
+    l.at += Duration::minutes(3);
+    assert!(!says(&l, "moves", "worker was told something 3 min ago"));
+    l.at += Duration::minutes(7);
+    let after = "worker was told something and has not answered";
+    assert!(says(&l, "stuck", after), "with its time");
 }
 
 /// #3035: a paused goal is counted apart, and "In order" offers nothing of it, nor of one before

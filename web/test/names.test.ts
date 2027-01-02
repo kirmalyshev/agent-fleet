@@ -10,7 +10,7 @@ const TODAY = '2026-03-22';
 test('the lists stand in the agreed order, a part under its whole', () => {
   const kinds = kindsOf(namesOf(), TODAY, week);
   assert.deepEqual(kinds.map(k => `${k.isPart ? '  ' : ''}${k.title}`), [
-    'Goals reached', '  2 still open', 'Your decisions', 'Tasks finished', '  5 of them ended with a report, not a change',
+    'Goals reached', '  2 still open', 'Your decisions', 'Tasks finished', '  5 of them ended with a report, no change seen',
     'Changes merged', '  52 of them first sent back by another agent', 'Agents’ folders cleaned up', 'Questions settled by agents, not by you',
   ]);
   assert.equal(kinds.find(k => k.id === 'tasks')!.marked, 'The 8 that asked you');

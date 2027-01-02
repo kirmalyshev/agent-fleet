@@ -115,6 +115,7 @@ pub(crate) fn path(data_dir: &Path) -> PathBuf {
 
 /// The settings, for the program at `program` in `fleet`.
 fn settings(program: &Path, fleet: &Fleet<'_>, var: impl Fn(&str) -> Option<String>) -> Value {
+    let guard = crate::lean::guard::entry(program);
     let program = sh_quote(&program.to_string_lossy());
     let mut hooks = crate::lean::hooks(&program);
     let answered = json!({ "matcher": "AskUserQuestion", "hooks": [
@@ -124,9 +125,7 @@ fn settings(program: &Path, fleet: &Fleet<'_>, var: impl Fn(&str) -> Option<Stri
     }
     let look = json!({ "matcher": "Bash", "hooks": [
         { "type": "command", "command": format!("{program} hook look || true") }] });
-    if let Some(before) = hooks["PreToolUse"].as_array_mut() {
-        before.push(look);
-    }
+    hooks.insert("PreToolUse".into(), json!([guard, look]));
     let mut env: serde_json::Map<String, Value> = self::env(fleet, var)
         .into_iter()
         .map(|(k, v)| (k, v.into()))
@@ -400,12 +399,13 @@ mod tests {
         assert_eq!(v["env"]["AGENT_FLEET_HOST"], "box");
         assert_eq!(v["env"]["AGENT_FLEET_HUB"], "http://hub:1");
         let text = v["hooks"].to_string();
-        for hook in ["signal", "unread", "bash", "answered", "look"] {
+        for hook in ["signal", "unread", "answered", "look"] {
             assert!(
                 text.contains(&format!("'/opt/a b/agent-fleet' hook {hook}")),
                 "{hook}: {text}"
             );
         }
+        assert_eq!(crate::lean::guard::named_in(&v).unwrap(), program);
         assert!(write(dir.path(), Path::new("/new/agent-fleet"), &fleet).unwrap());
     }
 }

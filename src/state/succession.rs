@@ -592,6 +592,7 @@ pub(crate) mod tests {
                 pane: Some(pane.into()),
                 worktree: None,
                 error: None,
+                model: None,
             });
             self.fold(HOST, body, Some(request));
         }

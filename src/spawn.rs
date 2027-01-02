@@ -6,7 +6,7 @@
 //! `spawn/pane.rs`; what it knows about each agent program is in `spawn/programs.rs`; fleet.toml
 //! itself is in `fleet_config.rs`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,9 +41,9 @@ use crate::ended::NotProved;
 use crate::fleet_config::*;
 use crate::git::text as git;
 use crate::lean::*;
-use crate::program::Program;
 use crate::program::screen::*;
-use crate::program::start::{At, Setup, claude_setup, setup_of};
+use crate::program::start::{At, Place, Setup, claude_setup, setup_of, unguarded};
+use crate::program::{Program, RENDERER_VARS, claude_version};
 use crate::rejects::*;
 use crate::retire::retire_in;
 
@@ -80,12 +80,15 @@ pub(crate) use crate::pane_setup::cargo_debuginfo_line;
 
 /// Follows the hub until the request's `spawn.result` arrives (10 min); fails on !ok.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()> {
-    let result = |s: State| s.spawns.get(id).and_then(|s| s.result().cloned());
+    let mut seen = None;
+    let result = |s: State| {
+        let answer = s.spawns.get(id).and_then(|s| s.result().cloned());
+        seen = Some(s);
+        answer
+    };
     let poll = Duration::from_secs(2);
     let done = crate::client::follow(|| client.state(), "spawn result", poll, WAIT, result).await?;
-    let r = done.map_err(|last| {
-        anyhow!("no spawn.result for {id} within 10 min — the host may be down{last}")
-    })?;
+    let r = done.map_err(|last| anyhow!("{}{last}", no_answer(seen.as_ref(), id, Utc::now())))?;
     if !r.ok {
         bail!("spawn failed: {}", r.error.unwrap_or_default());
     }
@@ -96,6 +99,55 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
         r.worktree.as_deref().unwrap_or("-")
     );
     Ok(())
+}
+
+/// What the asker is told when `spawn` stops waiting for the answer to `id`: only what the
+/// state it last saw shows. An older program skips a request it cannot read and says nothing
+/// (#2902), so that is named as possible, never as the cause.
+fn no_answer(state: Option<&State>, id: &str, now: DateTime<Utc>) -> String {
+    let head = format!("no spawn.result for {id} within 10 min");
+    let Some((s, sp)) = state.and_then(|s| Some((s, s.spawns.get(id)?))) else {
+        return format!("{head} — the host may be down");
+    };
+    let host = &sp.request.host;
+    let at = |t| crate::ui::at(now, t);
+    if let Some(start) = sp.start() {
+        // A restarted host takes an open start up again (`adopt_started`, #3290); one whose agent
+        // is not up is answered by `select` once it is this old (#729, #2487).
+        return format!(
+            "{head}: {host} began it at {} and has not answered: it may still be at work, or its \
+             agent has shown no turn yet. A start with no turn is answered by about {}. A host \
+             that restarted meanwhile takes it up again where the agent is up, and else answers \
+             \"host restarted\" from {}. Do not start it again before an answer: that can start \
+             two agents.",
+            at(start.at),
+            at(start.at + pane::GIVE_UP_AFTER),
+            at(start.at + CUTOFF_MIN_AGE)
+        );
+    }
+    let report = s.hosts.get(host);
+    let why = match report.filter(|h| now - h.ts <= crate::state::HOST_DOWN_AFTER) {
+        None => format!("The hub has no recent report from {host}: it may be down."),
+        Some(h) => {
+            let update = match h.homebrew {
+                true => "brew upgrade agent-fleet".to_string(),
+                false => format!("agent-fleet self-update --host {host}"),
+            };
+            let runs = match h.commit.as_deref() {
+                Some(c) => format!("The host runs {}, which", c.get(..12).unwrap_or(c)),
+                None => "The host names no commit, and its program".into(),
+            };
+            format!(
+                "{runs} may be older than this request: `{update}` updates it. It may also be \
+                 busy with another start."
+            )
+        }
+    };
+    format!(
+        "{head}: {host} has not taken the request. {why} It can still start until {}: a second \
+         spawn before then can start two agents.",
+        at(sp.since + REQUEST_MAX_AGE)
+    )
 }
 
 // ---------- the host executes ----------
@@ -126,6 +178,60 @@ struct Done {
     worktree: String,
     /// The branch the fresh tree was made on, when not the requested one (#1155).
     branch: Option<String>,
+    /// What is to be said of a start that the guard does not reach.
+    unguarded: Option<String>,
+    /// No turn of the first message was seen yet: how to keep looking.
+    open: Option<Proving>,
+}
+
+/// What a look at a start left open asks.
+struct Proving {
+    kind: String,
+    pane: String,
+    since: DateTime<Utc>,
+    session: Option<crate::first_turn::Watch>,
+    /// The brief's text: never quoted back from the screen.
+    brief: String,
+    /// The profile's config still asked about the folder when the start was left open. Judged
+    /// then, so a failure names the trust also where the person gave it meanwhile, and the
+    /// coordinator hears that the start can be made (#3346).
+    asked: bool,
+}
+
+/// One start left open, kept by the process that made it. After a restart of the host it is
+/// adopted, or answered failed with its pane untouched.
+pub(crate) struct OpenStart {
+    state: pane::LeftOpen,
+    sp: Spawn,
+    made: Made,
+    done: Done,
+    proving: Proving,
+}
+
+/// Whether `tree` is a checkout of its own, no linked worktree.
+pub(crate) fn is_checkout(tree: &str) -> bool {
+    Path::new(tree).join(".git").is_dir()
+}
+
+/// Said in the host's log, and to who started it unless their own command did
+/// (`cli::spawns`): a host's own handoff has no command, and another machine does not know that
+/// this one runs its agents in T3 Code.
+async fn say_unguarded(host: &Host, sp: &Spawn, why: &str) {
+    let r = &sp.request;
+    eprintln!("agent-fleet host: spawn {}: {why}", r.name);
+    let here = format!("agent:{}/", host.cfg.host);
+    let by_hand = !sp.by.starts_with("host:");
+    if by_hand && (host.cfg.mux.has_shell() || sp.by.starts_with(&here)) {
+        return;
+    }
+    let to = match (is_agent_id(&sp.by), &r.lead) {
+        (true, _) => sp.by.clone(),
+        (false, Some(lead)) => lead.clone(),
+        (false, None) => COORDINATOR.into(),
+    };
+    let about = format!("unguarded:{}", r.agent);
+    let text = format!("{} on {}: {why}", r.name, host.cfg.host);
+    host.tell_ref(to, "INFO", &about, text).await;
 }
 
 async fn worktree_create(
@@ -185,6 +291,7 @@ fn tree_kept(host: &Host, path: &str, own: &str) -> Option<String> {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }));
             s.apply(&failed.re(own).into_event());
         }
@@ -513,6 +620,25 @@ async fn fetch(checkout: &Path, args: &[&str], left: &mut Duration) -> Result<()
     Ok(())
 }
 
+/// The checkout of `r`'s repository here and the command to type, where the config of `r`'s
+/// profile still asks about that folder (#3346). A file that does not load says nothing.
+fn trust_missing(host: &Host, r: &SpawnRequested) -> Option<(PathBuf, String)> {
+    let checkout = host.cfg.checkouts_now().ok()?.remove(&r.repo)?;
+    let (cfg, _) = load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+    let command = crate::lean::trust_asked(cfg.profiles.get(&r.profile)?, &checkout)?;
+    Some((checkout, command))
+}
+
+/// What a start that failed to show a turn or its input box also says where the profile's config
+/// still asks about the folder: claude's first screens come ahead of that question, and no check
+/// of the screen knows them (#3346).
+fn trust_unasked(prof: &Profile, checkout: &Path) -> String {
+    match crate::lean::trust_asked(prof, checkout) {
+        Some(_) => format!("{CLAUDE_TRUST_CAUSE}. "),
+        None => String::new(),
+    }
+}
+
 /// The whole request: worktree or workspace, ready, env scrub, agent start, brief. `made`
 /// accumulates what was created so the caller can hand it back on failure.
 async fn run_spawn(
@@ -545,7 +671,10 @@ async fn run_spawn(
     check_wire_fields(&checkout, r).await?;
     let mut grok_program = None;
     if prof.kind == "grok" {
-        grok::admit(&prof.args, r.in_place).with_context(|| format!("profile {:?}", r.profile))?;
+        // A handoff may name a checkout as its tree and say nothing of it.
+        let named = r.worktree.as_deref().is_some_and(is_checkout);
+        grok::admit(&prof.args, r.in_place || named)
+            .with_context(|| format!("profile {:?}", r.profile))?;
         if !host.cfg.mux.has_shell() {
             bail!("grok needs a pane with a shell, for the agent's own HOME");
         }
@@ -632,11 +761,15 @@ async fn run_spawn(
         && claude_trusts_tree(c, &checkout, &tree) == Some(false)
     {
         bail!(
-            "Claude Code would ask to trust {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder",
+            "{CLAUDE_WOULD_ASK} {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder; nothing retries this: once it is trusted, the coordinator is told to spawn again",
             r.repo,
             host.cfg.host,
             crate::lean::trust_command(&checkout, c, h, &prof.unset_env)
         );
+    }
+    // T3 Code takes no arguments for its claude, so no settings of the fleet's either.
+    if claude_setup(&prof.kind) && host.cfg.mux.has_shell() {
+        crate::lean::guard::admitted(prof.env.get("PATH").map(String::as_str)).await?;
     }
     let mut other_branch = None;
     let mut fetching = fetch_time();
@@ -1053,6 +1186,7 @@ async fn run_spawn(
             level: r.level,
             scratch: scratch.as_deref(),
             args: &prof.args,
+            given: shell,
         })?;
         prof.args.extend(more);
     }
@@ -1063,7 +1197,22 @@ async fn run_spawn(
             let mut mcp = prof.mcp.clone();
             mcp.extend(r.mcp.iter().filter(|n| !prof.mcp.contains(n)).cloned());
             let received = crate::files::received(&host.cfg.data_dir);
+            let path = prof.env.get("PATH").cloned();
+            // Only claude is asked: a hung one must not hold another program's start.
+            let version = match setup {
+                Setup::Claude => {
+                    tokio::task::spawn_blocking(move || claude_version(path.as_deref()))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                _ => None,
+            };
             let keep = Keep {
+                version: version.as_deref(),
+                renderer_by_env: (RENDERER_VARS.iter())
+                    .any(|v| prof.env.contains_key(*v) || prof.env_file.contains_key(*v)),
+                folder: None,
                 received: Some(&received),
                 mcp: &mcp,
                 checkout: Some(&checkout),
@@ -1073,6 +1222,43 @@ async fn run_spawn(
         }
         _ => bail!("lean start: no home or scratch dir for {}", r.agent),
     };
+    // Last, with every argument it will have: nothing is typed any more but the start. The file
+    // that answers is the one the pane starts, and it is asked with the variables it starts with.
+    let pane = made.pane.as_deref().unwrap_or_default();
+    let (env, unset) = (&prof.env, &prof.unset_env);
+    let mut program = crate::program::start::found(&prof.kind, env, None);
+    let proof = Program::of(&prof.kind).and_then(|p| Some((p.process, p.start.proof?.env)));
+    let checked = match (&grok_program, proof, &program) {
+        (Some(file), ..) => Some((crate::kill::GROK, file, &[][..])),
+        (None, Some((word, vars)), Some(file)) if shell => Some((word, file, vars)),
+        _ => None,
+    };
+    let checked = match checked {
+        None => None,
+        Some((word, file, vars)) => Some(Checked {
+            word,
+            file: file.clone(),
+            bin: crate::tmpdir::bin(&r.agent)
+                .with_context(|| format!("{word}: no folder for its link"))?,
+            vars,
+        }),
+    };
+    let mut told = None;
+    if let Some(c) = &checked {
+        told = Some(c.first(&host.cfg.mux, pane, &r.name).await?);
+        program = Some(c.link());
+    }
+    let more = crate::program::start::proved(
+        &prof.kind,
+        program,
+        told.clone(),
+        &prof.args,
+        &wt,
+        env,
+        unset,
+    )
+    .await?;
+    prof.args.extend(more);
     let pane = made.pane.as_deref().unwrap_or_default();
     // A coordinator or a lead (#1538), whichever brief file it was rendered from.
     let brief = match r.level {
@@ -1102,6 +1288,15 @@ async fn run_spawn(
                 .map(|p| ("AGENT_FLEET_PROJECT".to_string(), p.clone())),
         );
         shellless_brief(&brief, &vars)
+    };
+    // Written before the start, so that the program's first message can name it (#3290).
+    let named = match crate::program::start::first_message(&prof.kind) {
+        Some(form) if shell && !prof.args.iter().any(|a| a == "--") => {
+            let file = brief_file(&r.agent, &brief)?;
+            let line = crate::program::start::brief_line(&file, &r.name);
+            Some((form, line, file))
+        }
+        _ => None,
     };
     // Before the start: a host that dies during it still knows what it started.
     let mut fleet_env = identity.clone();
@@ -1136,21 +1331,62 @@ async fn run_spawn(
         },
     );
     made.recorded = true;
+    // After the record: a later start must not be given the line again.
+    if let Some((form, line, _)) = &named {
+        // The fleet's own words, never a person's (`typed`).
+        crate::typed::note(&host.cfg.data_dir, line);
+        prof.args
+            .extend(form.iter().map(|a| a.replace("{line}", line)));
+    }
+    let session = named.as_ref().and_then(|(_, _, file)| {
+        // The folder the pane's shell names, else the profile's, else the usual one.
+        let shells = |name: &str| told.as_ref().and_then(|t| t.get(name)?.clone());
+        session_watch(&prof, shells, home.as_deref()?, &wt, file)
+    });
+    let mut open = None;
     // No doorbell lands in the brief, from before the agent can be rung (#2714).
     let _briefing = host.briefing(pane);
     let mut tries = 0;
     let started = Utc::now();
+    let mut again = false;
     let sent = loop {
-        agent_start(host, &r.name, &prof, pane).await?;
+        // A line was typed since: the shell tells anew what this start meets.
+        if again
+            && let Some(c) = &checked
+            && Some(c.told(&host.cfg.mux, pane, &r.name).await?) != told
+        {
+            bail!("the pane's shell changed between two starts, so it is not started again");
+        }
+        again = true;
+        if let Err(e) = agent_start(host, &r.name, &prof, pane).await {
+            // A second start of a program that ended at once: the multiplexer still holds its
+            // name, which says nothing of what happened (#3290).
+            if tries > 0 && format!("{e:#}").contains("agent_name_taken") {
+                let screen = screen_tail(&host.cfg.mux, pane).await;
+                let look = named.as_ref().map(|_| format!(". {LOOK}"));
+                bail!(
+                    "{NO_TURN_SEEN}{}; the pane's last lines:\n{}",
+                    look.unwrap_or_default(),
+                    without_brief(&screen, &brief).trim_end()
+                );
+            }
+            return Err(e);
+        }
         host.program_started(&r.agent);
         // #2237: a command the shell dropped, or a program that ended at once.
         // A role declared since is the agent's own word that it runs: never a second start then.
+        // Nor once it reported a prompt: its brief went with the first start (#3290).
         if shell
             && program_missing(&host.cfg.mux, pane).await
             && !declared_role(host, &r.agent, started).await
+            && !host.reported_prompt(&r.agent, &prof.kind, started)
         {
             if tries > 0 {
-                bail!(not_started(&host.cfg.mux, pane).await);
+                let why = not_started(&host.cfg.mux, pane).await;
+                match named {
+                    Some(_) => bail!("{why}\n{LOOK}."),
+                    None => bail!(why),
+                }
             }
             tries += 1;
             pane_interrupt(&host.cfg.mux, pane, &r.name)
@@ -1158,7 +1394,13 @@ async fn run_spawn(
                 .context("ctrl-c before the agent.start retry")?;
             continue;
         }
-        let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
+        let sent = match named {
+            Some(_) => {
+                let session = session.as_ref();
+                first_message_taken(host, r, &prof.kind, pane, started, session).await
+            }
+            None => brief_send(host, r, &brief, &prof.kind, pane).await,
+        };
         // #799: a start whose typed command got a stray `~` is cleared and made once more. Only
         // where the processes show the shell alone: what is typed into a program that runs
         // reaches it as messages. Where that cannot be told there is no retry.
@@ -1166,6 +1408,7 @@ async fn run_spawn(
             && !matches!(sent, Ok(Brief::Taken { .. }))
             && tries == 0
             && !declared_role(host, &r.agent, started).await
+            && !host.reported_prompt(&r.agent, &prof.kind, started)
             && mangled_start(&prof.kind, &screen_tail(&host.cfg.mux, pane).await)
             && shell_alone(&host.cfg.mux, pane).await == Some(true)
         {
@@ -1191,10 +1434,38 @@ async fn run_spawn(
     } else {
         String::new()
     };
-    if let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
+    // Its own error below: a screen quoted here could hold the brief (#3290).
+    let no_key = matches!(sent, Ok(Brief::Ended { .. } | Brief::Unread { .. }));
+    if !no_key && let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
         bail!("{cause}; the screen:\n{screen}");
     }
     match sent {
+        Ok(stop @ (Brief::Ended { .. } | Brief::Unread { .. })) => {
+            // Once it was typed, never word it as if nothing had happened.
+            let why = match stop {
+                // Given with the start, so a turn may have begun unseen.
+                Brief::Ended { typed: false } if named.is_some() => {
+                    format!("{NO_TURN_SEEN}. {LOOK}")
+                }
+                Brief::Ended { typed: false } => {
+                    "the program ended before it took the brief".to_string()
+                }
+                Brief::Ended { typed: true } => format!(
+                    "the program ended after the brief was typed and may not have read it: the \
+                     shell may have run lines of it. {LOOK}"
+                ),
+                Brief::Unread { typed: false } => {
+                    "the pane's processes cannot be read, so the brief was not typed".to_string()
+                }
+                _ => {
+                    format!("the pane's processes cannot be read after the brief was typed. {LOOK}")
+                }
+            };
+            bail!(
+                "{why}; the pane's last lines:\n{}",
+                without_brief(&screen, &brief).trim_end()
+            );
+        }
         Ok(Brief::Taken { .. }) => {}
         Ok(Brief::Blocked { cause }) => {
             let file = grok_program
@@ -1203,16 +1474,106 @@ async fn run_spawn(
                 .collect::<String>();
             bail!("{cause}{file}; the screen:\n{screen}")
         }
-        Ok(Brief::NeverTook) => bail!("the agent never took the brief; the screen:\n{screen}"),
+        // The program runs and may still begin: left open, and looked at on every pass.
+        Ok(Brief::NeverTook) if named.is_some() => {
+            open = Some(Proving {
+                kind: prof.kind.clone(),
+                pane: pane.to_string(),
+                since: started,
+                session,
+                brief,
+                asked: crate::lean::trust_asked(&prof, &checkout).is_some(),
+            });
+        }
+        Ok(Brief::NeverTook) => bail!(
+            "{}the agent never took the brief; the screen:\n{screen}",
+            trust_unasked(&prof, &checkout)
+        ),
         Ok(Brief::RunFailed { why }) => bail!("the agent's first run failed: {why}"),
         Ok(_) => bail!("the brief is undelivered; the screen:\n{screen}"),
-        Err(e) => bail!("{e:#}; the screen:\n{screen}"),
+        Err(e) => bail!(
+            "{}{e:#}; the screen:\n{screen}",
+            trust_unasked(&prof, &checkout)
+        ),
     }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
+        unguarded: unguarded(
+            &prof.kind,
+            r.level,
+            Place {
+                checkout: is_checkout(&answer_wt),
+                given: shell,
+            },
+        ),
         worktree: answer_wt,
         branch: other_branch,
+        open,
     })
+}
+
+/// What is known of a program that ended after a start that carried its brief.
+const NO_TURN_SEEN: &str = "the program ended and no turn of it was seen";
+
+/// What a person does before a task whose brief an agent may have read is given out again.
+const LOOK: &str = "Before you give the task out again, look at the lines below, and at the \
+                    worktree if it is still there (one with changes is kept)";
+
+/// Where the session files of `prof`'s program say that the brief in `file` began a turn.
+fn session_watch(
+    prof: &Profile,
+    shells: impl Fn(&str) -> Option<String>,
+    home: &Path,
+    tree: &str,
+    file: &Path,
+) -> Option<crate::first_turn::Watch> {
+    let files = Program::of(&prof.kind)?.start.session_file?;
+    let root = shells(files.env)
+        .map(std::ffi::OsString::from)
+        .or_else(|| {
+            crate::fleet_config::profile_env_value(
+                &prof.env,
+                &prof.unset_env,
+                home,
+                files.env,
+                |name| std::env::var_os(name),
+            )
+        })
+        .map_or_else(|| home.join(files.dot), PathBuf::from);
+    Some(crate::first_turn::Watch {
+        files,
+        root,
+        tree: tree.to_string(),
+        brief: file.to_string_lossy().into_owned(),
+    })
+}
+
+/// `brief` in a file of `agent`'s scratch that only this user reads, in a folder of its own.
+fn brief_file(agent: &str, brief: &str) -> Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let scratch = crate::tmpdir::dir(agent)
+        .with_context(|| format!("no scratch folder for {agent}'s brief"))?;
+    let file = crate::lean::reminder::brief_path(&scratch);
+    let dir = scratch.join(crate::lean::BRIEF_DIR);
+    let write = || -> std::io::Result<()> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)?
+            .write_all(brief.as_bytes())
+    };
+    write().with_context(|| format!("write the brief to {}", file.display()))?;
+    Ok(file)
 }
 
 /// Whether `agent` has declared a role of its own since `since`: the host writes one only after
@@ -1859,6 +2220,7 @@ async fn write_reject(
             pane: None,
             worktree: left,
             error: Some(error.to_string()),
+            model: None,
         }))
         .re(id);
     answer.id = event.to_string();
@@ -1993,6 +2355,42 @@ async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
     agent["pane_id"].as_str().map(str::to_string)
 }
 
+/// What a host that was restarted can still ask of a first message: the program's report of a
+/// prompt, or the line in its session file. The folder is the profile's or the usual one, not what
+/// the pane's shell named, so no proof here says nothing: nothing is closed for it.
+async fn turn_left_proof(host: &Host, r: &SpawnRequested, since: DateTime<Utc>) -> bool {
+    let checkout = host
+        .cfg
+        .checkouts_now()
+        .ok()
+        .and_then(|mut c| c.remove(&r.repo));
+    let Some(Ok((_, prof))) = checkout.map(|c| host_profile(&c, host.cfg.config_dir.as_deref(), r))
+    else {
+        return false;
+    };
+    if crate::program::start::first_message(&prof.kind).is_none() {
+        return false;
+    }
+    if host.reported_prompt(&r.agent, &prof.kind, since) {
+        return true;
+    }
+    let (Some(tree), Some(scratch)) = (
+        adopted_worktree(host, r, since).await,
+        crate::tmpdir::dir(&r.agent),
+    ) else {
+        return false;
+    };
+    // A test reads nothing of the machine's home.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        crate::tmpdir::home()
+    };
+    let file = crate::lean::reminder::brief_path(&scratch);
+    home.and_then(|home| session_watch(&prof, |_| None, &home, &tree, &file))
+        .is_some_and(|w| w.shows(since))
+}
+
 /// Answers a started spawn whose pane is already up. The pane alone proves nothing: a host that
 /// died between `agent.start` and the brief left an agent at an empty prompt, so adoption also
 /// needs the agent seen `working` since the start. What cannot be proved within
@@ -2022,7 +2420,7 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
             .any(|x| x.request.agent == r.agent && x.since > sp.since);
     let proof = if later {
         Err("a later request names this agent")
-    } else if !reached_working(events, &r.agent, since) {
+    } else if !reached_working(events, &r.agent, since) && !turn_left_proof(host, r, since).await {
         Err("the agent was not seen working since the request")
     } else {
         let pane = match start {
@@ -2048,7 +2446,10 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
         Ok(p) => p,
         Err(missing) => {
             if over {
-                let why = unproven(missing);
+                let mut why = unproven(missing);
+                if start.is_some() && trust_missing(host, r).is_some() {
+                    why = format!("{CLAUDE_TRUST_CAUSE}. {why}");
+                }
                 eprintln!("agent-fleet host: spawn {id}: {why}");
                 reject(host, id, sp, &why, state).await;
             }
@@ -2086,6 +2487,7 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
             pane: Some(pane),
             worktree: Some(worktree),
             error: None,
+            model: None,
         }))
         .re(id);
     // Never spooled: a success the hub has not taken must not move tasks or close an agent.
@@ -2129,6 +2531,7 @@ async fn start_and_run(
     state: &State,
     run: &str,
     seen: &mut HashSet<String>,
+    open: &mut BTreeMap<String, OpenStart>,
 ) {
     match host.view() {
         Ok(v) => match v.state.spawns.get(id) {
@@ -2184,7 +2587,7 @@ async fn start_and_run(
         run: run.to_string(),
     });
     if host.publish(host.presence(started).re(id)).await {
-        execute(host, id, sp, state, busy).await;
+        execute(host, id, sp, state, busy, open).await;
     } else {
         seen.remove(id);
         eprintln!("agent-fleet host: spawn {id}: start not recorded, retrying");
@@ -2194,7 +2597,14 @@ async fn start_and_run(
 /// Executes one `spawn.requested` and answers it with `spawn.result`.
 /// `_busy` is the caller's guard: it was taken before `spawn.started` was written, so a restart
 /// that begins meanwhile waits for this spawn and never strands its start (#503).
-pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Busy<'_>) {
+pub async fn execute(
+    host: &Host,
+    id: &str,
+    sp: &Spawn,
+    state: &State,
+    _busy: Busy<'_>,
+    open: &mut BTreeMap<String, OpenStart>,
+) {
     let r = &sp.request;
     // Nothing launches on a tree a retire owns, read from the log now, not from `state`, the
     // snapshot this request was taken from (#505). No view of the log launches nothing either.
@@ -2268,43 +2678,247 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     }
     let mut made = Made::default();
     match run_spawn(host, id, r, &mut made, state).await {
-        Ok(done) => {
-            let result = || {
-                host.presence(Known::SpawnResult(SpawnResult {
-                    branch: done.branch.clone(),
-                    agent: host.agent_id(crate::agent_id::short(&r.agent)),
-                    ok: true,
-                    pane: Some(done.pane.clone()),
-                    worktree: Some(done.worktree.clone()),
-                    error: None,
-                }))
-                .re(id)
-            };
-            // The success counts once the fold has it. A retire that claimed the tree while this
-            // spawn ran refuses it (#505): it is sent again once that retire has ended, else the
-            // spawn is undone and answered failed, and the old agent, its tasks and the role stay.
-            host.publish(result()).await;
-            if success_refused(host, id) == Some(true)
-                && host.view().is_ok_and(|v| !retire_owns_real(&v.state, r))
-            {
-                host.publish(result()).await;
+        Ok(mut done) => match done.open.take() {
+            Some(proving) => {
+                host.hold_briefing(&proving.pane);
+                let start = OpenStart {
+                    state: pane::LeftOpen::Quiet,
+                    sp: sp.clone(),
+                    made,
+                    done,
+                    proving,
+                };
+                open.insert(id.to_string(), start);
             }
-            let landed = match success_refused(host, id) {
-                Some(false) => true,
-                Some(true) => {
-                    undo(host, r, &made).await;
-                    reject(host, id, sp, "a retire owns the tree", state).await;
-                    return;
-                }
-                // Unverified: only work the hub itself proves may move; the old one is not closed.
-                None => false,
-            };
-            finish_up(host, sp, landed).await;
-        }
+            None => answer_up(host, id, sp, &done, &made, state).await,
+        },
         Err(err) => {
             undo(host, r, &made).await;
             reject(host, id, sp, &tail(&format!("{err:#}")), state).await;
         }
+    }
+}
+
+/// Answers a start whose agent took its brief.
+async fn answer_up(host: &Host, id: &str, sp: &Spawn, done: &Done, made: &Made, state: &State) {
+    let r = &sp.request;
+    let result = || {
+        host.presence(Known::SpawnResult(SpawnResult {
+            branch: done.branch.clone(),
+            agent: host.agent_id(crate::agent_id::short(&r.agent)),
+            ok: true,
+            pane: Some(done.pane.clone()),
+            worktree: Some(done.worktree.clone()),
+            error: None,
+            model: None,
+        }))
+        .re(id)
+    };
+    // The success counts once the fold has it. A retire that claimed the tree while this
+    // spawn ran refuses it (#505): it is sent again once that retire has ended, else the
+    // spawn is undone and answered failed, and the old agent, its tasks and the role stay.
+    host.publish(result()).await;
+    if success_refused(host, id) == Some(true)
+        && host.view().is_ok_and(|v| !retire_owns_real(&v.state, r))
+    {
+        host.publish(result()).await;
+    }
+    let landed = match success_refused(host, id) {
+        Some(false) => true,
+        Some(true) => {
+            undo(host, r, made).await;
+            reject(host, id, sp, "a retire owns the tree", state).await;
+            return;
+        }
+        // Unverified: only work the hub itself proves may move; the old one is not closed.
+        None => false,
+    };
+    finish_up(host, sp, landed).await;
+    if let Some(why) = &done.unguarded {
+        say_unguarded(host, sp, why).await;
+    }
+}
+
+/// Whether the turn of an open start's first message began.
+async fn open_turn(host: &Host, o: &OpenStart) -> bool {
+    let (r, p) = (&o.sp.request, &o.proving);
+    declared_role(host, &r.agent, p.since).await
+        || pane::turn_began(host, r, &p.kind, p.since, p.session.as_ref()).await
+}
+
+async fn open_look(host: &Host, o: &OpenStart, now: DateTime<Utc>) -> Option<pane::Look> {
+    use pane::Look;
+    let p = &o.proving;
+    if open_turn(host, o).await {
+        return Some(Look::TurnBegan);
+    }
+    let sock = &host.cfg.mux;
+    let bare = at_bare_shell(sock, &p.pane).await == Some(true);
+    let info = herdr_call(sock, "pane.process_info", json!({ "pane_id": p.pane })).await;
+    let gone = bare
+        || info
+            .as_ref()
+            .is_err_and(|e| crate::mux::mux_gone(e, &["pane_not_found", "terminal_not_found"]));
+    let screen = crate::pane_shell::screen_text(sock, &p.pane).await;
+    let over = now - p.since >= pane::GIVE_UP_AFTER;
+    let end = match &screen {
+        _ if gone => Some(Look::Gone),
+        // A pane that cannot be asked about is not closed.
+        Err(_) if over => return Some(unanswered(host, o).await),
+        Ok(_) if over && info.is_err() => return Some(unanswered(host, o).await),
+        Ok(screen) => blocking_screen(Some(&p.kind), screen)
+            .map(Look::Dialog)
+            .or(over.then_some(Look::TimeUp)),
+        Err(_) => None,
+    };
+    match end {
+        // What follows closes the pane: asked once more.
+        Some(_) if open_turn(host, o).await => Some(Look::TurnBegan),
+        Some(end) => Some(end),
+        None => (o.state == pane::LeftOpen::Quiet && now - p.since >= pane::SAY_AFTER)
+            .then_some(Look::SayTime),
+    }
+}
+
+/// The last word on a start whose time is up and whose pane cannot be asked about: the proofs
+/// that need no multiplexer.
+async fn unanswered(host: &Host, o: &OpenStart) -> pane::Look {
+    let (r, p) = (&o.sp.request, &o.proving);
+    let proven = declared_role(host, &r.agent, p.since).await
+        || host.reported_prompt(&r.agent, &p.kind, p.since)
+        || p.session.as_ref().is_some_and(|s| s.shows(p.since));
+    if proven {
+        pane::Look::TurnBegan
+    } else {
+        pane::Look::NoAnswer
+    }
+}
+
+/// One look at every start left open, all at once and each within `OPEN_LOOK_CAP`, so none holds
+/// the others or the host's pass.
+async fn look_at_open(
+    host: &Host,
+    state: &State,
+    open: &mut BTreeMap<String, OpenStart>,
+    now: DateTime<Utc>,
+) {
+    // Answered by somebody else: nothing is left to do for it, and nothing of it is touched.
+    open.retain(|id, o| {
+        let waits = state.spawns.get(id).is_some_and(|s| s.result().is_none());
+        if !waits {
+            host.release_briefing(&o.proving.pane);
+        }
+        waits
+    });
+    let looks = futures_util::future::join_all(open.iter().map(|(id, o)| async move {
+        let look = match tokio::time::timeout(OPEN_LOOK_CAP, open_look(host, o, now)).await {
+            Ok(look) => look,
+            // Before the time is up a look that did not end says nothing.
+            Err(_) if now - o.proving.since >= pane::GIVE_UP_AFTER => {
+                Some(unanswered(host, o).await)
+            }
+            Err(_) => None,
+        };
+        (id.clone(), look)
+    }))
+    .await;
+    for (id, look) in looks {
+        let Some(next) = look.and_then(|l| open.get(&id)?.state.next(l)) else {
+            continue;
+        };
+        if next == pane::LeftOpen::Said {
+            if let Some(o) = open.get_mut(&id) {
+                o.state = next;
+                say_not_known(host, &id, o).await;
+            }
+            continue;
+        }
+        // An end is never retried, so a drain waits for it (as in `adopt_started`). Where one has
+        // begun the start is left as it is: the next process adopts it.
+        let Some(_busy) = host.busy_guard(format!("open start {id}")) else {
+            continue;
+        };
+        let Some(o) = open.remove(&id) else { continue };
+        host.release_briefing(&o.proving.pane);
+        end_open(host, &id, o, next, state).await;
+    }
+}
+
+const OPEN_LOOK_CAP: Duration = Duration::from_secs(10);
+
+async fn end_open(host: &Host, id: &str, o: OpenStart, end: pane::LeftOpen, state: &State) {
+    use pane::LeftOpen;
+    let trust = match o.proving.asked {
+        true => format!("{CLAUDE_TRUST_CAUSE}. "),
+        false => String::new(),
+    };
+    let why = match end {
+        LeftOpen::Taken => return answer_up(host, id, &o.sp, &o.done, &o.made, state).await,
+        LeftOpen::Ended(None) => format!("{trust}{NO_TURN_SEEN}. {LOOK}"),
+        LeftOpen::Ended(Some(cause)) => format!("{cause}. {LOOK}"),
+        LeftOpen::GivenUp => format!(
+            "{trust}no turn of it was seen in {} minutes and its pane was closed. {LOOK}",
+            pane::GIVE_UP_AFTER.num_minutes()
+        ),
+        // Nothing is closed or undone for a pane nobody could look at.
+        LeftOpen::Unseen => {
+            let why = format!(
+                "{trust}no turn of it was seen and its pane could not be looked at, so nothing \
+                 was closed. Look at the pane, and close it, before you give the task out again."
+            );
+            return reject(host, id, &o.sp, &why, state).await;
+        }
+        LeftOpen::Quiet | LeftOpen::Said => return,
+    };
+    let screen = screen_tail(&host.cfg.mux, &o.proving.pane).await;
+    let screen = without_brief(&screen, &o.proving.brief);
+    let why = format!("{why}; the pane's last lines:\n{}", screen.trim_end());
+    undo(host, &o.sp.request, &o.made).await;
+    reject(host, id, &o.sp, &tail(&why), state).await;
+}
+
+async fn say_not_known(host: &Host, id: &str, o: &OpenStart) {
+    let r = &o.sp.request;
+    let trust = trust_missing(host, r);
+    let to = match (is_agent_id(&o.sp.by), &r.lead) {
+        (true, _) => Some(o.sp.by.clone()),
+        (false, lead) => lead.clone(),
+    };
+    // A person is needed: then somebody hears it in any case.
+    let to = to.or_else(|| {
+        let root = || Some(host.view().ok()?.state.coordinator()?.to_string());
+        trust.as_ref().and_then(|_| root())
+    });
+    let Some(to) = to else { return };
+    let by = (o.proving.since + pane::GIVE_UP_AFTER).format("%H:%MZ");
+    let wait = format!(
+        "Do not start this task again, under this name or another, until the answer comes: by {by} \
+         at the latest."
+    );
+    // `BLOCKED` rings; an `INFO` of a host is kept off the doorbell (`Msg::silent`).
+    let (kind, text) = match trust {
+        Some((checkout, command)) => {
+            let missing = crate::lean::trust_sentence(&r.repo, &checkout, &command);
+            let text = format!(
+                "not known yet whether {} began: most likely it stands at Claude Code's first \
+                 screens and \
+                 its pane stays open. {missing} Only the person can do that: pass it on to them \
+                 and wait for the start's answer. {wait}",
+                r.agent
+            );
+            ("BLOCKED", text)
+        }
+        None => {
+            let text = format!(
+                "not known yet whether {} began: no turn of it has been seen. Its pane stays \
+                 open. {wait}",
+                r.agent
+            );
+            ("INFO", text)
+        }
+    };
+    if !host.tell_ref(to, kind, id, text).await {
+        eprintln!("agent-fleet host: spawn {id}: nobody was told that its start is not known");
     }
 }
 
@@ -3162,6 +3776,7 @@ pub(crate) struct Seen {
     run: String,
     booted: DateTime<Utc>,
     finished_lost: bool,
+    open: BTreeMap<String, OpenStart>,
 }
 
 impl Default for Seen {
@@ -3171,6 +3786,7 @@ impl Default for Seen {
             run: ulid::Ulid::new().to_string(),
             booted: Utc::now(),
             finished_lost: false,
+            open: BTreeMap::new(),
         }
     }
 }
@@ -3214,10 +3830,13 @@ pub(crate) async fn serve(host: &Arc<Host>, state: &State, events: &[Event], see
     }
     let (me, session) = (&host.cfg.host, &host.cfg.session);
     for id in adoptable(state, me, session, &seen.run, &seen.ids, Utc::now()) {
-        if let Some(sp) = state.spawns.get(&id) {
+        if let Some(sp) = state.spawns.get(&id)
+            && !seen.open.contains_key(&id)
+        {
             adopt_started(host, &id, sp, state, events).await;
         }
     }
+    look_at_open(host, state, &mut seen.open, Utc::now()).await;
     for id in lost {
         if let Some(sp) = state.spawns.get(&id) {
             // First hand back what the cut-off attempt took, then answer for it: once the
@@ -3243,7 +3862,21 @@ pub(crate) async fn serve(host: &Arc<Host>, state: &State, events: &[Event], see
     }
     for id in todo {
         if let Some(sp) = state.spawns.get(&id) {
-            start_and_run(host, &id, sp, state, &seen.run, &mut seen.ids).await;
+            // None is begun while the host has its most open: it is taken on a later pass.
+            if seen.open.len() >= pane::MAX_OPEN {
+                seen.ids.remove(&id);
+                continue;
+            }
+            start_and_run(
+                host,
+                &id,
+                sp,
+                state,
+                &seen.run,
+                &mut seen.ids,
+                &mut seen.open,
+            )
+            .await;
         }
     }
 }
@@ -3322,27 +3955,7 @@ async fn grok_prepare(
     )
     .await
     .context("grok HOME export")?;
-    // The pane has a `PATH` of its own: it must start the file that was checked, not the first
-    // `grok` it finds.
-    let bin = scratch.join("bin");
-    let link = bin.join(crate::kill::GROK);
-    std::fs::create_dir_all(&bin).context("grok: make the agent's bin")?;
-    if let Err(e) = std::fs::remove_file(&link)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e).context("grok: replace the link");
-    }
-    std::os::unix::fs::symlink(program, &link).context("grok: link the checked program")?;
-    pane_run_confirmed(
-        &host.cfg.mux,
-        pane,
-        &r.name,
-        "grok PATH export",
-        &path_first_line(&bin),
-        &resolves_guard(crate::kill::GROK, &link),
-    )
-    .await
-    .context("grok PATH export")
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3384,6 +3997,86 @@ pub(crate) mod tests {
         assert!(b.starts_with("do it\n\n"));
         assert!(b.contains("AGENT_FLEET_AGENT=w-1 AGENT_FLEET_PROJECT=proj"));
         assert_eq!(super::shellless_brief("do it", &[]), "do it");
+    }
+
+    /// A request of host `h` asked ten minutes ago, and the state a waiting `spawn` last saw:
+    /// `heard` is how long ago `h` reported.
+    fn unanswered(now: DateTime<Utc>, heard: i64) -> (State, String) {
+        let mut e =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        e.ts = now - chrono::Duration::minutes(10);
+        let id = e.id.clone();
+        let mut s = State::fold(std::slice::from_ref(&e));
+        let mut h = machine_host(0.0);
+        h.ts = now - chrono::Duration::minutes(heard);
+        h.commit = Some("0123456789abcdef0123456789abcdef01234567".into());
+        s.hosts.insert(req(None).host, h);
+        (s, id)
+    }
+
+    /// #2902: a live host that never took the request is named, with what it runs, how to
+    /// update it and until when the request can still start.
+    #[test]
+    fn a_spawn_nobody_took_names_the_host_and_until_when_it_can_start() {
+        let now = Utc::now();
+        let (mut s, id) = unanswered(now, 1);
+        let host = req(None).host;
+        let said = no_answer(Some(&s), &id, now);
+        let until = crate::ui::at(now, now + chrono::Duration::minutes(5));
+        for part in [
+            format!("{host} has not taken the request"),
+            "runs 0123456789ab, which may be older than this request".into(),
+            format!("`agent-fleet self-update --host {host}`"),
+            format!("can still start until {until}"),
+            "two agents".into(),
+        ] {
+            assert!(said.contains(&part), "{part}: {said}");
+        }
+        assert!(!said.contains("may be down"), "{said}");
+
+        s.hosts.get_mut(&host).unwrap().homebrew = true;
+        let said = no_answer(Some(&s), &id, now);
+        assert!(said.contains("brew upgrade agent-fleet"), "{said}");
+
+        let (s, id) = unanswered(now, 30);
+        let said = no_answer(Some(&s), &id, now);
+        assert!(said.contains("may be down"), "{said}");
+        assert!(said.contains("two agents"), "{said}");
+        assert!(!said.contains("older"), "{said}");
+    }
+
+    /// #2487: a start the host began is no old program's, and one a restart cut off is answered
+    /// once it is old enough.
+    #[test]
+    fn a_spawn_begun_and_not_answered_says_when_a_restarted_host_answers() {
+        let now = Utc::now();
+        let (mut s, id) = unanswered(now, 1);
+        let host = req(None).host;
+        let begun = Known::SpawnStarted(SpawnStarted {
+            agent: req(None).agent,
+            run: "r".into(),
+        });
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{host}"),
+        };
+        let mut e = Envelope::new(by, "p", begun).into_event();
+        e.ts = now - chrono::Duration::minutes(9);
+        e.re = Some(id.clone());
+        s.apply(&e);
+        let said = no_answer(Some(&s), &id, now);
+        let at = |m| crate::ui::at(now, now + chrono::Duration::minutes(m));
+        for part in [
+            format!("{host} began it at {}", at(-9)),
+            format!("answered by about {}", at(6)),
+            "takes it up again where the agent is up".into(),
+            format!("\"host restarted\" from {}", at(11)),
+            "Do not start it again".into(),
+            "two agents".into(),
+        ] {
+            assert!(said.contains(&part), "{part}: {said}");
+        }
+        assert!(!said.contains("older"), "{said}");
     }
 
     #[test]
@@ -3776,6 +4469,7 @@ pub(crate) mod tests {
                 pane: Some("w:1".into()),
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -3809,6 +4503,11 @@ pub(crate) mod tests {
         script: Mutex<BTreeMap<String, Vec<Value>>>,
         /// Runs on each call's method before the reply: a test's way to change the log mid-spawn.
         on_call: OnCall,
+        /// The setup lines typed so far, after what the pane's start-up files did: the shell that
+        /// tells what a start meets has run them.
+        shell: Mutex<Vec<String>>,
+        /// What the pane's shell runs at each prompt.
+        at_prompt: Mutex<String>,
     }
 
     type OnCall = Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>;
@@ -3831,13 +4530,18 @@ pub(crate) mod tests {
                     if let Some(f) = f.on_call.lock().unwrap().as_ref() {
                         f(&m);
                     }
+                    if let Some(text) = req["params"]["text"].as_str() {
+                        f.typed(text);
+                    }
                     let reply = {
                         let mut sc = f.script.lock().unwrap();
                         // A ready claude input box: a spawn's screen reads show it unless scripted.
                         let blank =
                             json!({"result": {"type": "pane_read", "read": {"text": READY_BOX}}});
-                        // herdr names a shell for every live pane; pid 1 holds no session.
-                        let shell = json!({"result": {"process_info": {"shell_pid": 1}}});
+                        // herdr names a shell for every live pane and what is in front of it:
+                        // here a program. Pid 1 holds no session.
+                        let shell = json!({"result": {"process_info": {
+                            "shell_pid": 1, "foreground_process_group_id": 7}}});
                         // A styled read draws the box's suggestion dim, so it is no draft.
                         let styled = req["params"]["format"] == "ansi";
                         let blank = match styled {
@@ -3872,6 +4576,25 @@ pub(crate) mod tests {
                 });
             }
         }
+        fn typed(&self, text: &str) {
+            let mut shell = self.shell.lock().unwrap();
+            if ["export ", "unset ", "set +x"]
+                .iter()
+                .any(|s| text.starts_with(s))
+            {
+                shell.push(text.into());
+            }
+            if !text.contains("-told") {
+                return;
+            }
+            let late = self.at_prompt.lock().unwrap();
+            let lines = format!("{}\n{late}\n{text}\n", shell.join("\n"));
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", &lines]).env_remove("CODEX_HOME");
+            sh.env("HOME", crate::tmpdir::base().unwrap());
+            sh.output().unwrap();
+        }
+
         pub(crate) fn on(&self, f: impl Fn(&str) + Send + Sync + 'static) {
             *self.on_call.lock().unwrap() = Some(Box::new(f));
         }
@@ -3993,6 +4716,22 @@ prefix = "s-"
 [[rules]]
 profile = "devin"
 "#;
+
+    /// #3346: a start that showed no turn names the trust too, where the config still asks.
+    #[test]
+    fn a_failed_start_names_the_trust_only_where_claude_would_still_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let prof = |kind: &str| -> Profile {
+            toml::from_str(&format!(
+                "kind = \"{kind}\"\nenv = {{ CLAUDE_CONFIG_DIR = \"{}\" }}",
+                dir.path().join("none").display()
+            ))
+            .unwrap()
+        };
+        let said = trust_unasked(&prof("claude"), dir.path());
+        assert!(said.starts_with(CLAUDE_TRUST_CAUSE), "{said}");
+        assert_eq!(trust_unasked(&prof("codex"), dir.path()), "");
+    }
 
     pub(crate) fn fleet_toml(dir: &Path) {
         let d = dir.join(".agent-fleet");
@@ -4371,6 +5110,7 @@ profile = "devin"
             pane: None,
             worktree: Some(wt.into()),
             error: None,
+            model: None,
         }));
         s
     }
@@ -4430,6 +5170,7 @@ profile = "devin"
             pane: None,
             worktree: Some("/w/a".into()),
             error: Some("agent.wait: agent_not_running".into()),
+            model: None,
         }));
         let s = state_with(vec![left]);
         assert_eq!(
@@ -4444,6 +5185,7 @@ profile = "devin"
             pane: None,
             worktree: None,
             error: Some("x".into()),
+            model: None,
         }));
         assert_eq!(
             state_with(vec![bare]).retire_target("agent:h/s/b", "h"),
@@ -4809,6 +5551,7 @@ profile = "devin"
                 pane: Some("w:7".into()),
                 worktree: Some(wt.to_string_lossy().into_owned()),
                 error: None,
+                model: None,
             }));
             sp.set_answered_for_test(Some(sp.since));
             sp
@@ -4865,7 +5608,15 @@ profile = "devin"
         r.name = "coordinator".into();
         r.agent = "agent:h/s/coordinator".into();
         r.level = Some(Level::RootCoordinator);
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let res = result(&host).unwrap();
         assert!(!res.ok);
         let why = res.error.unwrap_or_default();
@@ -4898,7 +5649,15 @@ profile = "devin"
                 &[("workspace.create", vec![created(live.to_str().unwrap())])],
             )
             .await;
-            execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+            execute(
+                &host,
+                "req1",
+                &spawn_of(r),
+                &s,
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
             let res = result(&host).unwrap();
             if why.is_empty() {
                 assert!(res.ok, "{case}: {res:?}");
@@ -4926,7 +5685,15 @@ profile = "devin"
         )
         .await;
         let begun = crate::treelock::unfinished_add(&co);
-        execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &s,
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(begun.exists(), "another add under way");
 
         let res = result(&host).unwrap();
@@ -4984,7 +5751,15 @@ profile = "devin"
             &[("worktree.create", vec![err("already exists")])],
         )
         .await;
-        execute(&host, "req1", &spawn_of(r.clone()), &s, busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r.clone()),
+            &s,
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(!result(&host).unwrap().ok);
         assert_eq!(git(&co, &["rev-parse", "dv-7"]), tip, "the branch is kept");
 
@@ -4999,7 +5774,15 @@ profile = "devin"
             &["worktree", "add", "-q", held.to_str().unwrap(), "dv-7"],
         );
         let (host, stub) = run(dir.path(), &[]).await;
-        execute(&host, "req1", &spawn_of(r.clone()), &s, busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r.clone()),
+            &s,
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let res = result(&host).unwrap();
         assert!(
             res.error
@@ -5052,6 +5835,7 @@ profile = "devin"
             &spawn_of(replacement(&s, &sp, Tree::Fresh)),
             &s,
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -5196,7 +5980,15 @@ profile = "devin"
             taken["result"]["root_pane"]["pane_id"] = json!(pane);
             let (host, stub) = run(dir.path(), &[("worktree.create", vec![taken])]).await;
             let r = replacement(&s, &sp, Tree::Fresh);
-            execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+            execute(
+                &host,
+                "req1",
+                &spawn_of(r),
+                &s,
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
             let res = result(&host).unwrap();
             let e = res.error.clone().unwrap_or_default();
             assert!(e.contains("the pane of dv-7"), "down {down}: {res:?}");
@@ -5249,7 +6041,15 @@ profile = "devin"
             &[("worktree.create", vec![created(kept.to_str().unwrap())])],
         )
         .await;
-        execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &s,
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let res = result(&host).unwrap();
         let e = res.error.clone().unwrap_or_default();
         assert!(
@@ -5268,7 +6068,15 @@ profile = "devin"
         let (host, stub) = run(dir.path(), &[]).await;
         let mut r = req(None);
         r.name = "../s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let res = result(&host).unwrap();
         assert!(
             res.error
@@ -5302,7 +6110,15 @@ profile = "devin"
                 ],
             )
             .await;
-            execute(&host, "req1", &spawn_of(r), &s, busy(&host)).await;
+            execute(
+                &host,
+                "req1",
+                &spawn_of(r),
+                &s,
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
             let res = result(&host).unwrap();
             let e = res.error.clone().unwrap_or_default();
             assert!(
@@ -5516,7 +6332,15 @@ profile = "devin"
         ));
         let mut r = req(Some(wt.to_str().unwrap().into()));
         r.profile = "sonnet".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let got = result(&host).unwrap();
         assert!(!got.ok, "{got:?}");
         let why = got.error.unwrap();
@@ -5553,6 +6377,7 @@ profile = "devin"
                 pane: Some("w9:p2".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&asked.id)
@@ -5630,6 +6455,7 @@ profile = "devin"
                     pane: Some("w9:p2".into()),
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&asked.id)
@@ -5654,6 +6480,7 @@ profile = "devin"
                 pane: Some("w9:p1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&asked.id)
@@ -5823,6 +6650,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(stub.calls().contains(&"agent.start".to_string()));
@@ -5886,6 +6714,7 @@ profile = "devin"
             pane: Some("w:1".into()),
             worktree: r.worktree.as_deref().map(crate::scan::real),
             error: None,
+            model: None,
         }));
         host.replica
             .lock()
@@ -5948,7 +6777,15 @@ profile = "devin"
         let mut r = req(Some(link.to_str().unwrap().into()));
         r.replaces = Some("agent:h/s/dv-6".into());
         let id = asked(&host, &r);
-        execute(&host, &id, &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            &id,
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let calls = stub.calls();
         assert!(calls.contains(&"agent.start".to_string()), "{calls:?}");
         assert!(
@@ -5976,7 +6813,15 @@ profile = "devin"
         let (host, stub) = run(dir.path(), &[]).await;
         retire_claim(&host, &wt);
         let r = req(Some(link.to_str().unwrap().into()));
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
         let got = result(&host).unwrap();
         assert!(!got.ok && got.error.unwrap().contains("retire"));
@@ -5997,7 +6842,15 @@ profile = "devin"
             .unwrap();
         assert!(host.view().is_err());
         let r = req(Some(wt.to_str().unwrap().into()));
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
         let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
         let line = spool
@@ -6021,7 +6874,15 @@ profile = "devin"
         .await;
         retire_claim(&host, &wt);
         let r = req(Some(wt.to_str().unwrap().into()));
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
         let got = result(&host).unwrap();
         assert!(!got.ok && got.error.unwrap().contains("retire"));
@@ -6043,7 +6904,15 @@ profile = "devin"
         std::fs::create_dir(&spool).unwrap();
         let r = req(Some(wt.to_str().unwrap().into()));
         let sp = spawn_of(r.clone());
-        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &sp,
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
         assert!(
             results(&host).is_empty(),
@@ -6120,6 +6989,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert_eq!(
@@ -6141,6 +7011,7 @@ profile = "devin"
                 "agent.start",
                 "pane.process_info",
                 "agent.wait",
+                "pane.process_info",
                 "agent.prompt",
                 "pane.read"
             ])
@@ -6177,6 +7048,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -6210,6 +7082,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let r = result(&host).unwrap();
@@ -6228,7 +7101,15 @@ profile = "devin"
         .await;
         let mut r = req(None);
         r.in_place = true;
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
         assert!(!calls.contains(&"worktree.create".to_string()));
@@ -6305,6 +7186,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let r = &results()[0];
@@ -6321,6 +7203,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let r = &results()[1];
@@ -6356,6 +7239,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert_eq!(
@@ -6379,6 +7263,7 @@ profile = "devin"
                 "agent.start",
                 "pane.process_info",
                 "agent.wait",
+                "pane.process_info",
                 "agent.prompt",
                 "pane.read"
             ])
@@ -6402,7 +7287,15 @@ profile = "devin"
             let (host, stub) = run(dir.path(), &[("worktree.create", made)]).await;
             let mut r = req(None);
             r.level = Some(level);
-            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            execute(
+                &host,
+                "req1",
+                &spawn_of(r),
+                &State::default(),
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
             assert!(result(&host).unwrap().ok, "{level:?}");
             let calls = stub.calls.lock().unwrap().clone();
             let sent = calls.iter().find(|(m, _)| m == "agent.prompt").unwrap();
@@ -6415,6 +7308,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn an_unconfirmed_env_scrub_is_cleared_and_retried_before_the_agent_starts() {
+        let _typed = crate::program::start::TypedOnly::here();
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         let wt = co.join("wt");
@@ -6439,7 +7333,15 @@ profile = "devin"
         r.profile = "sonnet".into();
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let got = stub.calls.lock().unwrap().clone();
         let scrubs = got
             .iter()
@@ -6480,6 +7382,7 @@ profile = "devin"
                 "agent.wait",
                 // A claude screen is read before the brief too (#487).
                 "pane.read",
+                "pane.process_info",
                 "agent.prompt",
                 "pane.read"
             ])
@@ -6510,6 +7413,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert_eq!(
@@ -6552,6 +7456,7 @@ profile = "devin"
                 &spawn_of(req(None)),
                 &State::default(),
                 busy(&host),
+                &mut Default::default(),
             )
             .await;
             let calls = stub.calls();
@@ -6598,7 +7503,15 @@ profile = "devin"
         let mut said = Envelope::new(own, "p", role);
         said.ts = Utc::now() + chrono::Duration::minutes(1);
         host.client.write(&said).await.unwrap();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let calls = stub.calls();
         let starts = calls.iter().filter(|m| *m == "agent.start").count();
         assert_eq!(starts, 1, "{calls:?}");
@@ -6609,6 +7522,7 @@ profile = "devin"
     /// The screen shows the stray `~` of #799; the processes decide whether to type at all.
     #[tokio::test]
     async fn a_stray_tilde_is_retried_only_where_the_shell_is_known_to_be_alone() {
+        let _typed = crate::program::start::TypedOnly::here();
         let front = |pid: u32| {
             json!({ "result": { "process_info": {
                 "shell_pid": 1, "foreground_process_group_id": pid } } })
@@ -6641,13 +7555,127 @@ profile = "devin"
             r.profile = "sonnet".into();
             r.name = "s-7".into();
             r.agent = "agent:h/s/s-7".into();
-            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            execute(
+                &host,
+                "req1",
+                &spawn_of(r),
+                &State::default(),
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
             let calls = stub.calls();
             let first = calls.iter().position(|m| m == "agent.start").unwrap();
             let typed = calls[first..].iter().filter(|m| *m == "pane.send_input");
             let got = calls.iter().filter(|m| *m == "agent.start").count();
             assert_eq!(got, starts, "{calls:?}");
             assert_eq!(typed.count(), starts - 1, "{calls:?}");
+        }
+    }
+
+    /// #3290: no send and no Enter once the program has left the pane's shell alone, and none
+    /// where that cannot be told. The screen's lines of the brief stay out of the error.
+    #[tokio::test]
+    async fn a_brief_is_not_typed_unless_the_program_is_seen_in_front() {
+        let _typed = crate::program::start::TypedOnly::here();
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        let (on, gone, unread) = (front(7), front(1), json!({ "result": {} }));
+        let ended = "the program ended before it took the brief";
+        let after = "the program ended after the brief was typed and may not have read it: the \
+                     shell may have run lines of it. Before you give the task out again, look at \
+                     the lines below, and at the worktree if it is still there (one with changes \
+                     is kept)";
+        // The first look is the one after the start; then one before each key.
+        for (looks, sends, enters, why) in [
+            (vec![on.clone(), gone.clone()], 0, 0, ended),
+            (vec![on.clone(), on.clone(), gone.clone()], 1, 0, after),
+            (
+                vec![on.clone(), on.clone(), on.clone(), gone.clone()],
+                1,
+                1,
+                after,
+            ),
+            (
+                vec![on.clone(), unread.clone()],
+                0,
+                0,
+                "cannot be read, so the brief was not typed",
+            ),
+            (
+                vec![on.clone(), on.clone(), unread],
+                1,
+                0,
+                "cannot be read after the brief was typed. Before you give the task out again, \
+                 look at the lines below, and at the worktree if it is still there (one with \
+                 changes is kept)",
+            ),
+        ] {
+            let (calls, r) = program_spawn(
+                "codex",
+                &[
+                    ("pane.process_info", looks),
+                    (
+                        "pane.read",
+                        vec![pane_read("› Ask Codex\n› do it\ncodex: bye\n$ ")],
+                    ),
+                    ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                    ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                ],
+            )
+            .await;
+            let count = |m: &str| calls.iter().filter(|(c, _)| c == m).count();
+            assert_eq!(count("agent.prompt"), sends, "{calls:?}");
+            assert_eq!(count("agent.send_keys"), enters, "{calls:?}");
+            let error = r.error.unwrap();
+            assert!(!r.ok && error.contains(why), "{error}");
+            assert!(error.contains("codex: bye"), "{error}");
+            assert!(!error.contains("do it"), "{error}");
+        }
+    }
+
+    /// #3290, #487: no input box and a bare shell ends it there. A program seen in front by
+    /// a later look gets no key: its box was never seen.
+    #[tokio::test]
+    async fn no_box_and_a_bare_shell_types_nothing_whatever_is_seen_later() {
+        let _typed = crate::program::start::TypedOnly::here();
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        let (on, gone) = (front(7), front(1));
+        let (with_box, none) = (pane_read(READY_BOX), pane_read("$ "));
+        // The first look is the one after the start.
+        for (looks, reads, sends, why) in [
+            (
+                vec![on.clone(), gone.clone(), on.clone()],
+                vec![none.clone()],
+                0,
+                "ended before it took the brief",
+            ),
+            (
+                vec![on.clone(), on.clone(), gone, on.clone()],
+                vec![with_box, none],
+                1,
+                "ended after the brief was typed",
+            ),
+        ] {
+            let (calls, r) = program_spawn(
+                "claude",
+                &[
+                    ("pane.process_info", looks),
+                    ("pane.read", reads),
+                    ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ],
+            )
+            .await;
+            let count = |m: &str| calls.iter().filter(|(c, _)| c == m).count();
+            assert_eq!(count("agent.prompt"), sends, "{calls:?}");
+            assert_eq!(count("agent.send_keys"), 0, "{calls:?}");
+            let error = r.error.unwrap();
+            assert!(error.contains(why), "{error}");
         }
     }
 
@@ -6671,6 +7699,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert_eq!(
@@ -6692,9 +7721,11 @@ profile = "devin"
                 "agent.start",
                 "pane.process_info",
                 "agent.wait",
+                "pane.process_info",
                 "agent.prompt",
                 // the screen is read before the Enter (#489)
                 "pane.read",
+                "pane.process_info",
                 "agent.send_keys",
                 "agent.wait",
                 "pane.read"
@@ -6717,6 +7748,7 @@ profile = "devin"
     /// before the Enter as before the brief, and the spawn fails with the dialog's cause.
     #[tokio::test]
     async fn a_dialog_after_a_stalled_brief_gets_no_enter() {
+        let _typed = crate::program::start::TypedOnly::here();
         let (calls, r) = program_spawn(
             "codex",
             &[
@@ -6895,28 +7927,6 @@ profile = "devin"
         );
     }
 
-    /// The pane's line and its proof, run by a shell: another `grok` in front fails the guard.
-    #[test]
-    fn the_pane_is_proven_to_start_the_checked_grok() {
-        let d = tempfile::tempdir().unwrap();
-        let (bin, other) = (d.path().join("a bin"), d.path().join("other"));
-        for dir in [&bin, &other] {
-            std::fs::create_dir_all(dir).unwrap();
-            crate::write_script(&dir.join("grok"), "#!/bin/sh\n");
-        }
-        let run = |setup: String| {
-            let guard = resolves_guard("grok", &bin.join("grok"));
-            let out = std::process::Command::new("/bin/sh")
-                .args(["-c", &format!("{setup}; echo $((0{guard}))")])
-                .env("PATH", format!("{}:/usr/bin:/bin", other.display()))
-                .output()
-                .unwrap();
-            out.status.success()
-        };
-        assert!(run(path_first_line(&bin)));
-        assert!(!run(":".to_string()), "the other program is still first");
-    }
-
     /// The signed-out screen of Grok Build 2.0.25 (`tmux capture-pane`), art left out.
     #[tokio::test]
     async fn a_guarded_grok_starts_asking_and_a_signed_out_one_gets_no_key() {
@@ -7008,11 +8018,38 @@ profile = "devin"
         json!({"result": {"type": "pane_read", "read": {"text": text}}})
     }
 
+    /// #3253: the offer of the fullscreen renderer is named after the first slice of the wait,
+    /// and no key is sent to it.
+    #[tokio::test]
+    async fn a_spawn_stops_at_claudes_renderer_offer_without_a_key() {
+        let offer = "  Try the new fullscreen renderer?\n\n  ❯ 1. Yes, try it\n    2. Not now\n\n  enter to confirm · esc to cancel\n";
+        let (calls, r) = trusted_spawn(
+            "claude",
+            &[
+                ("agent.wait", vec![err("timeout")]),
+                ("pane.read", vec![pane_read(offer)]),
+            ],
+        )
+        .await;
+        let e = r.error.unwrap();
+        assert!(
+            e.starts_with("claude offers its fullscreen renderer"),
+            "{e}"
+        );
+        let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        // The look that saw the offer, and the last one before the pane closes (#3290).
+        assert_eq!(names.iter().filter(|m| **m == "agent.wait").count(), 2);
+        for key in ["agent.prompt", "agent.send_keys"] {
+            assert!(!names.contains(&key), "{names:?}");
+        }
+    }
+
     /// #487: a screen that never shows claude's input box gets no key, whatever it says.
     #[tokio::test]
     async fn claude_gets_no_key_until_its_input_box_shows() {
+        let _typed = crate::program::start::TypedOnly::here();
         let login = "  Select login method:\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account\n";
-        let (calls, r) = program_spawn("claude", &[("pane.read", vec![pane_read(login)])]).await;
+        let (calls, r) = trusted_spawn("claude", &[("pane.read", vec![pane_read(login)])]).await;
         let e = r.error.unwrap();
         assert!(e.starts_with("claude never showed its input prompt"), "{e}");
         assert!(
@@ -7090,6 +8127,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn a_hook_review_screen_after_the_brief_fails_the_spawn() {
+        let _typed = crate::program::start::TypedOnly::here();
         let (calls, r) = codex_spawn(&[(
             "pane.read",
             vec![
@@ -7109,6 +8147,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn an_unreadable_screen_before_the_brief_sends_no_brief() {
+        let _typed = crate::program::start::TypedOnly::here();
         let (calls, r) = codex_spawn(&[("pane.read", vec![err("pane_read_failed")])]).await;
         let e = r.error.unwrap();
         assert!(!r.ok);
@@ -7209,6 +8248,7 @@ profile = "devin"
                 started: None,
                 by: "agent:h/s/x".into(),
                 since: Utc::now(),
+                woken: None,
             },
         );
         assert_eq!(check_twice(&host, &s).await.kind, StuckCause::Held);
@@ -7274,6 +8314,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let r = result(&host).unwrap();
@@ -7325,6 +8366,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let e = result(&host).unwrap().error.unwrap();
@@ -7356,6 +8398,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         result(&host).unwrap().error.unwrap()
@@ -7396,7 +8439,15 @@ profile = "devin"
         let mut said = Envelope::new(own, "p", role);
         said.ts = Utc::now() + chrono::Duration::minutes(1);
         host.client.write(&said).await.unwrap();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let done = result(&host).unwrap();
         assert!(done.ok, "{:?}", done.error);
     }
@@ -7430,18 +8481,108 @@ profile = "devin"
         program_spawn("codex", script).await
     }
 
+    /// A claude whose guard cannot be found gets no tree and no pane; another program is not
+    /// asked for it.
+    #[tokio::test]
+    async fn no_claude_starts_without_its_guard() {
+        let base = crate::tmpdir::base().unwrap();
+        std::fs::create_dir_all(base.join("no-guard")).unwrap();
+        let (calls, r) = program_spawn("claude", &[]).await;
+        let e = r.error.unwrap();
+        assert!(
+            e.contains("claude is not started: the fleet's guard"),
+            "{e}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        let (calls, _) = program_spawn("codex", &[]).await;
+        assert!(calls.iter().any(|(m, _)| m == "worktree.create"));
+    }
+
     /// A spawn of profile `kind` (prefix `cx-`) against the stub, `script` after the worktree.
     pub(crate) async fn program_spawn(
         kind: &str,
         script: &[(&str, Vec<Value>)],
     ) -> (Vec<(String, Value)>, SpawnResult) {
+        let (_dir, host, stub, r) = program_setup(kind, script).await;
+        let open = &mut Default::default();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            open,
+        )
+        .await;
+        let calls = stub.calls.lock().unwrap().clone();
+        (calls, result(&host).unwrap())
+    }
+
+    /// Which config folder a claude profile of a test reads. `Home` is the test home, where no
+    /// `.claude.json` lies: claude would ask about the folder there.
+    enum ClaudeConfig<'a> {
+        Home,
+        Trusted,
+        At(&'a Path),
+    }
+
+    /// `program_spawn` with a made-up config that trusts the checkout.
+    async fn trusted_spawn(
+        kind: &str,
+        script: &[(&str, Vec<Value>)],
+    ) -> (Vec<(String, Value)>, SpawnResult) {
+        let (_dir, host, stub, r) = program_setup_with(kind, script, ClaudeConfig::Trusted).await;
+        let open = &mut Default::default();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            open,
+        )
+        .await;
+        let calls = stub.calls.lock().unwrap().clone();
+        (calls, result(&host).unwrap())
+    }
+
+    async fn program_setup(
+        kind: &str,
+        script: &[(&str, Vec<Value>)],
+    ) -> (tempfile::TempDir, Arc<Host>, Arc<Stub>, SpawnRequested) {
+        program_setup_with(kind, script, ClaudeConfig::Home).await
+    }
+
+    async fn program_setup_with(
+        kind: &str,
+        script: &[(&str, Vec<Value>)],
+        config: ClaudeConfig<'_>,
+    ) -> (tempfile::TempDir, Arc<Host>, Arc<Stub>, SpawnRequested) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
+        let config = match config {
+            ClaudeConfig::Home => None,
+            ClaudeConfig::At(folder) => Some(folder.to_path_buf()),
+            ClaudeConfig::Trusted => {
+                let folder = dir.path().join("claude-config");
+                std::fs::create_dir_all(&folder).unwrap();
+                let key = co.to_string_lossy().into_owned();
+                let said = json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+                std::fs::write(folder.join(".claude.json"), said.to_string()).unwrap();
+                Some(folder)
+            }
+        };
+        let env = config.map_or_else(String::new, |folder| {
+            format!("env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n", folder.display())
+        });
         // agy's spawn asks its version: this stand-in answers, never the machine's program.
         if kind == "agy" {
             let bin = crate::tmpdir::base().unwrap().join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
+        }
+        if kind == "codex" {
+            crate::program::codex_stand_in(None);
         }
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
@@ -7454,7 +8595,9 @@ profile = "devin"
         };
         std::fs::write(
             &toml_path,
-            format!("{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\n{browser}"),
+            format!(
+                "{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\n{browser}{env}"
+            ),
         )
         .unwrap();
         let wt = co.join("wt");
@@ -7466,9 +8609,7 @@ profile = "devin"
         r.profile = "codex".into();
         r.name = "cx-7".into();
         r.agent = "agent:h/s/cx-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
-        let calls = stub.calls.lock().unwrap().clone();
-        (calls, result(&host).unwrap())
+        (dir, host, stub, r)
     }
 
     fn waits(calls: &[(String, Value)]) -> Vec<Value> {
@@ -7479,8 +8620,483 @@ profile = "devin"
             .collect()
     }
 
+    /// #3290: claude and codex are started with a first message that names the brief's file, so
+    /// nothing of the brief is typed.
+    #[tokio::test]
+    async fn the_brief_is_a_file_the_first_message_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for kind in ["claude", "codex"] {
+            let (calls, r) = program_spawn(kind, &[]).await;
+            assert!(r.ok, "{kind}: {r:?}");
+            assert!(!calls.iter().any(|(m, _)| m == "agent.prompt"), "{calls:?}");
+            let (_, start) = calls.iter().find(|(m, _)| m == "agent.start").unwrap();
+            let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
+            let [.., dashes, line] = &args[..] else {
+                panic!("{args:?}")
+            };
+            assert_eq!(dashes, "--");
+            let says = "is the brief the fleet gives you, the agent cx-7:";
+            assert!(line.contains(says), "{line}");
+            let file = crate::tmpdir::dir("agent:h/s/cx-7")
+                .unwrap()
+                .join("brief/brief.md");
+            assert!(line.contains(&*file.to_string_lossy()), "{line}");
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(file.parent().unwrap()), 0o700);
+            let brief = std::fs::read_to_string(&file).unwrap();
+            assert!(brief.contains(&req(None).brief), "{brief}");
+            assert!(!line.contains(&req(None).brief), "{line}");
+        }
+    }
+
+    struct Left {
+        _dir: tempfile::TempDir,
+        host: Arc<Host>,
+        stub: Arc<Stub>,
+        state: State,
+        open: BTreeMap<String, OpenStart>,
+    }
+
+    impl Left {
+        async fn look(&mut self, after: chrono::Duration) {
+            let now = self
+                .open
+                .values()
+                .next()
+                .map_or_else(Utc::now, |o| o.proving.since);
+            look_at_open(&self.host, &self.state, &mut self.open, now + after).await;
+        }
+
+        fn script(&self, method: &str, says: Value) {
+            let mut script = self.stub.script.lock().unwrap();
+            script.insert(method.into(), vec![says]);
+        }
+
+        fn called(&self, method: &str) -> usize {
+            self.stub.calls().iter().filter(|m| *m == method).count()
+        }
+
+        /// How often whoever asked heard that no turn has been seen.
+        fn said(&self) -> usize {
+            let events = self.host.replica.lock().unwrap().all().unwrap();
+            let told = |e: &&Event| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.text.contains("not known yet"));
+            events.iter().filter(told).count()
+        }
+    }
+
+    /// A start of `kind` that showed no turn: `done` and `idle` are also what a program shows
+    /// that never started one.
+    async fn left_open(kind: &str) -> Left {
+        left_open_with(kind, ClaudeConfig::Home).await
+    }
+
+    async fn left_open_with(kind: &str, config: ClaudeConfig<'_>) -> Left {
+        let script = [("agent.wait", vec![err("timeout")])];
+        let (_dir, host, stub, r) = program_setup_with(kind, &script, config).await;
+        let sp = spawn_of(r);
+        let mut state = State::default();
+        state.spawns.insert("req1".into(), sp.clone());
+        let mut open = BTreeMap::new();
+        execute(&host, "req1", &sp, &state, busy(&host), &mut open).await;
+        Left {
+            _dir,
+            host,
+            stub,
+            state,
+            open,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_message_with_no_turn_seen_is_left_open() {
+        for kind in ["claude", "codex"] {
+            let left = left_open(kind).await;
+            assert_eq!(left.open.len(), 1, "{kind}");
+            assert!(result(&left.host).is_none(), "{kind}");
+            assert_eq!(left.called("pane.close"), 0);
+            assert_eq!(left.called("agent.start"), 1);
+            assert_eq!(left.called("agent.prompt"), 0);
+        }
+    }
+
+    fn tells_of(host: &Host, kind: &str) -> Vec<crate::event::MsgSent> {
+        let events = host.replica.lock().unwrap().all().unwrap();
+        let of = |e: Event| match e.body {
+            Body::Known(Known::MsgSent(m)) if m.kind == kind && m.reference == "req1" => Some(m),
+            _ => None,
+        };
+        events.into_iter().filter_map(of).collect()
+    }
+
+    /// #3346: a start at claude's first screens needs a person: its word rings, says the
+    /// command and who runs it, once; and its end names the trust, also where it was given
+    /// meanwhile.
+    #[tokio::test]
+    async fn an_open_start_that_needs_the_trust_says_so_once_and_at_its_end() {
+        let config = tempfile::tempdir().unwrap();
+        let folder = config.path().join("claude");
+        let mut left = left_open_with("claude", ClaudeConfig::At(&folder)).await;
+        left.look(pane::SAY_AFTER).await;
+        left.look(pane::SAY_AFTER).await;
+        let got = tells_of(&left.host, "BLOCKED");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(tells_of(&left.host, "INFO").is_empty());
+        assert_eq!(got[0].to, "agent:h/s/me");
+        for part in [
+            "not known yet whether",
+            "does not trust",
+            "CLAUDE_CONFIG_DIR=",
+            "Only the person can do that",
+            "Do not start this task again",
+        ] {
+            assert!(got[0].text.contains(part), "{part}: {}", got[0].text);
+        }
+
+        let co = left._dir.path().join("co").to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {co: {"hasTrustDialogAccepted": true}}});
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(".claude.json"), said.to_string()).unwrap();
+        left.look(pane::GIVE_UP_AFTER).await;
+        let error = result(&left.host).unwrap().error.unwrap();
+        assert!(error.starts_with(CLAUDE_TRUST_CAUSE), "{error}");
+    }
+
+    /// Where the trust is not in question, the word stays an `INFO` and the end names none.
+    #[tokio::test]
+    async fn an_open_start_of_a_program_with_no_trust_to_give_stays_as_it_was() {
+        let mut left = left_open("codex").await;
+        left.look(pane::SAY_AFTER).await;
+        assert_eq!(tells_of(&left.host, "INFO").len(), 1);
+        assert!(tells_of(&left.host, "BLOCKED").is_empty());
+        left.look(pane::GIVE_UP_AFTER).await;
+        let error = result(&left.host).unwrap().error.unwrap();
+        assert!(!error.contains(CLAUDE_TRUST_CAUSE), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_open_start_is_said_once_and_given_up_at_the_end() {
+        let mut left = left_open_with("claude", ClaudeConfig::Trusted).await;
+        left.look(chrono::Duration::seconds(30)).await;
+        assert_eq!(left.said(), 0);
+        left.look(pane::SAY_AFTER).await;
+        left.look(pane::SAY_AFTER).await;
+        assert_eq!(left.said(), 1);
+        assert_eq!(tells_of(&left.host, "INFO").len(), 1);
+        assert!(result(&left.host).is_none());
+        left.look(pane::GIVE_UP_AFTER).await;
+        let error = result(&left.host).unwrap().error.unwrap();
+        assert!(error.contains("its pane was closed"), "{error}");
+        assert!(left.open.is_empty());
+        assert_eq!(left.called("pane.close"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_proof_ends_an_open_start_well_also_at_the_last_moment() {
+        for after in [chrono::Duration::seconds(30), pane::GIVE_UP_AFTER] {
+            let mut left = left_open("claude").await;
+            reported(&left.host, "agent:h/s/cx-7", "claude", Utc::now());
+            left.look(after).await;
+            assert!(result(&left.host).unwrap().ok);
+            assert!(left.open.is_empty());
+            assert_eq!(left.called("pane.close"), 0);
+        }
+    }
+
+    /// The program ended or somebody closed its pane; or a dialog the fleet knows stands there.
+    #[tokio::test]
+    async fn a_gone_program_or_a_known_dialog_ends_an_open_start() {
+        let bare = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        for (method, says, why) in [
+            ("pane.process_info", bare, NO_TURN_SEEN),
+            ("pane.process_info", err("pane_not_found"), NO_TURN_SEEN),
+            ("pane.read", pane_read(CLAUDE_TRUST), "trust"),
+        ] {
+            let mut left = left_open("claude").await;
+            left.script(method, says);
+            left.look(chrono::Duration::seconds(30)).await;
+            let error = result(&left.host).unwrap().error.unwrap();
+            assert!(error.contains(why), "{error}");
+            assert!(left.open.is_empty());
+        }
+    }
+
+    /// A multiplexer that cannot be asked closes nothing: the start stays until its time is up,
+    /// then is answered failed.
+    #[tokio::test]
+    async fn an_open_start_whose_pane_cannot_be_looked_at_is_answered_and_nothing_closed() {
+        let mut left = left_open("claude").await;
+        left.script("pane.process_info", err("busy"));
+        left.script("pane.read", err("busy"));
+        left.look(chrono::Duration::seconds(30)).await;
+        assert_eq!(left.open.len(), 1);
+        left.look(pane::GIVE_UP_AFTER).await;
+        let error = result(&left.host).unwrap().error.unwrap();
+        assert!(error.contains("could not be looked at"), "{error}");
+        assert!(left.open.is_empty());
+        assert_eq!(left.called("pane.close"), 0);
+    }
+
+    /// A request answered meanwhile is dropped from the open ones and nothing of it is touched.
+    #[tokio::test]
+    async fn an_open_start_answered_elsewhere_is_left_alone() {
+        let mut left = left_open("claude").await;
+        left.state.spawns.clear();
+        left.look(pane::GIVE_UP_AFTER).await;
+        assert!(left.open.is_empty());
+        assert!(result(&left.host).is_none());
+        assert_eq!(left.called("pane.close"), 0);
+    }
+
+    #[tokio::test]
+    async fn no_start_is_begun_while_the_most_are_open() {
+        let mut left = left_open("claude").await;
+        let mut seen = Seen::default();
+        let first = left.open.remove("req1").unwrap();
+        let sp = first.sp.clone();
+        let (kind, pane_id) = (first.proving.kind.clone(), first.proving.pane.clone());
+        for n in 0..pane::MAX_OPEN {
+            let id = format!("open{n}");
+            left.state.spawns.insert(id.clone(), sp.clone());
+            let start = OpenStart {
+                state: pane::LeftOpen::Quiet,
+                sp: sp.clone(),
+                made: Made::default(),
+                done: Done {
+                    pane: pane_id.clone(),
+                    worktree: String::new(),
+                    branch: None,
+                    unguarded: None,
+                    open: None,
+                },
+                proving: Proving {
+                    kind: kind.clone(),
+                    pane: pane_id.clone(),
+                    since: Utc::now(),
+                    session: None,
+                    brief: String::new(),
+                    asked: false,
+                },
+            };
+            seen.open.insert(id, start);
+        }
+        left.state.spawns.clear();
+        for id in seen.open.keys() {
+            left.state.spawns.insert(id.clone(), sp.clone());
+        }
+        let mut next = sp.request.clone();
+        next.name = "cx-8".into();
+        next.agent = "agent:h/s/cx-8".into();
+        left.state.spawns.insert("req2".into(), spawn_of(next));
+        let starts = left.called("agent.start");
+        serve(&left.host, &left.state, &[], &mut seen).await;
+        assert_eq!(left.called("agent.start"), starts);
+        assert!(!seen.ids.contains("req2"));
+        assert_eq!(seen.open.len(), pane::MAX_OPEN);
+    }
+
+    #[tokio::test]
+    async fn a_program_gone_or_at_a_dialog_has_not_taken_its_first_message() {
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        for (script, why) in [
+            (
+                // In front at the look after the start, gone by the next.
+                ("pane.process_info", vec![front(7), front(1)]),
+                "the program ended and no turn of it was seen. Before you give the task out",
+            ),
+            (("pane.read", vec![pane_read(CLAUDE_TRUST)]), "trust"),
+        ] {
+            let (_, r) =
+                program_spawn("claude", &[("agent.wait", vec![err("timeout")]), script]).await;
+            let error = r.error.unwrap();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    /// A `prompt` of `agent` from `program`, reported at `ts`.
+    fn reported(host: &Host, agent: &str, program: &str, ts: DateTime<Utc>) {
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: agent.into(),
+        };
+        let signal = Known::AgentSignal(AgentSignal {
+            agent: agent.into(),
+            program: program.into(),
+            signal: "prompt".into(),
+            detail: None,
+        });
+        let mut event = Envelope::new(actor, "p", signal).into_event();
+        event.ts = ts;
+        host.replica.lock().unwrap().append(&event).unwrap();
+    }
+
+    /// The program's own report of the prompt is proof, whatever the screen's state says: also
+    /// one sent before the multiplexer could name the program. One older than the start is none.
+    #[tokio::test]
+    async fn a_reported_prompt_proves_a_first_message() {
+        let since = Utc::now();
+        let after = since + chrono::Duration::milliseconds(1);
+        let before = since - chrono::Duration::seconds(1);
+        for (program, ts, taken) in [
+            ("claude", after, true),
+            ("?", after, true),
+            ("?", before, false),
+            ("claude", before, false),
+            ("grok", after, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run(dir.path(), &[("agent.wait", vec![err("timeout")])]).await;
+            let mut r = req(None);
+            r.agent = "agent:h/s/cx-7".into();
+            reported(&host, &r.agent, program, ts);
+            let got = super::pane::first_message_taken(&host, &r, "claude", "w:1", since, None)
+                .await
+                .unwrap();
+            let got = matches!(got, super::Brief::Taken { .. });
+            assert_eq!(got, taken, "{program} {ts}");
+        }
+    }
+
+    /// A hand-off's successor runs as `<name>-next` until its ok: the replaced agent's own
+    /// prompt meanwhile proves nothing for it, and its brief is not written over.
+    #[tokio::test]
+    async fn the_replaced_agents_prompt_and_brief_are_not_its_successors() {
+        let (old, next) = ("agent:h/s/cx-7", "agent:h/s/cx-7-next");
+        let had = super::brief_file(old, "old").unwrap();
+        let new = super::brief_file(next, "new").unwrap();
+        assert_ne!(had, new);
+        assert_eq!(std::fs::read_to_string(had).unwrap(), "old");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run(dir.path(), &[("agent.wait", vec![err("timeout")])]).await;
+        let since = Utc::now();
+        for program in ["claude", "?"] {
+            reported(
+                &host,
+                old,
+                program,
+                since + chrono::Duration::milliseconds(1),
+            );
+        }
+        let mut r = req(None);
+        r.agent = next.into();
+        let got = super::pane::first_message_taken(&host, &r, "claude", "w:1", since, None)
+            .await
+            .unwrap();
+        assert!(matches!(got, super::Brief::NeverTook));
+    }
+
+    /// #3290: the first start carried the brief, so a program gone at the first look is not
+    /// started again once it reported a prompt.
+    #[tokio::test]
+    async fn no_second_start_once_the_first_message_was_reported() {
+        let gone = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        for (prompted, starts) in [(false, 2), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let wt = co.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let script = [
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("pane.process_info", vec![gone.clone()]),
+            ];
+            let (host, stub) = run(dir.path(), &script).await;
+            let mut r = req(None);
+            r.profile = "sonnet".into();
+            r.name = "s-7".into();
+            r.agent = "agent:h/s/s-7".into();
+            if prompted {
+                let later = Utc::now() + chrono::Duration::hours(1);
+                reported(&host, &r.agent, "?", later);
+            }
+            execute(
+                &host,
+                "req1",
+                &spawn_of(r),
+                &State::default(),
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
+            let started = stub.calls().iter().filter(|m| *m == "agent.start").count();
+            assert_eq!(started, starts, "prompted {prompted}");
+        }
+    }
+
+    /// Whatever would close the pane, the time, a dialog or a bare shell, the proof is asked
+    /// once more after it.
+    #[tokio::test]
+    async fn a_proof_at_the_last_look_still_counts() {
+        let bare = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        for (way, then) in [
+            ("the time", ("pane.read", vec![pane_read("")])),
+            ("a dialog", ("pane.read", vec![pane_read(CLAUDE_TRUST)])),
+            ("a bare shell", ("pane.process_info", vec![bare])),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            // The look before finds no turn; only the one after it finds `working`.
+            let late = vec![err("timeout"), json!({"result": {}})];
+            let (host, stub) = run(dir.path(), &[("agent.wait", late), then]).await;
+            let mut r = req(None);
+            r.agent = "agent:h/s/cx-7".into();
+            let got =
+                super::pane::first_message_taken(&host, &r, "claude", "w:1", Utc::now(), None)
+                    .await
+                    .unwrap();
+            assert!(matches!(got, super::Brief::Taken { .. }), "{way}");
+            let looks = stub.calls().iter().filter(|m| *m == "agent.wait").count();
+            assert_eq!(looks, 2, "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_screen_not_read_once_does_not_fail_a_first_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = [
+            ("pane.read", vec![err("busy"), pane_read("")]),
+            ("agent.wait", vec![err("timeout"), json!({"result": {}})]),
+        ];
+        let (host, stub) = run(dir.path(), &script).await;
+        let mut r = req(None);
+        r.agent = "agent:h/s/cx-7".into();
+        let got = super::pane::first_message_taken(&host, &r, "codex", "w:1", Utc::now(), None)
+            .await
+            .unwrap();
+        assert!(matches!(got, super::Brief::Taken { .. }));
+        // Read once and not, then asked again.
+        assert!(stub.calls().iter().filter(|m| *m == "agent.wait").count() > 1);
+    }
+
+    /// The multiplexer holds the name of a program that ended at once: a second start's
+    /// refusal says nothing of what happened. A name taken before the first keeps its words.
+    #[tokio::test]
+    async fn a_name_held_after_the_first_start_is_not_what_the_person_reads() {
+        let gone = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        let (took, held) = (json!({"result": {}}), err("agent_name_taken"));
+        for (starts, second) in [(vec![took, held.clone()], true), (vec![held], false)] {
+            let script = [
+                ("pane.process_info", vec![gone.clone()]),
+                ("pane.read", vec![pane_read("claude: bye")]),
+                ("agent.start", starts),
+            ];
+            let (_, r) = program_spawn("claude", &script).await;
+            let error = r.error.unwrap();
+            let plain = "the program ended and no turn of it was seen";
+            assert_eq!(error.contains(plain), second, "{error}");
+            assert_eq!(error.contains("agent_name_taken"), !second, "{error}");
+            assert_eq!(error.contains("claude: bye"), second, "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn a_codex_resting_at_done_gets_its_brief() {
+        let _typed = crate::program::start::TypedOnly::here();
         // codex 0.172's fresh home screen: herdr reports `done`, never `idle` (#305).
         let done = json!({"result": {"type": "agent_info", "agent": {"agent_status": "done"}}});
         let (calls, res) = codex_spawn(&[("agent.wait", vec![done])]).await;
@@ -7491,6 +9107,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn after_a_stall_done_is_not_taken_for_started() {
+        let _typed = crate::program::start::TypedOnly::here();
         // At rest codex is `done`: after the Enter only working|blocked proves the brief landed.
         let (calls, res) = codex_spawn(&[
             ("agent.prompt", vec![err("agent_prompt_stalled")]),
@@ -7509,6 +9126,7 @@ profile = "devin"
     /// an agent already chewing on a landed brief never sees it twice.
     #[tokio::test]
     async fn a_brief_re_sends_only_while_the_box_still_shows() {
+        let _typed = crate::program::start::TypedOnly::here();
         // The composer is up: the stall gets one Enter, then one re-send that lands.
         let (calls, res) = codex_spawn(&[
             (
@@ -7614,16 +9232,250 @@ profile = "devin"
         }
     }
 
+    /// A spawn of codex in a worktree that holds `config` as the repository's, under `more` of
+    /// its profile: how it ended, and whether the program was started.
+    async fn guarded_codex(config: &str, more: &str) -> (Option<String>, bool) {
+        codex_after("", "", config, more).await
+    }
+
+    /// The same in a pane whose start-up files ran `startup` and which runs `at_prompt` at each
+    /// prompt.
+    async fn codex_after(
+        startup: &str,
+        at_prompt: &str,
+        config: &str,
+        more: &str,
+    ) -> (Option<String>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml_path = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml_path).unwrap();
+        let codex = "[profiles.codex]\nkind = \"codex\"\nprefix = \"cx-\"\n";
+        std::fs::write(&toml_path, format!("{body}\n{codex}{more}\n")).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir_all(wt.join(".codex")).unwrap();
+        std::fs::write(wt.join(".codex/config.toml"), config).unwrap();
+        let made = [("worktree.create", vec![created(wt.to_str().unwrap())])];
+        let (host, stub) = run(dir.path(), &made).await;
+        stub.shell.lock().unwrap().push(startup.into());
+        *stub.at_prompt.lock().unwrap() = at_prompt.into();
+        let mut r = req(None);
+        r.profile = "codex".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
+        let error = result(&host).unwrap().error;
+        let calls = stub.calls.lock().unwrap();
+        (error, calls.iter().any(|(m, _)| m == "agent.start"))
+    }
+
+    /// Every program but grok may be the coordinator by a spawn in place; where the guard does not
+    /// reach, who asked is told once: by their own command, or by the host for its handoff.
+    #[tokio::test]
+    async fn a_spawn_takes_every_program_as_the_coordinator_and_says_who_has_no_guard() {
+        for (kind, by, told) in [
+            ("devin", "host:h", true),
+            ("agy", "host:h", true),
+            ("opencode", "host:h", true),
+            ("omp", "host:h", true),
+            ("omp", "human:me", false),
+            ("codex", "host:h", false),
+        ] {
+            crate::program::codex_stand_in(None);
+            let bin = crate::tmpdir::base().unwrap().join("bin");
+            crate::write_script(&bin.join("agy"), "#!/bin/sh\necho 1.6.5\n");
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml_path = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml_path).unwrap();
+            let profile = format!("[profiles.other]\nkind = \"{kind}\"\nprefix = \"o-\"\n");
+            std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
+            let made = vec![ws_created("unused")];
+            let (host, _stub) = run(dir.path(), &[("workspace.create", made)]).await;
+            let mut r = req(None);
+            r.profile = "other".into();
+            r.name = "coordinator".into();
+            r.agent = "agent:h/s/coordinator".into();
+            r.level = Some(Level::RootCoordinator);
+            r.lead = None;
+            r.in_place = true;
+            let mut sp = spawn_of(r);
+            sp.by = by.into();
+            execute(
+                &host,
+                "req1",
+                &sp,
+                &State::default(),
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
+            let done = result(&host).unwrap();
+            assert!(done.ok, "{kind}: {done:?}");
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let said: Vec<&MsgSent> = all
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::MsgSent(m)) if m.reference.starts_with("unguarded:") => {
+                        Some(m)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(said.len(), usize::from(told), "{kind} by {by}: {said:?}");
+            assert!(said.iter().all(|m| m.text.contains(kind)), "{said:?}");
+        }
+    }
+
+    /// Its guard is a file in its tree, and a person's checkout gets none: by no way does it work
+    /// there, and nothing is opened or written.
+    #[tokio::test]
+    async fn grok_never_works_in_a_checkout() {
+        for (in_place, handed) in [(true, false), (true, true), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml_path = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml_path).unwrap();
+            let profile = "[profiles.other]\nkind = \"grok\"\nprefix = \"o-\"\n";
+            std::fs::write(&toml_path, format!("{body}\n{profile}")).unwrap();
+            let (host, stub) = run(dir.path(), &[]).await;
+            let mut r = req(handed.then(|| co.display().to_string()));
+            r.profile = "other".into();
+            r.level = Some(Level::RootCoordinator);
+            r.in_place = in_place;
+            r.replaces = handed.then(|| "agent:h/s/dv-7".into());
+            execute(
+                &host,
+                "req1",
+                &spawn_of(r),
+                &State::default(),
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
+            let why = result(&host).unwrap().error.unwrap();
+            assert!(why.contains("grok cannot work in place"), "{why}");
+            assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+            assert!(!co.join(".grok").exists());
+        }
+    }
+
+    /// It would skip the guard and run on: it is not started, and the spawn says why.
+    #[tokio::test]
+    async fn a_codex_that_would_skip_the_guard_is_not_started() {
+        let no = "does not run the fleet's guard";
+        crate::program::codex_stand_in(None);
+        assert_eq!(guarded_codex("", "").await, (None, true));
+        // The folder is trusted for the run, so the repository's own config counts.
+        let (e, started) = guarded_codex("[features]\nhooks = false\n", "").await;
+        assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
+        // The codex on the profile's PATH is the one that starts, so it is the one asked.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let old = "#!/bin/sh\n[ $1 = --help ] && echo ' --no-daemon' && exit\nread a; read b; read c\n\
+                   echo '{\"id\":2,\"result\":{\"data\":[]}}'\n";
+        crate::write_script(&elsewhere.path().join("codex"), old);
+        let path = format!("env = {{ PATH = {:?} }}", elsewhere.path());
+        let (e, started) = guarded_codex("", &path).await;
+        assert!(!started && e.as_ref().unwrap().contains(no), "{e:?}");
+        let none = "#!/bin/sh\n[ $1 = --version ] && echo codex-cli 0.155.0\n";
+        crate::write_script(&elsewhere.path().join("codex"), none);
+        let (e, started) = guarded_codex("", &path).await;
+        assert!(!started && e.as_ref().unwrap().contains("0.155.0"), "{e:?}");
+        let (e, started) = guarded_codex("", "args = [\"--profile\", \"work\"]").await;
+        assert!(
+            !started && e.as_ref().unwrap().contains("--profile"),
+            "{e:?}"
+        );
+    }
+
+    fn key_file(file: &Path, value: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(file, value).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// The config that is asked is the one that starts: the pane's shell says which, not the host.
+    #[tokio::test]
+    async fn codex_is_asked_with_the_config_of_its_panes_shell() {
+        crate::program::codex_stand_in(None);
+        let d = tempfile::tempdir().unwrap();
+        let (off, on) = (d.path().join("off"), d.path().join("o n"));
+        for (home, hooks) in [(&off, false), (&on, true)] {
+            std::fs::create_dir(home).unwrap();
+            let config = format!("[features]\nhooks = {hooks}\n");
+            std::fs::write(home.join("config.toml"), config).unwrap();
+        }
+        let no = "does not run the fleet's guard";
+        for (home, starts) in [(&off, false), (&on, true)] {
+            let home = home.display().to_string();
+            let set = format!("export CODEX_HOME='{home}'");
+            let key = d.path().join("key");
+            key_file(&key, &home);
+            let by_file = format!("env_file = {{ CODEX_HOME = {key:?} }}");
+            let by_profile = format!("env = {{ CODEX_HOME = {home:?} }}");
+            for (startup, more) in [(&*set, ""), ("", &*by_file), ("", &*by_profile)] {
+                let (e, started) = codex_after(startup, "", "", more).await;
+                assert_eq!(started, starts, "{startup}{more}: {e:?}");
+                assert!(
+                    starts || e.as_ref().is_some_and(|e| e.contains(no)),
+                    "{more}: {e:?}"
+                );
+            }
+        }
+        // Set, but no program gets it.
+        let here = format!("CODEX_HOME='{}'", off.display());
+        assert_eq!(codex_after(&here, "", "", "").await, (None, true));
+    }
+
+    /// What the shell sets or takes out at each prompt stands above what the profile sets.
+    #[tokio::test]
+    async fn a_config_picked_at_each_prompt_is_asked_whatever_the_profile_says() {
+        crate::program::codex_stand_in(None);
+        let d = tempfile::tempdir().unwrap();
+        let usual = crate::tmpdir::base().unwrap().join(".codex");
+        let (off, on) = (d.path().join("off"), d.path().join("on"));
+        for (home, hooks) in [(&off, false), (&on, true), (&usual, false)] {
+            std::fs::create_dir_all(home).unwrap();
+            let config = format!("[features]\nhooks = {hooks}\n");
+            std::fs::write(home.join("config.toml"), config).unwrap();
+        }
+        let set = |home: &Path| format!("export CODEX_HOME='{}'", home.display());
+        let key = d.path().join("key");
+        for (late, profiles, starts) in [
+            (set(&off), &on, false),
+            (set(&on), &off, true),
+            ("unset CODEX_HOME".into(), &on, false),
+        ] {
+            key_file(&key, &profiles.display().to_string());
+            for more in [
+                format!("env = {{ CODEX_HOME = {profiles:?} }}"),
+                format!("env_file = {{ CODEX_HOME = {key:?} }}"),
+            ] {
+                let (e, started) = codex_after("", &late, "", &more).await;
+                assert_eq!(started, starts, "{late} {more}: {e:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_codex_start_trusts_its_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
+        crate::program::codex_stand_in(None);
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         std::fs::write(
             &toml_path,
             format!(
-                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--x\"]\nprefix = \"cx-\"\n"
+                "{body}\n[profiles.codex]\nkind = \"codex\"\nargs = [\"--search\"]\nprefix = \"cx-\"\n"
             ),
         )
         .unwrap();
@@ -7642,7 +9494,15 @@ profile = "devin"
         r.profile = "codex".into();
         r.name = "cx-7".into();
         r.agent = "agent:h/s/cx-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(result(&host).unwrap().ok);
         let start = stub
             .calls
@@ -7655,7 +9515,7 @@ profile = "devin"
             .clone();
         assert_eq!(start["kind"], "codex");
         let args: Vec<String> = serde_json::from_value(start["args"].clone()).unwrap();
-        assert_eq!(args[..2], ["--x", "-c"]);
+        assert_eq!(args[..2], ["--search", "-c"]);
         let v: toml::Table = toml::from_str(&args[2]).unwrap();
         // As given and as codex's cwd sees it: a symlinked path (macOS /var, /tmp) is keyed by both.
         let real = std::fs::canonicalize(&real_dir).unwrap();
@@ -7669,6 +9529,10 @@ profile = "devin"
         }
         // An outdated codex asks to update before its prompt: the brief would wait on it.
         assert_eq!(args[3..5], ["-c", "check_for_update_on_startup=false"]);
+        // The fleet's guard, for this run only.
+        for (i, start) in crate::program::CODEX_GUARD.iter().enumerate() {
+            assert!(args[6 + 2 * i].starts_with(start), "{args:?}");
+        }
     }
 
     #[tokio::test]
@@ -7699,6 +9563,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(begun.exists(), "another add under way");
@@ -7723,7 +9588,15 @@ profile = "devin"
         .await;
         let mut r = req(None);
         r.in_place = true;
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let calls = stub.calls();
         assert!(calls.contains(&"pane.close".into()), "{calls:?}");
         assert!(calls.contains(&"workspace.close".into()), "{calls:?}");
@@ -7739,7 +9612,15 @@ profile = "devin"
         let (host, stub) = run(dir.path(), &[]).await;
         let mut r = req(Some("/w".into()));
         r.in_place = true;
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let res = result(&host).unwrap();
         assert!(!res.ok && res.error.unwrap().contains("mutually exclusive"));
         assert!(stub.calls().is_empty());
@@ -7753,7 +9634,15 @@ profile = "devin"
         let mut r = req(None);
         r.profile = "devin".into();
         r.mcp = vec!["db".into()];
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let res = result(&host).unwrap();
         let why = res.error.unwrap();
         let want =
@@ -8087,7 +9976,15 @@ profile = "devin"
         state.apply(&asked);
         host.replica.lock().unwrap().append(&asked).unwrap();
         down_once_closed(&host, &stub, "agent:h/s/dv-7");
-        execute(&host, &asked.id, &spawn_of(r), &state, busy(&host)).await;
+        execute(
+            &host,
+            &asked.id,
+            &spawn_of(r),
+            &state,
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let calls = stub.calls();
         assert_eq!(calls[0], "workspace.create");
         assert!(!calls.contains(&"worktree.create".into()));
@@ -8187,7 +10084,8 @@ profile = "devin"
         std::fs::create_dir(&wt).unwrap();
         let got = json!({"result": {"agent":
             {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
-        let shell = json!({"result": {"process_info": {"shell_pid": records.shells[0].id()}}});
+        let shell = json!({"result": {"process_info": {
+            "shell_pid": records.shells[0].id(), "foreground_process_group_id": 7}}});
         let (host, stub) = run_hubbed(
             dir,
             &[
@@ -8223,7 +10121,15 @@ profile = "devin"
         write_replayed(host, &asked).await;
         state.apply(&asked);
         host.replica.lock().unwrap().append(&asked).unwrap();
-        execute(host, &asked.id, &spawn_of(r.clone()), state, busy(host)).await;
+        execute(
+            host,
+            &asked.id,
+            &spawn_of(r.clone()),
+            state,
+            busy(host),
+            &mut Default::default(),
+        )
+        .await;
     }
 
     /// #2506: refused before anything starts, and asked again once the person stopped it.
@@ -8399,7 +10305,15 @@ profile = "devin"
         r.agent = "agent:h/s/s-7".into();
         // The request itself is absent here, so the ok answer cannot become `replaced` in the
         // target's handoff state. An empty move list must not read as "nothing was owned".
-        execute(&host, "req1", &spawn_of(r), &state, busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &state,
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
 
         let calls = stub.calls();
         assert!(
@@ -9590,6 +11504,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&asked.id)
@@ -9695,6 +11610,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&requested.id);
@@ -9913,7 +11829,15 @@ profile = "devin"
         }
         state.apply(&asked);
         down_once_closed(&host, &stub, "agent:h/s/dv-7");
-        execute(&host, &asked.id, &spawn_of(r), &state, busy(&host)).await;
+        execute(
+            &host,
+            &asked.id,
+            &spawn_of(r),
+            &state,
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
 
         let events = host.client.all_events().await.unwrap();
         let tell = events
@@ -9979,7 +11903,15 @@ profile = "devin"
         r.agent = "agent:h/s/dv-7-2".into();
         let asked = replacement_asked(&r, "req1");
         host.replica.lock().unwrap().append(&asked).unwrap();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
 
         let calls = stub.calls();
         assert!(
@@ -10025,7 +11957,15 @@ profile = "devin"
         }
         let asked = replacement_asked(&r, "req1");
         host.replica.lock().unwrap().append(&asked).unwrap();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let got = stub.calls.lock().unwrap().clone();
         let create = got.iter().find(|(m, _)| m == "workspace.create");
         let real = crate::scan::real(inherited.to_str().unwrap());
@@ -10054,7 +11994,15 @@ profile = "devin"
         }
         let asked = replacement_asked(&r, "req1");
         host.replica.lock().unwrap().append(&asked).unwrap();
-        execute(&host, "req1", &spawn_of(r), &st, busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &st,
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let res = result(&host).unwrap();
         assert!(!res.ok, "{res:?}");
         assert!(
@@ -10103,6 +12051,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert_eq!(
@@ -10437,6 +12386,7 @@ profile = "devin"
                     pane: None,
                     worktree: None,
                     error: Some(SPAWN_EXPIRED.into()),
+                    model: None,
                 }),
             )
             .re(&oe.id)
@@ -11334,6 +13284,122 @@ profile = "devin"
         assert!(!got.ok, "{got:?}");
     }
 
+    /// A self-update that began waits for no end it did not see begin: the next process adopts
+    /// the start.
+    #[tokio::test]
+    async fn a_draining_host_leaves_an_open_start_as_it_is() {
+        let mut left = left_open("claude").await;
+        reported(&left.host, "agent:h/s/cx-7", "claude", Utc::now());
+        left.host.drain("test".into(), tokio::time::Instant::now());
+        left.look(chrono::Duration::seconds(30)).await;
+        assert_eq!(left.open.len(), 1);
+        assert!(result(&left.host).is_none());
+        assert_eq!(left.called("pane.close"), 0);
+    }
+
+    struct Restarted {
+        dir: tempfile::TempDir,
+        host: Arc<Host>,
+        stub: Arc<Stub>,
+        state: State,
+        sp: Spawn,
+    }
+
+    /// A claude start an earlier run made `ago` minutes back and never answered: its agent is up
+    /// and was never seen working.
+    async fn restarted(ago: i64) -> Restarted {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        let config = dir.path().join("claude");
+        std::fs::write(
+            &toml,
+            format!(
+                "{body}\n[profiles.cc]\nkind = \"claude\"\nenv = {{ CLAUDE_CONFIG_DIR = {config:?} }}\n"
+            ),
+        )
+        .unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let got = json!({ "result": { "agent": {
+            "agent": "claude", "name": "cx-7", "pane_id": "w:9", "workspace_id": "ws9"
+        } } });
+        let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let mut r = req(Some(wt.to_string_lossy().into_owned()));
+        r.profile = "cc".into();
+        r.name = "cx-7".into();
+        r.agent = "agent:h/s/cx-7".into();
+        let mut state = State::default();
+        let mut up = live_agent();
+        up.pane = Some("w:9".into());
+        state.agents.insert(r.agent.clone(), up);
+        let (sp, _) = started_and_worked(r, ago);
+        Restarted {
+            dir,
+            host,
+            stub,
+            state,
+            sp,
+        }
+    }
+
+    impl Restarted {
+        async fn adopt(&self) -> bool {
+            adopt_started(&self.host, "req1", &self.sp, &self.state, &[]).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_host_adopts_a_first_message_by_the_programs_report() {
+        let after = restarted(1).await;
+        reported(&after.host, &after.sp.request.agent, "claude", Utc::now());
+        assert!(after.adopt().await);
+        assert!(result(&after.host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_host_adopts_a_first_message_by_the_session_file() {
+        let after = restarted(1).await;
+        let r = &after.sp.request;
+        let tree = crate::scan::real(r.worktree.as_deref().unwrap());
+        let file = crate::tmpdir::dir(&r.agent)
+            .unwrap()
+            .join(crate::lean::BRIEF_DIR)
+            .join("brief.md");
+        let line = crate::program::start::brief_line(&file, &r.name);
+        let said = json!({
+            "type": "user",
+            "timestamp": Utc::now().to_rfc3339(),
+            "message": { "role": "user", "content": line },
+        });
+        let folder = after
+            .dir
+            .path()
+            .join("claude/projects")
+            .join(crate::program::project_folder(&tree));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("s.jsonl"), format!("{said}\n")).unwrap();
+        assert!(after.adopt().await);
+        assert!(result(&after.host).unwrap().ok);
+    }
+
+    /// No proof after a restart says nothing of the agent: its pane is not closed for it.
+    #[tokio::test]
+    async fn a_restarted_host_with_no_proof_closes_no_pane() {
+        for (ago, answered) in [(1, false), (60, true)] {
+            let after = restarted(ago).await;
+            assert!(!after.adopt().await);
+            assert_eq!(
+                result(&after.host).is_some_and(|r| !r.ok),
+                answered,
+                "{ago}"
+            );
+            let calls = after.stub.calls();
+            assert!(!calls.iter().any(|m| m == "pane.close"), "{calls:?}");
+        }
+    }
+
     #[tokio::test]
     async fn adoption_publishes_the_result_from_the_pane_and_branch_worktree() {
         let dir = tempfile::tempdir().unwrap();
@@ -11708,6 +13774,7 @@ profile = "devin"
                 &State::default(),
                 RUN,
                 &mut seen,
+                &mut Default::default(),
             )
             .await;
             assert!(started_recorded(&host).is_empty(), "{says:?}");
@@ -11739,6 +13806,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(
@@ -11770,6 +13838,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(
@@ -11793,6 +13862,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert_eq!(started_recorded(&host), [RUN], "the start is recorded");
@@ -11837,6 +13907,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(
@@ -11862,6 +13933,7 @@ profile = "devin"
             pane: None,
             worktree: None,
             error: Some("the agent is gone; its stale claim is resolved".into()),
+            model: None,
         }));
         host.replica
             .lock()
@@ -11876,6 +13948,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(
@@ -11904,6 +13977,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert!(!seen.contains(&id), "the next scan takes it again");
@@ -11934,6 +14008,7 @@ profile = "devin"
             &State::default(),
             RUN,
             &mut seen,
+            &mut Default::default(),
         )
         .await;
         assert_eq!(started_recorded(&host), ["another"], "no second start");
@@ -12004,6 +14079,7 @@ profile = "devin"
                 pane: Some("w:1".into()),
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req_ev.id)
@@ -12084,6 +14160,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: Some("x".into()),
+                model: None,
             }),
         )
         .re(&ev.id)
@@ -12100,6 +14177,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&ev.id)
@@ -12164,6 +14242,7 @@ profile = "devin"
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&ev.id)
@@ -12239,6 +14318,7 @@ profile = "devin"
                     pane: None,
                     worktree: None,
                     error: error.map(str::to_string),
+                    model: None,
                 }),
             )
             .re(&ev.id)
@@ -12273,12 +14353,28 @@ profile = "devin"
         let (host, stub) = run(dir.path(), &[]).await;
         let mut r = req(None);
         r.branch = "--delete".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
         // a syntactically bad ref is refused before herdr sees it
         let mut r = req(None);
         r.branch = "bad..ref".into();
-        execute(&host, "req2", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req2",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(stub.calls().is_empty(), "{:?}", stub.calls());
         let res: Vec<_> = host
             .replica
@@ -12333,6 +14429,7 @@ profile = "devin"
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let r = result(&host).unwrap();
@@ -12348,6 +14445,7 @@ profile = "devin"
 
     #[tokio::test]
     async fn the_host_takes_kind_args_and_env_from_its_own_fleet_toml() {
+        let _typed = crate::program::start::TypedOnly::here();
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         let wt = co.join("wt");
@@ -12361,7 +14459,15 @@ profile = "devin"
         r.profile = "sonnet".into();
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert_eq!(
             stub.calls(),
             ordered(&[
@@ -12385,6 +14491,7 @@ profile = "devin"
                 "agent.wait",
                 // A claude screen is read before the brief too (#487).
                 "pane.read",
+                "pane.process_info",
                 "agent.prompt",
                 "pane.read"
             ])
@@ -12488,7 +14595,15 @@ profile = "devin"
             r.profile = "sonnet".into();
             r.name = "s-7".into();
             r.agent = "agent:h/s/s-7".into();
-            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            execute(
+                &host,
+                "req1",
+                &spawn_of(r),
+                &State::default(),
+                busy(&host),
+                &mut Default::default(),
+            )
+            .await;
             let calls = format!("{:?}", stub.calls.lock().unwrap());
             assert!(!calls.contains("invented-key"), "{calls}");
             let got = result(&host).unwrap();
@@ -12526,7 +14641,15 @@ profile = "devin"
         r.profile = "sonnet".into();
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let lines: Vec<String> = stub
             .calls
             .lock()
@@ -12628,9 +14751,13 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(r.clone()),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
+        // Read by the hub, not written yet (#3258), also where the start named a model.
+        let sent = serde_json::to_value(result(&host).unwrap()).unwrap();
+        assert!(sent.get("model").is_none(), "{sent}");
 
         let crate::starts::Read::Found(got) = crate::starts::read(dir.path(), &r.agent) else {
             panic!("no record");
@@ -12660,6 +14787,13 @@ env = { API_KEY = "sk-made-up-env" }"#,
             .map(|(_, p)| serde_json::from_value(p["args"].clone()).unwrap())
             .unwrap();
         assert!(!args.is_empty());
+        // The line that names the brief is given to the start and left out of the record.
+        let (launched, line) = launched.split_at(launched.len() - 2);
+        assert_eq!(line[0], "--");
+        assert!(
+            line[1].contains(crate::program::start::BRIEF_MARK),
+            "{line:?}"
+        );
         assert_eq!(launched[4..], args);
         // Read back from the running arguments, as for an agent already up.
         let own = crate::starts::Own {
@@ -12667,7 +14801,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             data: dir.path().to_path_buf(),
         };
         let (again, _, lost) =
-            crate::starts::from_running("claude", &launched, &launched[..4], &own);
+            crate::starts::from_running("claude", launched, &launched[..4], &own);
         assert_eq!((again, lost), (args, Vec::new()));
         assert_eq!(got.env["TMPDIR"], scratch.to_string_lossy());
         assert_eq!(got.env["AGENT_FLEET_PROJECT"], "r");
@@ -12705,6 +14839,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(r.clone()),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(stub.calls().contains(&"agent.start".to_string()));
@@ -12753,7 +14888,15 @@ env = { API_KEY = "sk-made-up-env" }"#,
         r.profile = "sonnet".into();
         r.name = "s-7".into();
         r.agent = "agent:h/s/s-7".into();
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let got = stub.calls.lock().unwrap().clone();
         let exports = got
             .iter()
@@ -12803,6 +14946,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let lines: Vec<String> = stub
@@ -12848,6 +14992,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(r2),
             &State::default(),
             busy(&host2),
+            &mut Default::default(),
         )
         .await;
         let lines2: Vec<String> = stub2
@@ -12973,7 +15118,15 @@ env = { API_KEY = "sk-made-up-env" }"#,
         r.name = "coordinator".into();
         r.agent = "agent:h/s/coordinator".into();
         r.level = Some(Level::RootCoordinator);
-        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         assert!(result(&host).unwrap().ok);
         let start = stub
             .calls
@@ -12989,14 +15142,16 @@ env = { API_KEY = "sk-made-up-env" }"#,
             args.windows(2).any(|w| w == ["--name", "coordinator"]),
             "{args:?}"
         );
+        crate::program::codex_stand_in(None);
         let more = |kind: &str, level, args: &[String]| {
             let at = crate::program::start::At {
                 tree: "/w/a",
-                real: "/w/a".into(),
+                real: "/".into(),
                 home: None,
                 level,
                 scratch: None,
                 args,
+                given: true,
             };
             Program::of(kind).unwrap().start.args.unwrap()(&at).unwrap()
         };
@@ -13796,7 +15951,15 @@ env = { API_KEY = "sk-made-up-env" }"#,
                 }),
             },
         );
-        execute(&host, "req1", &spawn_of(req(None)), &s, busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &s,
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let r = result(&host).unwrap();
         assert!(!r.ok, "{r:?}");
         assert!(co.join("wt-live").is_dir(), "the live worktree survived");
@@ -13831,6 +15994,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }));
                 let e = answer.re(&id).into_event();
                 host.replica.lock().unwrap().append(&e).unwrap();
@@ -13849,6 +16013,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(second),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         (wt.exists(), results(&host).pop().unwrap())
@@ -13924,6 +16089,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -14003,6 +16169,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(review_req(&sha)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -14054,6 +16221,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(review_req(&sha)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -14079,6 +16247,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -14106,6 +16275,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -14248,6 +16418,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await; // ready exits 1
         assert!(!result(&host).unwrap().ok);
@@ -14282,6 +16453,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -14326,6 +16498,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -14405,6 +16578,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(result(&host).unwrap().ok);
@@ -14483,6 +16657,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         assert!(!result(&host).unwrap().ok);
@@ -14541,6 +16716,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let info = json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" });
@@ -14573,6 +16749,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         host.agent_up(
@@ -14611,6 +16788,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let got = stub.calls.lock().unwrap().clone();
@@ -14639,7 +16817,15 @@ env = { API_KEY = "sk-made-up-env" }"#,
         let (host, stub) = run(dir.path(), &[]).await;
         SHORT_FETCH.set(Some(Duration::from_millis(300)));
         let sp = spawn_of(req(None));
-        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &sp,
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         SHORT_FETCH.set(None);
         let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
         let got = evs.iter().find_map(|e| match &e.body {
@@ -14684,6 +16870,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let got = stub.calls.lock().unwrap().clone();
@@ -14731,7 +16918,15 @@ env = { API_KEY = "sk-made-up-env" }"#,
         )
         .await;
         let mut sp = spawn_of(req(None));
-        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &sp,
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let got = stub.calls.lock().unwrap().clone();
         let create = &got.iter().find(|(m, _)| m == "worktree.create").unwrap().1;
         assert_eq!(create["branch"], "dv-7-2", "{create}");
@@ -15026,7 +17221,15 @@ env = { API_KEY = "sk-made-up-env" }"#,
         // lead and requester differ: both are told
         let mut sp = spawn_of(req(None));
         sp.by = "agent:h/s/boss".into();
-        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &sp,
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let got: Vec<_> = msgs(&host)
             .into_iter()
             .filter(|m| m.kind == "SPAWN-FAILED")
@@ -15048,6 +17251,7 @@ env = { API_KEY = "sk-made-up-env" }"#,
             &spawn_of(req(None)),
             &State::default(),
             busy(&host),
+            &mut Default::default(),
         )
         .await;
         let n = msgs(&host)
@@ -15065,7 +17269,15 @@ env = { API_KEY = "sk-made-up-env" }"#,
         let mut sp = spawn_of(req(None));
         sp.by = "human:me".into();
         sp.request.lead = None;
-        execute(&host, "req1", &sp, &State::default(), busy(&host)).await;
+        execute(
+            &host,
+            "req1",
+            &sp,
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
         let got = msgs(&host);
         assert!(
             got.iter()

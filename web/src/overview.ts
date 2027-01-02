@@ -41,6 +41,12 @@ export const longDay = (day: string) => new Date(`${day}T00:00:00Z`).toLocaleDat
 export const daysSaid = (from: string, to: string) =>
   from === to ? longDay(to) : `${from.slice(0, 7) === to.slice(0, 7) ? Number(from.slice(8)) : longDay(from)} to ${longDay(to)}`;
 
+/** The days a header of 7 or 30 days names: none before the log's first. */
+export function spanSaid(did: Did | null, field: Field): string {
+  const log = did?.kinds?.since?.log;
+  return daysSaid(log && log > field.from ? log : field.from, field.to);
+}
+
 /** `other`: beside counted tasks, whose own questions, changes and commands are not counted again. */
 function line({what, n: value}: Saved['lines'][number], other: boolean): string {
   const others = other ? 'other ' : '';

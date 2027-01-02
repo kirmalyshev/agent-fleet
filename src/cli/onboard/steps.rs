@@ -44,8 +44,7 @@ use crate::fleet_config::{self, MuxKind, host_lock_stays_free, host_runs};
 use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
-use crate::program::start::Coordinator;
-use crate::program::start::claude_setup;
+use crate::program::start::{Coordinator, Place, claude_setup, unguarded};
 use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
 use crate::store::Store;
@@ -155,14 +154,14 @@ pub(super) async fn until<T>(
     }
 }
 
-/// The hub's address: a working one is kept; else `--port`, the hub file, the default port.
-fn hub_url(ctx: &Ctx, port: Option<u16>) -> String {
+/// The hub's address: a working one is kept; else `--port`, the hub file, the default port, where
+/// a fleet with no hub yet gets one.
+pub(super) fn hub_url(ctx: &Ctx, port: Option<u16>) -> String {
     let of = |p| format!("http://127.0.0.1:{p}");
     match (&ctx.cli.hub, port) {
         (Some(url), _) => url.clone(),
         (None, Some(p)) => of(p),
-        (None, None) if ctx.paths.hub_file().is_file() => ctx.paths.hub_url(),
-        (None, None) => of(HUB_PORT),
+        (None, None) => (ctx.paths.hub_url(&ctx.cli.instance)).unwrap_or_else(|| of(HUB_PORT)),
     }
 }
 
@@ -170,9 +169,7 @@ async fn hub_says(ctx: &Ctx) -> HubSays {
     match ctx.client() {
         Ok(c) => c.hub_says(patience(ASK_LIMIT)).await,
         // No token here: this instance's hub never ran.
-        Err(_) if super::listens(&ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url())) => {
-            HubSays::Foreign
-        }
+        Err(_) if super::listens(&hub_url(ctx, None)) => HubSays::Foreign,
         Err(_) => HubSays::Down,
     }
 }
@@ -278,7 +275,7 @@ impl SaidDown {
 
 /// Whether something listens at an address of the hub: one under load is slow, never gone from it.
 fn hub_listens(ctx: &Ctx) -> bool {
-    let hubs = ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url());
+    let hubs = hub_url(ctx, None);
     hubs.split(',').any(|hub| super::listens(hub.trim()))
 }
 
@@ -708,6 +705,11 @@ fn fleet_env() -> Vec<(String, String)> {
 
 /// `agent-fleet <args>` of this instance, as typed into a shell.
 fn command_line(ctx: &Ctx, args: &[&str]) -> Result<String> {
+    typed_command(&ctx.cli.instance, args)
+}
+
+/// [`command_line`] of `instance`.
+pub(in crate::cli) fn typed_command(instance: &str, args: &[&str]) -> Result<String> {
     let mut words = Vec::new();
     let env = fleet_env();
     if !env.is_empty() {
@@ -716,8 +718,8 @@ fn command_line(ctx: &Ctx, args: &[&str]) -> Result<String> {
     }
     let exe = own_program()?;
     words.push(sh_quote(&exe.to_string_lossy()));
-    if ctx.cli.instance != DEFAULT_INSTANCE {
-        words.extend(["--instance".into(), sh_quote(&ctx.cli.instance)]);
+    if instance != DEFAULT_INSTANCE {
+        words.extend(["--instance".into(), sh_quote(instance)]);
     }
     words.extend(args.iter().map(|a| sh_quote(a)));
     Ok(words.join(" "))
@@ -2265,6 +2267,14 @@ async fn coordinator(
     let mut failed = None;
     let (open, place) = to_open(&panes.mux, &session);
     if !panes.running(Role::Coordinator) {
+        // By its command or by a spawn, in place either way.
+        let at = Place {
+            checkout: true,
+            given: true,
+        };
+        if let Some(why) = unguarded(program, Some(crate::event::Level::RootCoordinator), at) {
+            say(note(why));
+        }
         if matches!(how, Some(Coordinator::PromptFile)) && lean::root_would_ask_trust(&folder) {
             // With no herdr pane the host starts it, and it opens none that would ask.
             if socket.is_none() {
@@ -3984,6 +3994,7 @@ mod tests {
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         });
         let mut answer = event("host:h", ago(10), answer).re(&theirs.id);
         answer.actor.kind = ActorKind::Host;

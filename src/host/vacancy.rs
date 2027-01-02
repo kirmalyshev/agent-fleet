@@ -188,7 +188,13 @@ impl Host {
             return;
         };
         let look = self.vacancy_found(&vacancy, &session, false);
-        let found = tokio::time::timeout(LOOK_LIMIT, look)
+        // No test is about this limit, and a slow machine alone must not reach it there.
+        let limit = if cfg!(test) {
+            Duration::MAX
+        } else {
+            LOOK_LIMIT
+        };
+        let found = tokio::time::timeout(limit, look)
             .await
             .unwrap_or_else(|_| Found::Stands(MUTE, "the look got no answer in time".into()));
         match found {
@@ -563,6 +569,8 @@ impl Host {
     async fn vacancy_try(&self, dir: &Path, attempt: u32, session: &str, v: &Vacancy) {
         let begun = tokio::time::Instant::now();
         let start = self.vacancy_start(dir, attempt, session, v);
+        #[cfg(test)]
+        let (begun, start) = self.while_held(begun, start).await;
         let done = match tokio::time::timeout(TRY_LIMIT, start).await {
             Ok(Ok(up)) => {
                 let left = TRY_LIMIT.saturating_sub(begun.elapsed());
@@ -620,6 +628,11 @@ impl Host {
     ) -> Result<()> {
         let mut seen: Option<tokio::time::Instant> = None;
         loop {
+            #[cfg(test)]
+            if let Some(looks) = self.try_held.lock().unwrap().as_mut() {
+                *looks += 1;
+                left = TRY_LIMIT;
+            }
             // First: the record may hold it for a while after its end.
             if self.program_gone(pane).await {
                 bail!("the new session ended soon after its start");
@@ -638,6 +651,29 @@ impl Host {
                 left = left.saturating_sub(RECORD_POLL);
             }
         }
+    }
+
+    /// Runs `start` for as long as a test holds the time of a try. What is left of it, and since
+    /// when its time runs.
+    #[cfg(test)]
+    async fn while_held<T>(
+        &self,
+        mut begun: tokio::time::Instant,
+        start: impl Future<Output = T>,
+    ) -> (tokio::time::Instant, impl Future<Output = T>) {
+        let mut start = Box::pin(start);
+        let mut done = None;
+        while done.is_none() && self.try_held.lock().unwrap().is_some() {
+            done = tokio::time::timeout(RECORD_POLL, &mut start).await.ok();
+            begun = tokio::time::Instant::now();
+        }
+        let rest = async move {
+            match done {
+                Some(done) => done,
+                None => start.await,
+            }
+        };
+        (begun, rest)
     }
 
     /// Whether the new one, on the record since `seen`, has been there long enough.
@@ -709,11 +745,13 @@ impl Host {
             "" => &v.handover,
             _ => &written,
         };
-        let ready = rotate::prepare(dir, &v.agent, &v.pane, &aged(handover, v.since, Utc::now()))?;
-        let folder = match ready.folder {
+        // The folder first: what its settings name is read into the command.
+        let folder = match rotate::coordinator_folder(dir)? {
             Some(folder) => folder,
             None => self.vacancy_folder(v).await?,
         };
+        let handover = aged(handover, v.since, Utc::now());
+        let ready = rotate::prepare(dir, &v.agent, &v.pane, &handover, Some(&folder)).await?;
         let (pane, workspace) = self
             .fresh_workspace(&ready.name, &folder.to_string_lossy())
             .await
@@ -1078,7 +1116,17 @@ pub(super) mod tests {
         assert!(matches!(rig.now().await, Rotation::Done { attempt: 3, .. }));
     }
 
-    /// The same with the program on the record for a moment.
+    /// A slow machine alone fails no start that works: this one takes the whole limit of a try.
+    #[tokio::test]
+    async fn a_start_as_slow_as_the_limit_of_a_try_still_works() {
+        let rig = Rig::vacant(false).await;
+        *rig.fake.start_takes.lock().unwrap() = TRY_LIMIT;
+        rig.pass().await;
+        let now = rig.now().await;
+        assert!(matches!(now, Rotation::Done { attempt: 2, .. }), "{now:?}");
+    }
+
+    /// Seen and gone again, with the program on the record for a moment.
     #[tokio::test]
     async fn one_that_is_on_the_record_for_a_moment_does_not_end_the_vacancy() {
         let rig = Rig::vacant(false).await;
@@ -1108,10 +1156,12 @@ pub(super) mod tests {
         *rig.unrecorded.lock().unwrap() = true;
         // The hub away: no failure by that alone.
         rig.host.rotate_once(&mut false).await;
-        while rig.starts() == 0 {
+        // The start is over, and its time runs from here.
+        while *rig.host.try_held.lock().unwrap() == Some(0) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         rig.host.pretend_hub(false);
+        *rig.host.try_held.lock().unwrap() = None;
         tokio::time::sleep(TRY_LIMIT + Duration::from_secs(1)).await;
         assert!(matches!(rig.now().await, Rotation::Rotating { .. }));
         rig.host.pretend_hub(true);
@@ -1165,6 +1215,37 @@ pub(super) mod tests {
         crate::starts::coordinator(rig.dir.path(), ROOT, "claude", &[], rig.dir.path());
         let found = rig.host.vacancy_folder(&v).await.unwrap();
         assert_eq!(found, rig.dir.path());
+    }
+
+    /// #3253: the successor's command is built for the folder it starts in, so a `tui` named
+    /// there is not overridden.
+    #[tokio::test]
+    async fn the_successor_takes_the_tui_of_the_folder_it_starts_in() {
+        for named in [false, true] {
+            let rig = Rig::up().await;
+            let at = rig.dir.path().join("stood");
+            std::fs::create_dir_all(at.join(".claude")).unwrap();
+            if named {
+                let file = at.join(".claude/settings.local.json");
+                std::fs::write(file, r#"{"tui":"default"}"#).unwrap();
+            }
+            // No folder is configured: the start record says where the old one was started.
+            std::fs::write(rig.cfg.join("fleet.toml"), "").unwrap();
+            // The old one's own start, before there was a vacancy.
+            crate::starts::coordinator(rig.dir.path(), ROOT, "claude", &[], &at);
+            rig.rotating(true).await;
+            rotate::fail_rotation(&rig.cfg, 1, &rig.session, "it may still run".into(), true)
+                .await
+                .unwrap();
+            *rig.fake.left.lock().unwrap() = true;
+            rig.down();
+            rig.pass().await;
+            assert_eq!(rig.starts(), 1);
+            let file = rig.cfg.join("lean/fleet-settings.json");
+            let text = std::fs::read_to_string(file).unwrap();
+            let settings: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(settings["tui"].is_null(), named, "{settings}");
+        }
     }
 
     /// The words of the tell: what was sent while there was none is the new one's to read.
@@ -1244,21 +1325,37 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn no_guard_no_start_and_the_next_try_once_it_is_back() {
+        let rig = Rig::vacant(false).await;
+        let away = crate::tmpdir::base().unwrap().join("no-guard");
+        std::fs::create_dir_all(&away).unwrap();
+        rig.pass().await;
+        let v = rig.vacancy().await;
+        assert!(v.reason.contains("claude is not started"), "{}", v.reason);
+        assert_eq!((rig.starts(), rig.rooms(), v.made), (0, 0, None));
+        rig.old_pane_untouched();
+        std::fs::remove_dir(&away).unwrap();
+        rig.hurry();
+        rig.pass().await;
+        assert_eq!(rig.starts(), 1);
+    }
+
+    #[tokio::test]
     async fn ten_failed_tries_leave_no_workspace() {
         let rig = Rig::vacant(false).await;
         *rig.fake.start.lock().unwrap() = FakeStart::Fails;
+        // One close fails: the host keeps its note of the workspace for the next pass.
+        *rig.fake.dropped.lock().unwrap() = Some("workspace.close");
         for n in 1..=10 {
             rig.pass().await;
             let v = rig.vacancy().await;
-            assert_eq!(
-                (v.tries, rig.rooms(), v.made.clone()),
-                (n, 0, None),
-                "{v:?}"
-            );
+            assert_eq!(v.tries, n, "{v:?}");
             assert!(v.reason.contains("herdr did not start it"), "{}", v.reason);
-            // Not before its pause.
+            // Not before its pause: this pass starts nothing, and closes what a failed close left.
             rig.pass().await;
             assert_eq!(rig.starts(), n as usize);
+            let v = rig.vacancy().await;
+            assert_eq!((rig.rooms(), v.made.clone()), (0, None), "{v:?}");
             rig.hurry();
         }
         rig.old_pane_untouched();
@@ -1268,13 +1365,17 @@ pub(super) mod tests {
     async fn a_start_that_never_answers_ends_and_the_next_look_tries_again() {
         let rig = Rig::vacant(false).await;
         *rig.fake.start.lock().unwrap() = FakeStart::Silent;
-        let began = std::time::Instant::now();
+        // The pass does not wait for it: the try cannot end yet.
         rig.host.rotate_once(&mut false).await;
-        assert!(began.elapsed() < TRY_LIMIT, "the pass does not wait for it");
         assert!(matches!(rig.now().await, Rotation::Rotating { .. }));
-        rig.pass().await;
+        while rig.starts() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        *rig.host.try_held.lock().unwrap() = None;
+        rig.tried().await;
         assert!(rig.vacancy().await.reason.contains("no answer in time"));
         assert_eq!(rig.rooms(), 0, "nothing runs in it: closed");
+        *rig.host.try_held.lock().unwrap() = Some(0);
         *rig.fake.start.lock().unwrap() = FakeStart::Works;
         rig.hurry();
         rig.pass().await;

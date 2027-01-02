@@ -171,6 +171,10 @@ log="$logs/$n.log"
 # takes about half as long (#1790).
 export CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only
 
+# For the test runs alone, never for the gate's own git work: the tests' clones start no upkeep of
+# git's own (#2306), by the file of the tree that is tested. git passes over a file that is missing.
+no_upkeep="GIT_CONFIG_SYSTEM=$tree/tests/no-upkeep.gitconfig"
+
 # A clock time in front (UTC): a lot's log says when each step and side ran. Nothing reads a line by
 # its start.
 step() { echo "$(date -u +%T) merge gate: $*"; }
@@ -417,7 +421,7 @@ second_run() {
         again="$logs/$n.again"
         # shellcheck disable=SC2086
         { [ "$left" -gt 0 ] &&
-            front timeout -k 10 "$left" cargo test $target -- --exact --test-threads=1 $names >"$again" 2>&1 </dev/null &&
+            front env "$no_upkeep" timeout -k 10 "$left" cargo test $target -- --exact --test-threads=1 $names >"$again" 2>&1 </dev/null &&
             grep -q "^test result: ok\. $want passed;" "$again"; } || result=failed
         [ ! -f "$again" ] || cat "$again" >>"$log"
         rm -f "$again"
@@ -469,12 +473,12 @@ test_step() {
     pid=
     if [ -n "$2" ]; then
         # shellcheck disable=SC2086
-        cargo test --no-fail-fast $2 >"$beside" 2>&1 &
+        env "$no_upkeep" cargo test --no-fail-fast $2 >"$beside" 2>&1 &
         pid=$!
     fi
     failed=
     # shellcheck disable=SC2086
-    cargo test --no-fail-fast $1 >"$log" 2>&1 &
+    env "$no_upkeep" cargo test --no-fail-fast $1 >"$log" 2>&1 &
     main=$!
     fronts="$pid $main"
     wait "$main" || failed=$log

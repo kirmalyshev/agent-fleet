@@ -26,7 +26,7 @@ use crate::presence::Life;
 use crate::returns::{Blocked, Entry, Holds, State as Return, anew};
 use crate::seat::{MayStart, may_start_coordinator};
 use crate::starts::{Read, Record, Source};
-use crate::state::State;
+use crate::state::{AskState, State};
 
 /// The server, the agents it listed, each with its pane, and what each held.
 const UP: &str = "mux-up.json";
@@ -50,6 +50,10 @@ struct Up {
     holds: BTreeMap<String, Holds>,
     /// Booked lost at their shells, for the list still to be made.
     at_shell: BTreeSet<String>,
+    /// Ended while the server lived, each with the log's session of it, until its down is in the
+    /// log or it is up anew: the log still has it as up when the hub was away.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ended: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -65,6 +69,10 @@ struct List {
     waiting: Option<start::Waiting>,
     /// When the last start was made.
     last_start: Option<DateTime<Utc>>,
+    /// The last starts, the newest last: a host that restarts in the middle still counts them.
+    starts: Vec<start::Started>,
+    /// Why the return starts slowly now, when it does for a start that came to nothing.
+    braked: Option<String>,
     /// The one card of this crash was raised.
     carded: bool,
 }
@@ -161,6 +169,11 @@ fn ended(state: &State, agent: &str, now: DateTime<Utc>) -> Option<&'static str>
     }
 }
 
+/// The log's session of `agent`, while the log has it as up.
+fn logged_session(state: &State, agent: &str) -> Option<String> {
+    state.agents.get(agent).map(|a| a.session.clone())
+}
+
 /// A move the look came to, for the attempt it saw.
 struct Found {
     agent: String,
@@ -201,15 +214,20 @@ impl Host {
     /// listed who was up, the list is made anew from them.
     pub(super) fn comeback_look(&self, server: &ServerId) {
         // Folds what is new, so that a blocker resolved since the last listing is known.
-        let _ = self.view();
+        let view = self.view().ok();
         let _file = self.comeback_file.lock().unwrap();
         let data = &self.cfg.data_dir;
-        let (Some(mut up), Some(list)) = (load::<Up>(data, UP), load::<List>(data, LIST)) else {
+        let (Some(mut up), Some(mut list)) = (load::<Up>(data, UP), load::<List>(data, LIST))
+        else {
             return;
         };
-        if up.server.as_ref().is_none_or(|s| s == server)
-            || (up.agents.is_empty() && list.agents.is_empty())
-        {
+        if up.server.as_ref().is_none_or(|s| s == server) {
+            return;
+        }
+        if let Some(view) = &view {
+            self.comeback_unwritten(&view.state, server, &mut up, &mut list);
+        }
+        if up.agents.is_empty() && list.agents.is_empty() {
             return;
         }
         let under = std::mem::take(&mut up.agents).into_iter();
@@ -244,6 +262,60 @@ impl Host {
         up.holds.clear();
         up.at_shell.clear();
         save(data, UP, &up);
+    }
+
+    /// Adds to `up` those the log has as up here and no listing has written there yet: one that
+    /// came up since the last listing, or was renamed since. Their downs are not written yet.
+    /// One seen under `server`, the new one, was not lost with the old.
+    fn comeback_unwritten(&self, state: &State, server: &ServerId, up: &mut Up, list: &mut List) {
+        let prefix = self.agent_id("");
+        let now = Utc::now();
+        let here = state.agents.iter().filter(|(agent, a)| {
+            a.host == self.cfg.host
+                && agent.starts_with(&prefix)
+                && ended(state, agent, now).is_none()
+                && up.ended.get(*agent) != Some(&a.session)
+        });
+        let mut logged: BTreeMap<String, String> = here
+            .filter_map(|(agent, a)| Some((agent.clone(), a.pane.clone()?)))
+            .collect();
+        in_panes(&self.cfg.mux, &mut logged);
+        logged.retain(|agent, pane| {
+            let servers = self.pane_servers.lock().unwrap();
+            let anew = servers.get(pane) == Some(server);
+            drop(servers);
+            !anew
+                || self
+                    .panes
+                    .read()
+                    .running(pane)
+                    .is_none_or(|l| l.agent != *agent)
+        });
+        for (agent, pane) in logged {
+            // Under its name of now alone, also where a file still has the one before.
+            // A pane's own id as a name leaves no trace in the log: the same pane says it.
+            let listed = up.agents.iter().filter(|(_, at)| **at == pane);
+            let gone = listed.filter(|(old, _)| !state.agents.contains_key(old));
+            let mut olds: BTreeSet<String> = gone.map(|(old, _)| old.clone()).collect();
+            olds.extend(state.scratch_names(&agent).map(String::from));
+            olds.remove(&agent);
+            for old in &olds {
+                if up.agents.remove(old).is_some() {
+                    up.holds.remove(old);
+                }
+                if up.at_shell.remove(old) {
+                    up.at_shell.insert(agent.clone());
+                }
+                if let Some(entry) = list.agents.remove(old) {
+                    list.agents.entry(agent.clone()).or_insert(entry);
+                }
+            }
+            if !up.agents.contains_key(&agent) {
+                let holds = self.comeback_holds(state, &agent);
+                up.holds.insert(agent.clone(), holds);
+                up.agents.insert(agent, pane);
+            }
+        }
     }
 
     /// Logs what is new to say of the list.
@@ -316,9 +388,11 @@ impl Host {
                     (Runs::Unknown("server not known".into()), Spot::Taken)
                 };
                 let unknown = matches!(runs, Runs::Unknown(_));
+                // One given up runs at a dialog, say: back only once its prompt is seen.
+                let away = given && (runs != Runs::Yes || self.comeback_no_prompt(&e.pane).await);
                 if again {
                     match runs {
-                        Runs::Yes => later.push(format!("{agent}: runs after all")),
+                        Runs::Yes if !away => later.push(format!("{agent}: runs after all")),
                         Runs::No if e.unknown => {
                             later.push(format!("{agent}: known now not to run"))
                         }
@@ -326,9 +400,7 @@ impl Host {
                     }
                 }
                 let verdict = match &e.state {
-                    Return::GivenUp(why) if runs != Runs::Yes => {
-                        Verdict::Cannot(format!("given up: {why}"))
-                    }
+                    Return::GivenUp(why) if away => Verdict::Cannot(format!("given up: {why}")),
                     _ => self.would_come_back(&state, agent, runs, spot),
                 };
                 let to = match &verdict {
@@ -388,6 +460,16 @@ impl Host {
         due
     }
 
+    /// Whether an agent's program is in `pane` and not seen at its prompt, or the pane does not
+    /// say. One that runs in another pane is not asked.
+    async fn comeback_no_prompt(&self, pane: &str) -> bool {
+        match self.in_pane(pane).await {
+            Ok(Some(run)) => !self.prompt_shows(pane, &run.kind).await,
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
     /// The pane's program resumes the record's session with the fleet's settings.
     async fn comeback_proved(&self, agent: &str, pane: &str) -> bool {
         let Read::Found(r) = crate::starts::read(&self.cfg.data_dir, agent) else {
@@ -406,7 +488,7 @@ impl Host {
         let mut holds = e.holds.clone();
         self.unresolved(&mut holds);
         Line {
-            rank: rank(state, agent, &holds.tasks),
+            rank: rank(state, agent, &holds),
             agent: agent.to_string(),
             verdict,
             blockers: holds.blockers.into_keys().collect(),
@@ -546,21 +628,28 @@ impl Host {
         let holds = holds.collect();
         let mut at_shell = was.at_shell;
         at_shell.retain(|a| !agents.contains_key(a));
-        let now = Up {
+        let mut ended = was.ended;
+        let quit = at_shell.iter();
+        ended.extend(quit.filter_map(|a| Some((a.clone(), logged_session(&view.state, a)?))));
+        ended.retain(|a, session| {
+            !agents.contains_key(a) && logged_session(&view.state, a).as_ref() == Some(session)
+        });
+        let mut now = Up {
             server: Some(server),
             holds,
             agents,
             at_shell,
+            ended,
         };
         // Who is up is on disk before an entry stops being one on its way.
         if save(&self.cfg.data_dir, UP, &now) {
-            self.comeback_named(&now);
+            self.comeback_named(&view.state, &mut now);
         }
     }
 
     /// Takes what a listing of the list's own server says of those back and not yet listed.
     /// One it does not name may only not be there yet, unless it was booked at its shell.
-    fn comeback_named(&self, up: &Up) {
+    fn comeback_named(&self, state: &State, up: &mut Up) {
         let data = &self.cfg.data_dir;
         let Some(mut list) = load::<List>(data, LIST) else {
             return;
@@ -575,12 +664,15 @@ impl Host {
             let to = if up.agents.contains_key(agent) {
                 Return::Back
             } else if e.at_shell {
+                let session = logged_session(state, agent);
+                up.ended.extend(session.map(|s| (agent.clone(), s)));
                 Return::Left("it ended at its shell while the server lived".into())
             } else {
                 continue;
             };
             let _ = e.to(to, e.attempt, Utc::now());
         }
+        save(data, UP, up);
         save(data, LIST, &list);
     }
 
@@ -603,12 +695,14 @@ impl Host {
 
     /// `agent` ended while its server lived: it is not one to come back.
     pub(super) fn comeback_ended(&self, agent: &str) {
+        let view = self.view().ok();
+        let session = view.and_then(|v| logged_session(&v.state, agent));
         let _file = self.comeback_file.lock().unwrap();
         let data = &self.cfg.data_dir;
-        if let Some(mut up) = load::<Up>(data, UP)
-            && up.agents.remove(agent).is_some()
-        {
+        if let Some(mut up) = load::<Up>(data, UP) {
+            up.agents.remove(agent);
             up.holds.remove(agent);
+            up.ended.extend(session.map(|s| (agent.to_string(), s)));
             save(data, UP, &up);
         }
         if let Some(mut list) = load::<List>(data, LIST)
@@ -843,12 +937,17 @@ pub(crate) fn would_come_back_now(
             let of = b.task.as_ref().is_some_and(|t| tasks.contains(t));
             of.then(|| id.clone())
         });
+        let blockers = blockers.collect();
+        let holds = Holds {
+            tasks,
+            ..Holds::default()
+        };
         lines.push(Line {
-            rank: rank(state, agent, &tasks),
+            rank: rank(state, agent, &holds),
             agent: agent.clone(),
             verdict,
-            blockers: blockers.collect(),
-            tasks,
+            blockers,
+            tasks: holds.tasks,
             at_shell: false,
         });
     }
@@ -876,21 +975,61 @@ fn open_tasks(state: &State, agent: &str) -> Vec<String> {
 }
 
 /// Where `agent` stands in the order.
-fn rank(state: &State, agent: &str, tasks: &[String]) -> Rank {
+fn rank(state: &State, agent: &str, holds: &Holds) -> Rank {
     match state.roles.get(agent).map(|r| r.level) {
         Some(Level::RootCoordinator) => Rank::Coordinator,
         Some(Level::DomainLead) => Rank::Lead,
-        _ if !tasks.is_empty() => Rank::Working,
+        Some(Level::ImplementationLead) => Rank::ImplementationLead,
+        _ if !can_go_on(state, agent, holds).is_empty() => Rank::Working,
+        _ if !holds.tasks.is_empty() => Rank::Waiting,
         _ => Rank::Other,
     }
+}
+
+/// The tasks of `holds` that `agent` can go on with: open, its own, and waiting on no question
+/// and no blocker. The one answer for the order of the return and for the turn one back gets.
+/// While it is down the log has its tasks without an owner and its blockers not at all, so those
+/// in `holds` count: a caller that has given them back leaves them out.
+fn can_go_on<'a>(state: &State, agent: &str, holds: &'a Holds) -> Vec<&'a str> {
+    let down = !state.agents.contains_key(agent);
+    let its_own = |task: &String| {
+        state.tasks.get(task).is_some_and(|t| {
+            let own = match t.owner() {
+                Some(owner) => owner == agent,
+                None => down && t.owner_or_last_owner() == Some(agent),
+            };
+            own && !t.state().is_terminal()
+        })
+    };
+    let asked = |task: &String| {
+        state.asks.values().any(|a| {
+            let open = match a {
+                AskState::Open(a) => a,
+                AskState::Passed(p) => &p.ask,
+                AskState::Pending(p) => &p.ask,
+                AskState::Answered(_) | AskState::Withdrawn(_) => return false,
+            };
+            open.task.as_ref() == Some(task)
+        })
+    };
+    let blocked = |task: &String| {
+        let mut given = state.blockers.values();
+        given.any(|b| b.task.as_ref() == Some(task))
+            || holds.blockers.values().any(|b| b.task == *task)
+    };
+    let tasks = holds.tasks.iter();
+    tasks
+        .filter(|t| its_own(t) && !asked(t) && !blocked(t))
+        .map(String::as_str)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::{
-        Actor, ActorKind, AgentDown, BlockerRaised, BlockerResolved, Envelope, Known,
-        RetireRequested, TaskAssigned, TaskCreated,
+        Actor, ActorKind, AgentDown, AgentRenamed, AgentState, AgentUp, BlockerRaised,
+        BlockerResolved, Envelope, Known, RetireRequested, TaskAssigned, TaskCreated,
     };
     use crate::host::tests::*;
     use crate::starts::{Origin, Record};
@@ -932,6 +1071,99 @@ mod tests {
         assert!(save(dir.path(), LIST, &list));
         let held = still_coming(dir.path()).into_iter().collect::<Vec<_>>();
         assert_eq!(held, ["held", "starting", "unlisted", "wanted"]);
+    }
+
+    #[test]
+    fn those_who_can_go_on_come_before_those_who_wait() {
+        // Named against the order, as the name decides between two of one rank.
+        let order = [
+            ("g", Some("root-coordinator"), Rank::Coordinator),
+            ("f", Some("domain-lead"), Rank::Lead),
+            ("e", Some("implementation-lead"), Rank::ImplementationLead),
+            ("d", None, Rank::Working),
+            ("c", None, Rank::Waiting),
+            ("b", None, Rank::Waiting),
+            ("a", None, Rank::Other),
+        ];
+        let id = |name: &str| format!("agent:h/s/{name}");
+        let mut events = Vec::new();
+        let mut put = |by: (ActorKind, String), task: Option<&str>, body: Value| {
+            let body: Known = serde_json::from_value(body).unwrap();
+            let by = Actor {
+                kind: by.0,
+                id: by.1,
+            };
+            let mut e = Envelope::new(by, "p", body);
+            e.task = task.map(|t| format!("task:r/{t}"));
+            events.push(e.into_event());
+        };
+        let host = || (ActorKind::Host, "host:h".to_string());
+        let up = |name: &str| {
+            json!({ "type": "agent.up", "data": { "agent": id(name), "host": "h",
+                "kind": "claude", "pane": format!("w:{name}"), "state": "idle" } })
+        };
+        for (name, level, _) in order {
+            put(host(), None, up(name));
+            if let Some(level) = level {
+                let role = json!({ "agent": id(name), "level": level });
+                let role = json!({ "type": "agent.role", "data": role });
+                put((ActorKind::Agent, id(name)), None, role);
+            }
+            if name != "a" {
+                let made = json!({ "type": "task.created", "data": { "title": "t" } });
+                put(host(), Some(name), made);
+                let given = json!({ "type": "task.assigned", "data": { "agent": id(name) } });
+                put(host(), Some(name), given);
+            }
+        }
+        // `b` asked; what blocks `c` is in its list alone, as the log drops it with the agent.
+        let ask = json!({ "type": "ask.raised", "data": { "question": "which?" } });
+        put((ActorKind::Agent, id("b")), Some("b"), ask);
+        for (name, ..) in order {
+            let down = json!({ "agent": id(name), "reason": "gone from herdr" });
+            put(host(), None, json!({ "type": "agent.down", "data": down }));
+        }
+        let holds = |name: &str| {
+            let task = format!("task:r/{name}");
+            let blocked = Blocked {
+                task: task.clone(),
+                ..Default::default()
+            };
+            Holds {
+                tasks: (name != "a").then_some(task).into_iter().collect(),
+                blockers: (name == "c")
+                    .then(|| ("x".to_string(), blocked))
+                    .into_iter()
+                    .collect(),
+            }
+        };
+        let state = State::fold(&events);
+        for (name, _, want) in order {
+            assert_eq!(rank(&state, &id(name), &holds(name)), want, "{name}");
+        }
+        assert!(order.is_sorted_by_key(|o| o.2));
+        // The same question once it is up: a task that is not its own again is none.
+        let state_up = |name: &str| {
+            let body: Known = serde_json::from_value(up(name)).unwrap();
+            let by = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let mut state = state.clone();
+            state.apply(&Envelope::new(by, "p", body).into_event());
+            state
+        };
+        assert_eq!(can_go_on(&state, &id("d"), &holds("d")), ["task:r/d"]);
+        let mut others = state_up("d");
+        let given = json!({ "type": "task.assigned", "data": { "agent": id("e") } });
+        let given: Known = serde_json::from_value(given).unwrap();
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let given = Envelope::new(by, "p", given).task("task:r/d");
+        others.apply(&given.into_event());
+        assert!(can_go_on(&others, &id("d"), &holds("d")).is_empty());
     }
 
     /// `/clear` and a crash before the new session is proved: the record's is the old one.
@@ -1288,6 +1520,161 @@ mod tests {
         assert_eq!(got.get(AGENT).map(|e| &e.state), Some(&Return::Wanted));
     }
 
+    /// What the host writes into the log where `AGENT` ends.
+    async fn log_down(host: &Host, reason: &str) {
+        let down = Known::AgentDown(AgentDown {
+            session: host.view().unwrap().state.session_of(AGENT),
+            agent: AGENT.into(),
+            reason: Some(reason.into()),
+        });
+        host.publish(host.presence(down)).await;
+    }
+
+    /// `AGENT` up in `w:1` since the last listing of a server, which named nobody.
+    async fn young(dir: &Path) -> (std::sync::Arc<Host>, std::sync::Arc<FakeHerdr>) {
+        let (host, fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+        let server = host.cfg.mux.server().await.unwrap();
+        host.comeback_listed(server, BTreeMap::new());
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        assert!(up(&host.cfg.data_dir).agents.is_empty());
+        (host, fake)
+    }
+
+    async fn log_up(host: &Host, agent: &str, on: &str, pane: &str) {
+        let up = Known::AgentUp(AgentUp {
+            agent: agent.into(),
+            host: on.into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some(pane.into()),
+        });
+        host.publish(host.presence(up)).await;
+    }
+
+    /// #2548: all of them came up after the last listing, and the file names nobody.
+    #[tokio::test]
+    async fn one_up_since_the_last_listing_is_on_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        let e = after_a_crash(&host).unwrap();
+        assert_eq!((e.state, e.pane.as_str()), (Return::Wanted, "w:1"));
+        assert!(up(&host.cfg.data_dir).agents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_that_came_up_under_the_new_server_was_not_lost_with_the_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        let seen = |by: ServerId| host.pane_servers.lock().unwrap().insert("w:1".into(), by);
+        seen(ServerId::other());
+        assert_eq!(after_a_crash(&host), None);
+        // The pane's id handed out again, to another agent: this one is lost all the same.
+        log_up(&host, "agent:h/s/b", "h", "w:1").await;
+        host.comeback_look(&ServerId::other());
+        let got = list(&host.cfg.data_dir).agents;
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["agent:h/s/b"]);
+    }
+
+    #[tokio::test]
+    async fn only_this_sessions_agents_that_have_not_ended_are_added_from_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        log_up(&host, "agent:h/other/b", "h", "w:2").await;
+        log_up(&host, "agent:x/s/c", "x", "w:3").await;
+        log_down(&host, "pane closed").await;
+        assert_eq!(after_a_crash(&host), None);
+        assert!(list(&host.cfg.data_dir).agents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_renamed_since_the_last_listing_is_on_the_list_once_under_its_name_of_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        let names = || list(&data).agents.into_keys().collect::<Vec<_>>();
+        // Listed by its pane's id, and named since.
+        host.comeback_listed(server.clone(), of("agent:h/s/w:1"));
+        host.comeback_look(&ServerId::other());
+        assert_eq!(names(), [AGENT]);
+
+        // Renamed, which the log follows only with a host that says it can.
+        let mut state = host.view().unwrap().state.clone();
+        state.follows_renames("h");
+        let mut renamed = said(Known::AgentRenamed(AgentRenamed {
+            agent: "agent:h/s/new".into(),
+            pane: "w:1".into(),
+            from: Some(AGENT.into()),
+            rule: crate::state::RENAME.into(),
+            prev: None,
+        }));
+        renamed.task = None;
+        state.apply(&renamed.into_event());
+        assert!(state.renamed.contains_key(AGENT));
+        let entry = Entry {
+            state: Return::Unlisted,
+            tries: 2,
+            ..Entry::default()
+        };
+        let mut was_up = Up {
+            server: Some(server),
+            agents: of(AGENT),
+            ..Up::default()
+        };
+        let mut old = List {
+            agents: BTreeMap::from([(AGENT.to_string(), entry)]),
+            ..List::default()
+        };
+        host.comeback_unwritten(&state, &ServerId::other(), &mut was_up, &mut old);
+        assert_eq!(was_up.agents, of("agent:h/s/new"));
+        let tries = old.agents.iter().map(|(a, e)| (a.as_str(), e.tries));
+        assert_eq!(tries.collect::<Vec<_>>(), [("agent:h/s/new", 2)]);
+    }
+
+    /// The file has nothing of what it holds: the log does.
+    #[tokio::test]
+    async fn one_up_since_the_last_listing_keeps_its_task_and_its_blocker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        let log = |e: Envelope<Known>| {
+            let replica = host.replica.lock().unwrap();
+            replica.append(&e.into_event()).unwrap();
+        };
+        let by_host = |body| Envelope::new(host.actor(), "p", body).task("task:r/1");
+        log(by_host(Known::TaskCreated(TaskCreated {
+            title: "work".into(),
+            url: None,
+        })));
+        log(by_host(Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: AGENT.into(),
+            lead: None,
+        })));
+        log(blocked("an answer"));
+        let holds = after_a_crash(&host).unwrap().holds;
+        assert_eq!(holds.tasks, ["task:r/1"]);
+        let whats = holds.blockers.values().map(|b| b.what.as_str());
+        assert_eq!(whats.collect::<Vec<_>>(), ["an answer"]);
+    }
+
+    #[tokio::test]
+    async fn one_up_since_the_last_listing_with_no_proved_session_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        let record = Record {
+            fleet_session: None,
+            ..proved()
+        };
+        crate::starts::save(&host.cfg.data_dir, &record);
+        assert!(after_a_crash(&host).is_some());
+        let got = host.comeback_report(Utc::now() + WAIT).await.unwrap();
+        assert!(
+            got.contains(&format!("{AGENT} (no open work): NOT: no session of it")),
+            "{got}"
+        );
+    }
+
     /// Where `AGENT` stands on the list of the crash that now follows; `None`: not on it.
     fn after_a_crash(host: &Host) -> Option<Entry> {
         host.comeback_look(&ServerId::other());
@@ -1341,6 +1728,63 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, _, _) = found_back(dir.path()).await;
         host.comeback_ended(AGENT);
+        assert_eq!(after_a_crash(&host), None);
+    }
+
+    /// A host that updates reads the file of before, and one rolled back the file of now.
+    #[test]
+    fn who_is_up_is_read_by_the_build_before_and_the_one_after() {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Before {
+            server: Option<ServerId>,
+            agents: BTreeMap<String, String>,
+            holds: BTreeMap<String, Holds>,
+            at_shell: BTreeSet<String>,
+        }
+        let old = json!({ "server": "s", "agents": { AGENT: "w:1" }, "holds": {}, "at_shell": [] });
+        let mut now: Up = serde_json::from_value(old.clone()).unwrap();
+        assert!(now.ended.is_empty());
+        assert_eq!(serde_json::to_value(&now).unwrap(), old);
+        now.ended.insert("agent:h/s/b".into(), "01".into());
+        let text = serde_json::to_vec(&now).unwrap();
+        let back: Before = serde_json::from_slice(&text).unwrap();
+        assert_eq!((back.server, back.agents), (now.server, now.agents));
+        assert!(back.holds.is_empty() && back.at_shell.is_empty());
+    }
+
+    /// The hub was away as it ended: the log has it as up over more than one crash.
+    #[tokio::test]
+    async fn one_that_ended_is_remembered_until_its_down_is_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        let data = host.cfg.data_dir.clone();
+        host.comeback_ended(AGENT);
+        assert_eq!(after_a_crash(&host), None);
+        host.comeback_listed(ServerId::other(), BTreeMap::new());
+        host.comeback_look(&host.cfg.mux.server().await.unwrap());
+        assert!(list(&data).agents.is_empty());
+        log_down(&host, "pane closed").await;
+        host.comeback_listed(host.cfg.mux.server().await.unwrap(), BTreeMap::new());
+        assert!(up(&data).ended.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_that_ended_and_came_up_anew_is_on_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        host.comeback_ended(AGENT);
+        log_up(&host, AGENT, "h", "w:1").await;
+        assert_eq!(after_a_crash(&host).unwrap().state, Return::Wanted);
+    }
+
+    /// In no list and no listing: its mark at the shell is all there is of its end.
+    #[tokio::test]
+    async fn a_young_one_quit_at_its_shell_does_not_come_back_once_a_listing_left_it_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = young(dir.path()).await;
+        host.comeback_at_shell(AGENT);
+        host.comeback_listed(host.cfg.mux.server().await.unwrap(), BTreeMap::new());
         assert_eq!(after_a_crash(&host), None);
     }
 

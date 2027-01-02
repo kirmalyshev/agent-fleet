@@ -64,6 +64,7 @@ export const TABLES: Board = {
     tasks,
     gates: {g1: {gate: 'release', project: 'shop', sha: '0123456789abcdef', state: 'finished', verdict: 'green', since: ago(1), lanes: {tests: {result: 'green', secs: 90}}}},
   },
+  running_on: {[builder]: 'Claude Code · Opus 5.6'},
   // The longest kinds and a counted one: their tags must be whole.
   findings: ['undelivered', 'unanswered', 'duplicate', 'duplicate', 'review-capacity', 'review-capacity'].map(kind => ({kind, subject: builder, detail: `a ${kind} finding`})),
   inbox: [],

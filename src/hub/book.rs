@@ -130,7 +130,7 @@ impl Hub {
     pub(super) fn book_failed(&mut self, why: String) {
         self.book.step(Step::Failed(why));
         // The board built before says nothing of it.
-        self.board_cache = [None, None];
+        self.board_cache = [None, None, None];
         self.waiters.changed();
     }
 
@@ -162,7 +162,7 @@ impl Hub {
         }
         self.book.step(Step::Read(book));
         // The board was built without it.
-        self.board_cache = [None, None];
+        self.board_cache = [None, None, None];
         self.waiters.changed();
         Ok(())
     }

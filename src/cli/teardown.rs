@@ -575,8 +575,10 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         .await;
         if done.ok {
             println!("{}", done.text);
+            tell_lead(ctx, done.blocked).await;
         } else {
             eprintln!("{}", done.text);
+            tell_lead(ctx, done.blocked).await;
             std::process::exit(1);
         }
         return Ok(());
@@ -689,6 +691,23 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// The lead of the agent whose tree a retire by path left hears why (#2567), but for a lead that
+/// ran it. The refusal stands whether the tell goes out or not.
+async fn tell_lead(ctx: &Ctx, blocked: Option<crate::event::MsgSent>) {
+    let Some(body) = blocked else { return };
+    let sent = async {
+        let me = ctx.me().await?;
+        if me.id == body.to {
+            return Ok(());
+        }
+        let e = Envelope::new(me, &ctx.cli.project, Known::MsgSent(body));
+        ctx.write(e).await.map(drop)
+    };
+    if let Err(e) = sent.await {
+        eprintln!("its lead was not told: {e:#}");
+    }
 }
 
 /// `retire --result`: what a queued retire came to, and what the other hosts did with the

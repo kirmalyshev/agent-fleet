@@ -84,8 +84,10 @@ mod succession;
 mod sweeps;
 pub(crate) use sweeps::HadTrees;
 pub use sweeps::KeptItem;
+pub use untaken::{Asked as AskedHost, MERGE_WAIT, Untaken};
 mod tasks;
 mod tokens;
+mod untaken;
 mod windows;
 pub(crate) use asks::*;
 pub(crate) use chase::*;
@@ -135,6 +137,10 @@ pub struct State {
     /// Put beside the state by the hub that answers it; no event carries it, no fold reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub: Option<HubRuns>,
+    /// The merges asked of a host that says nothing of them (#1388), by request id. Put beside
+    /// the state by the hub that answers it, as `hub` is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub untaken: BTreeMap<String, Untaken>,
     /// The switch over a goal's stages ([`crate::writers::STAGES_ON`]) is off in the build that
     /// folded this state, the hub's where the hub answers it: a goal's stages hold nobody and are
     /// read as none ([`State::course_of`]). The fold reads it too: with it on, a stage's
@@ -1646,20 +1652,45 @@ fn reset_ring(idle: &mut BTreeMap<String, Episode>, agent: &str) {
     }
 }
 
+/// Which finished tasks a board carries, beside every task that is not finished.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ended {
+    /// Finished in the last 24 hours, failed in the last 7 days, and the ones the board names
+    /// (#2405); the others of the 7 days are fetched when a person opens what shows them.
+    Day,
+    /// Finished in the last 7 days.
+    Week,
+    All,
+}
+
 impl State {
     /// The state's board view: everything the browser renders, none of the log's proof and
     /// lifecycle history it never reads. `all_tasks` is the tasks tab's Show-all fold.
+    #[cfg(test)]
     pub fn board_projection(&self, now: DateTime<Utc>, all_tasks: bool) -> State {
+        let ended = if all_tasks { Ended::All } else { Ended::Week };
+        self.board_window(now, ended, &BTreeSet::new())
+    }
+
+    /// `board_projection` with the window of finished tasks; `named` are shown whatever their age
+    /// in the 7 days.
+    pub fn board_window(&self, now: DateTime<Utc>, ended: Ended, named: &BTreeSet<&str>) -> State {
         let mut agents = self.agents.clone();
         agents.retain_up();
         let up: BTreeSet<String> = agents.keys().cloned().collect();
 
-        let window = chrono::Duration::days(7);
-        let tasks = if all_tasks {
+        let week = chrono::Duration::days(7);
+        let tasks = if ended == Ended::All {
             self.tasks.clone()
         } else {
-            cloned_entries(&self.tasks, |_, t| {
-                !t.state().is_terminal() || now - t.since < window
+            cloned_entries(&self.tasks, |id, t| {
+                let (state, age) = (t.state(), now - t.since);
+                !state.is_terminal()
+                    || age < week
+                        && (ended == Ended::Week
+                            || age < chrono::Duration::hours(24)
+                            || state == TaskState::Failed
+                            || named.contains(id.as_str()))
             })
         };
         let mut visible_roles = up.clone();
@@ -1813,6 +1844,10 @@ impl State {
     /// A host's `IDLE`/`HELD`/`UNMANAGED`. Refused for an agent that is not up, and an idle
     /// ring also for one that works or has worked since the host decided (`re`: the stretch).
     fn host_ring(&mut self, d: &MsgSent, id: &str, re: Option<&str>, ts: DateTime<Utc>) {
+        // Before the guards below: the `WAKE` was sent, whatever the agent does by now.
+        if d.kind == "WAKE" && !d.text.starts_with(IDLE_WITH) {
+            self.woke(&d.reference, ts);
+        }
         let Some(a) = self.agents.get(&d.reference) else {
             return;
         };
@@ -2755,6 +2790,7 @@ impl State {
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
                     self.note_asks_told(&d.reference);
+                    self.note_trust_told(d);
                 }
                 if e.actor.kind == ActorKind::Human
                     && d.kind == "DECIDE"
@@ -4248,6 +4284,7 @@ mod tests {
                 pane: None,
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             })
         };
         s.apply(
@@ -4615,6 +4652,7 @@ mod tests {
                         pane: None,
                         worktree: Some("/w".into()),
                         error: None,
+                        model: None,
                     },
                 ),
             ),
@@ -4675,6 +4713,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: (!ok).then(|| "no seat".into()),
+                model: None,
             };
             fold(&[again.clone(), at(31, spawn_answer("h", &again.id, result))])
         };
@@ -5192,6 +5231,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&replacement_req.id)
@@ -6818,6 +6858,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: error.map(str::to_string),
+                model: None,
             }),
         )
         .re(&re.id)
@@ -8340,6 +8381,7 @@ mod tests {
                     pane: Some("p".into()),
                     worktree: Some("/w/a".into()),
                     error: None,
+                    model: None,
                 }),
             )
             .re(&id)
@@ -8354,6 +8396,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: Some("stale".into()),
+                    model: None,
                 }),
             )
             .re(&id)
@@ -8478,6 +8521,7 @@ mod tests {
                 pane: Some("p".into()),
                 worktree: Some("/real/wt".into()),
                 error: None,
+                model: None,
             },
         );
         let folded = State::fold(&[request, retiring, result]);
@@ -8560,6 +8604,7 @@ mod tests {
                 pane: Some("p".into()),
                 worktree: Some("/w/new".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(id)
@@ -8779,6 +8824,21 @@ mod tests {
         assert!(
             matches!(&s.spawns[first].handoff, Handoff::Requested { spawn, .. } if spawn == second)
         );
+        // #3290: a replacement whose start is left open has no answer yet and is not lapsed, so
+        // the old agent is not closed and keeps its tasks.
+        s.apply(&ev(
+            "01ARZ3NDEKTSV4RRFFQ69G5FA4",
+            "host:h",
+            "host",
+            "spawn.started",
+            Some(second),
+            serde_json::json!({"agent": "agent:h/s/a-2", "run": "r1"}),
+        ));
+        s.lapse_handoffs("2026-01-01T00:20:00Z".parse().unwrap());
+        assert!(matches!(
+            &s.spawns[first].handoff,
+            Handoff::Requested { .. }
+        ));
         s.apply(&ev(
             "01ARZ3NDEKTSV4RRFFQ69G5FA3",
             "host:h",

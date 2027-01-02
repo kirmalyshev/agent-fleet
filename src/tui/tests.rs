@@ -35,12 +35,12 @@ impl Fleet for Told {
         self.0.lock().unwrap().push((a.into(), t.into()));
         Ok(String::new())
     }
-    async fn answer(&self, ask: &str, t: &str, approve: bool) -> Result<String> {
+    async fn answer(&self, ask: &str, p: &Press) -> Result<Option<Held>> {
         self.0
             .lock()
             .unwrap()
-            .push((ask.into(), format!("{t} {approve}")));
-        Ok("e1".into())
+            .push((ask.into(), format!("{} {}", p.text, p.approve)));
+        Ok(None)
     }
     fn cli(&self) -> Vec<String> {
         // Prints the command line it was given, as the CLI's outcome line.
@@ -246,7 +246,11 @@ impl Fleet for Stub {
     async fn tell(&self, _: &str, _: &str) -> Result<String> {
         unreachable!()
     }
-    async fn answer(&self, _: &str, _: &str, _: bool) -> Result<String> {
+    async fn answer(
+        &self,
+        _: &str,
+        _: &crate::client::Press,
+    ) -> Result<Option<crate::client::Held>> {
         unreachable!()
     }
     fn cli(&self) -> Vec<String> {
@@ -806,7 +810,11 @@ impl Fleet for Inst {
     async fn tell(&self, _: &str, _: &str) -> Result<String> {
         unreachable!()
     }
-    async fn answer(&self, _: &str, _: &str, _: bool) -> Result<String> {
+    async fn answer(
+        &self,
+        _: &str,
+        _: &crate::client::Press,
+    ) -> Result<Option<crate::client::Held>> {
         unreachable!()
     }
     fn cli(&self) -> Vec<String> {

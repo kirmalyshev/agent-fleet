@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use super::screen::{
     Blocking, ProgramScreen, Screen, StateReader, USUAL, bottom, prompt_glyph_shows,
 };
-use super::start::{BeforeBrief, Coordinator, Setup, Start};
+use super::start::{BeforeBrief, Coordinator, Guard, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentState, StuckCause};
 
@@ -44,12 +44,17 @@ pub(super) const PROGRAM: Program = Program {
         setup: Setup::Untouched,
         home: None,
         before_brief: BeforeBrief::NoBlockingScreen,
+        first_message: None,
+        session_file: None,
         args: None,
+        proof: None,
         log_flag: None,
         resume: None,
         resume_word: "--resume",
+        says_late: false,
         command_env: None,
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::USUAL,
+        guard: Guard::TreeOnly,
         strongest: &[],
         t3code: None,
     },
@@ -63,6 +68,7 @@ pub(super) const PROGRAM: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking {
         levels: &[&["--permission-mode", "auto"]],
         signalled: false,

@@ -7,7 +7,7 @@ mod common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,8 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let at = |p: &str| dir.path().join(p);
     let command = || {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
-        c.env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin")
-            .env("HOME", at("h"))
+        let mut c = common::agent_fleet_clear();
+        c.env("HOME", at("h"))
             .env("AGENT_FLEET_CONFIG_DIR", at("cfg"))
             .env("AGENT_FLEET_HOME", at("data"))
             .current_dir(dir.path());

@@ -403,19 +403,20 @@ fn replaced(hub: &Shared, seat: &Seat) -> Option<String> {
 }
 
 /// Refused unless the fold still has this agent in this pane and the multiplexer still sees it
-/// running there: text must never reach a shell or a new occupant.
-async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<(), Fault> {
+/// running there: text must never reach a shell or a new occupant. Else whether the multiplexer
+/// says that it asks something.
+async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<bool, Fault> {
     if let Some(why) = replaced(hub, seat).or_else(|| no_longer_here(hub, seat)) {
         return Err(why.into());
     }
-    target
+    let says = target
         .occupied(session_and_name(&seat.agent).map(|(_, n)| n))
         .await?;
     // Last, right before the write: what a removed phone sent may still wait in the hub.
     if seat.peer.as_ref().is_some_and(|p| !p.still_paired()) {
         return Err("this device was removed".into());
     }
-    Ok(())
+    Ok(says)
 }
 
 fn gone(why: &str) -> String {
@@ -721,7 +722,7 @@ struct Own {
 }
 
 impl Gate for Pane {
-    async fn may(&self) -> Result<(), Fault> {
+    async fn may(&self) -> Result<bool, Fault> {
         still_there(&self.hub, &self.seat, &self.target).await
     }
 
@@ -742,7 +743,14 @@ impl Typist for Own {
     async fn take(&self, input: Input, beat: Option<u64>, held: &Held) -> Took {
         match input {
             Input::History { lines } => Took::Answer(match self.pane.target.history(lines).await {
-                Ok(text) => json!({ "type": "history", "text": text }).to_string(),
+                Ok((text, none_above)) => {
+                    let mut said = json!({ "type": "history", "text": text });
+                    // Said only when known, so the page says nothing of it else.
+                    if none_above {
+                        said["none_above"] = true.into();
+                    }
+                    said.to_string()
+                }
                 Err(why) => refused(&why),
             }),
             // Sizes are the pane's processes' owner's, not typing.
@@ -751,7 +759,7 @@ impl Typist for Own {
                 Took::Quiet
             }
             Input::Fit { cols, rows } => match self.pane.may().await {
-                Ok(()) => {
+                Ok(_) => {
                     let cols = cols.clamp(*COLS.start(), *COLS.end());
                     let rows = rows.clamp(*ROWS.start(), *ROWS.end());
                     let _ = self.sizes.send(Size::Fit(cols, rows)).await;

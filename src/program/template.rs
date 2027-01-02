@@ -5,7 +5,7 @@
 
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
-use super::start::{BeforeBrief, Coordinator, Setup, Start};
+use super::start::{BeforeBrief, Coordinator, Guard, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 pub(super) const PROGRAM: Program = Program {
@@ -63,16 +63,21 @@ pub(super) const PROGRAM: Program = Program {
         // `NoBlockingScreen` once `screen.blocking` names a screen; `InputBox` when its box is
         // told apart from every dialog.
         before_brief: BeforeBrief::Nothing,
+        first_message: None,
+        session_file: None,
         // Mostly the flag or the settings entry that trusts a fresh tree.
         args: None,
+        proof: None,
         // When it writes a limit to its log alone.
         log_flag: None,
         // With `screen.typed`, what `agent-fleet restart` needs.
         resume: None,
         resume_word: "--resume",
+        says_late: false,
         command_env: None,
         // `Args` lets `agent-fleet coordinator <kind>` start it.
-        coordinator: Coordinator::No,
+        coordinator: Coordinator::USUAL,
+        guard: Guard::No,
         strongest: &[],
         t3code: None,
     },
@@ -94,6 +99,7 @@ pub(super) const PROGRAM: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    model_words: None,
     asking: super::Asking::NONE,
     detaching: None,
     commands: Commands {
@@ -135,6 +141,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         start,
         account,
         version_of,
+        model_words,
         asking,
         detaching,
         commands,
@@ -149,6 +156,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(turn_prompt.is_none() && !stop_check && typed.is_none() && newline.is_none());
     assert!(matches!(token_log, TokenLog::No) && conversations.is_empty());
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
+    assert!(model_words.is_none());
     assert!(detaching.is_none());
     assert!(asking.levels.is_empty() && !asking.signalled && asking.questions.is_empty());
     assert!(skills.is_none());
@@ -195,22 +203,28 @@ fn the_template_answers_as_an_unknown_program_does() {
         setup,
         home,
         before_brief: before,
+        first_message,
+        session_file,
         args,
+        proof,
         log_flag,
         resume,
         resume_word,
+        says_late,
         command_env,
         coordinator,
+        guard,
         strongest,
         t3code,
     } = start;
     assert!(setup == setup_of(none) && before == before_brief(none));
     assert!(home.is_none() && args.is_none() && log_flag.is_none() && t3code.is_none());
-    assert!(command_env.is_none());
+    assert!(command_env.is_none() && proof.is_none() && first_message.is_none());
+    assert!(session_file.is_none());
     assert!(resume.is_none() && resume_args(none, "s", &[]).is_none());
     assert_eq!(resume_command(none, "s"), format!("{none} {resume_word} s"));
-    assert!(matches!(coordinator, Coordinator::No));
-    assert!(strongest.is_empty());
+    assert!(matches!(coordinator, Coordinator::ByPath(_)) && matches!(guard, Guard::No));
+    assert!(strongest.is_empty() && !says_late);
 
     let Account {
         quota,

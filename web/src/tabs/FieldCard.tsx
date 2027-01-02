@@ -10,6 +10,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {ExtLink} from '../ExtLink.tsx';
 import {colorsOf, daysOf, heldDays, partSaid, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
 import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
@@ -136,6 +137,8 @@ function Days({view, days, today, frame}: {view: View; days: string[]; today: st
   );
 }
 
+const OPEN = {display: 'inline-flex', alignItems: 'center', minHeight: 44} as const;
+
 /** The tapped square's name, on a phone. */
 function Panel({mark, group, close}: {mark: Mark; group: string; close: () => void}) {
   return (
@@ -144,7 +147,7 @@ function Panel({mark, group, close}: {mark: Mark; group: string; close: () => vo
         <Text weight="bold" wordBreak="break-word">{mark.title}</Text>
         <Text color="secondary">{`${dayName(mark.day, false)} · ${group}`}</Text>
         <HStack hAlign="between">
-          {mark.url ? <Link hasUnderline style={{display: 'inline-flex', alignItems: 'center', minHeight: 44}} href={mark.url} {...(mark.url.startsWith('#') ? null : {target: '_blank', rel: 'noreferrer'})}>Open</Link> : <span />}
+          {!mark.url ? <span /> : mark.url.startsWith('#') ? <Link hasUnderline style={OPEN} href={mark.url}>Open</Link> : <ExtLink style={OPEN} href={mark.url} rel="noreferrer">Open</ExtLink>}
           <Button label="Close" variant="ghost" size="sm" onClick={close} />
         </HStack>
       </VStack>
@@ -171,6 +174,8 @@ export function FieldCard({field, disk, isPart, most, view, setView}: {field: Fi
   const [picked, pick] = useState<Mark | null>(null);
   const {tip, setTip, point} = useTip();
   const narrow = useMediaQuery('(max-width: 640px)');
+  // Narrower sides in both switches of this card on a narrow page: at 320 px every word stands whole.
+  const sides = narrow ? {paddingInline: 'var(--spacing-1)'} : undefined;
 
   const all = itemsOf(field, disk);
   // A disk cleanup has a repository and no team. A hub with no `/disk` gets no such view.
@@ -207,12 +212,12 @@ export function FieldCard({field, disk, isPart, most, view, setView}: {field: Fi
           </HStack>
           <HStack gap={2} wrap="wrap">
             <SegmentedControl label="What is counted" layout={narrow ? 'fill' : 'hug'} size={narrow ? 'sm' : 'md'} value={view} onChange={value => { setView(value as View); }}>
-              {views.map(v => <SegmentedControlItem key={v.view} value={v.view} label={(narrow && v.short) || v.label} />)}
+              {views.map(v => <SegmentedControlItem key={v.view} value={v.view} label={(narrow && v.short) || v.label} style={sides} />)}
             </SegmentedControl>
             {view !== 'disk' && (
               <SegmentedControl label="Split by" value={split} onChange={value => { setSplit(value as By); reset(); }}>
-                <SegmentedControlItem value="team" label="By team" />
-                <SegmentedControlItem value="project" label="By project" />
+                <SegmentedControlItem value="team" label="By team" style={sides} />
+                <SegmentedControlItem value="project" label="By project" style={sides} />
               </SegmentedControl>
             )}
           </HStack>

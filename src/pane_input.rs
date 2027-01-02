@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::mux::view::{Broke, Fault, Proof, View};
+use crate::mux::view::{Broke, Fault, Proof, SILENT, View};
 use crate::pane_failures::{Failures, Step};
 
 /// What the browser may send: never a pane id, never a command.
@@ -120,8 +120,9 @@ impl Arrow {
 
 /// What stands between the browser and one pane.
 pub(crate) trait Gate: Sync {
-    /// Why nothing may be written into the pane now, if so. Asked right before each write.
-    fn may(&self) -> impl Future<Output = Result<(), Fault>> + Send;
+    /// Why nothing may be written into the pane now, if so. Asked right before each write. Else
+    /// whether the multiplexer says, in the same answer, that the agent asks something.
+    fn may(&self) -> impl Future<Output = Result<bool, Fault>> + Send;
     /// Since when the agent waits at a prompt, in ms of the wall clock; `None`: it does not.
     fn asks_since(&self) -> Option<u64>;
     /// Whether it does: a paste and an Enter would pick an answer there.
@@ -233,8 +234,8 @@ pub(crate) struct Timely<'a, G, C> {
 }
 
 impl<G: Gate, C: Fn() -> u64 + Sync> Gate for Timely<'_, G, C> {
-    async fn may(&self) -> Result<(), Fault> {
-        self.gate.may().await?;
+    async fn may(&self) -> Result<bool, Fault> {
+        let says = self.gate.may().await?;
         // Last, right before the write. One from the future is not one of this clock's.
         let in_time = match self.beat {
             Some(beat) => ((self.clock)().checked_sub(beat)).is_some_and(|ms| ms <= LATE_MS),
@@ -243,7 +244,7 @@ impl<G: Gate, C: Fn() -> u64 + Sync> Gate for Timely<'_, G, C> {
         if !in_time {
             return Err(Fault::new(Proof::Late, "it came too late"));
         }
-        Ok(())
+        Ok(says)
     }
 
     fn asks_since(&self) -> Option<u64> {
@@ -318,13 +319,20 @@ pub(crate) const BEHIND: &str = "what was typed before it did not go through";
 const ASKS_NOW: &str = "the pane did not answer for a moment and the agent asks something now: \
                         look, then type it again";
 
-/// How long one call has, from its first try, to go out: under `view`'s `FAILING`, so what was not
-/// typed is named on the view it was typed into, and under [`LATE_MS`]. And the pause between two
-/// tries.
+/// How long one call of a page with no name has, from its first try, to go out: under `view`'s
+/// `FAILING`, so what was not typed is named on the view it was typed into, and under [`LATE_MS`].
+/// And the pause between two tries.
 const TRIES: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 4_000 });
 const PAUSE: Duration = Duration::from_millis(50);
 /// What a write that went out late in `TRIES` still has for its answer.
 const ANSWER: Duration = Duration::from_millis(500);
+/// What all checks of one try have, where the caller makes the next one itself: each has
+/// [`SILENT`], so those of a slow multiplexer that answers fit.
+const CHECKS: Duration = Duration::from_millis(if cfg!(test) { 3_000 } else { 12_000 });
+/// What the write of such a try has for its answer, once sent: it is never made again, and giving
+/// it up loses all that waits behind it. With `CHECKS` under the multiplexer's `CALL_TIMEOUT`, when
+/// a view whose own check hangs as well ends.
+const TYPED: Duration = Duration::from_millis(if cfg!(test) { 4_000 } else { 15_000 });
 
 /// A call that waited longer goes into no question at all. One that waited less may answer one that
 /// was known as it was typed: an answer to what is on the screen must not fail for one lost call.
@@ -353,7 +361,7 @@ async fn put(gate: &impl Gate, target: &View, call: Call<'_>, held: &Held) -> Re
         until,
         unsure: None,
     };
-    while let Err(fault) = once(gate, target, &call, until, free).await {
+    while let Err(fault) = once(gate, target, &call, (until, ANSWER), free).await {
         let now = Instant::now();
         tries.failed(fault, now)?;
         let wait = match now - started >= HOLDS || held.wait() == Some(Wait::Long) {
@@ -403,9 +411,14 @@ impl Tries {
     }
 }
 
+/// By when a check that is asked for now must be answered.
+fn heard_by(until: Instant) -> tokio::time::Instant {
+    until.min(Instant::now() + SILENT).into()
+}
+
 /// Asks the gate, in what is left of the time.
-async fn check(gate: &impl Gate, until: Instant) -> Result<(), Fault> {
-    let checked = match tokio::time::timeout_at(until.into(), gate.may()).await {
+async fn check(gate: &impl Gate, until: Instant) -> Result<bool, Fault> {
+    let checked = match tokio::time::timeout_at(heard_by(until), gate.may()).await {
         Ok(checked) => checked,
         Err(_) => {
             let why = "the check of the pane was not answered in time";
@@ -422,9 +435,15 @@ async fn check(gate: &impl Gate, until: Instant) -> Result<(), Fault> {
     })
 }
 
-/// Refused when the pane shows a question, by its screen, by the multiplexer or by the fleet.
-async fn no_question(gate: &impl Gate, target: &View, until: Instant) -> Result<(), Fault> {
-    let asks = match tokio::time::timeout_at(until.into(), target.asks()).await {
+/// Refused when the pane shows a question, by its screen, by the multiplexer (`says`) or by the
+/// fleet.
+async fn no_question(
+    gate: &impl Gate,
+    target: &View,
+    says: bool,
+    until: Instant,
+) -> Result<(), Fault> {
+    let asks = match tokio::time::timeout_at(heard_by(until), target.asks()).await {
         Ok(asks) => asks.map_err(|e| {
             let fault = Fault::new(Proof::Unsent, "the pane's screen could not be read");
             fault.broke(Broke::of(&e))
@@ -435,34 +454,45 @@ async fn no_question(gate: &impl Gate, target: &View, until: Instant) -> Result<
         }
     };
     let asks = asks.inspect_err(|fault| gate.failures().note(Step::Check, fault))?;
-    if asks || gate.blocked() {
+    if says || asks || gate.blocked() {
         return Err(ASKS_NOW.into());
     }
     Ok(())
 }
 
-/// One try; with `free`, only after the pane was without a question for that long. The check has
-/// what is left of the time. So has the write, and `ANSWER` at least: one
-/// that is not answered by then may have arrived, and a multiplexer that hangs does not hold the
-/// pane for longer (#2879).
+/// One try; with `free`, only after the pane was without a question for that long. Each check has
+/// [`SILENT`] of what is left until `until`; after one that failed nothing is sent. The write has
+/// what is left too, and `answer` at least: one that is not answered by then may have arrived, and
+/// a multiplexer that hangs does not hold the pane for longer (#2879).
 async fn once(
     gate: &impl Gate,
     target: &View,
     call: &Call<'_>,
-    until: Instant,
+    (until, answer): (Instant, Duration),
     free: Option<Duration>,
 ) -> Result<(), Fault> {
+    let asked = Instant::now();
     check(gate, until).await?;
     if let Some(free) = free {
-        let since = Instant::now();
-        // The look is the last thing before the write.
+        // Only a look asked for after it counts: the multiplexer's word of a question comes late,
+        // and a slow answer may be from before it. So the check above is no look, and it is asked
+        // again with `free` zero too: where each call is slow, only the second answer tells of the
+        // question (`what_was_held_waits_for_the_late_word_of_a_slow_herdr_too`).
+        let counts = Instant::now() + free;
+        let mut round = 2 * asked.elapsed();
+        // The look is the last thing before the write, the multiplexer asked once for each.
         loop {
-            no_question(gate, target, until).await?;
-            if since.elapsed() >= free {
+            let next = Instant::now() + LOOK;
+            // One that would end after it is left out.
+            let next = if next + round < counts { next } else { counts };
+            tokio::time::sleep_until(next.into()).await;
+            let asked = Instant::now();
+            let says = check(gate, until).await?;
+            no_question(gate, target, says, until).await?;
+            if asked >= counts {
                 break;
             }
-            tokio::time::sleep(LOOK).await;
-            check(gate, until).await?;
+            round = asked.elapsed();
         }
     }
     let write = async {
@@ -479,7 +509,7 @@ async fn once(
     let written = if target.only_reads() {
         write.await
     } else {
-        let end = until.max(Instant::now() + ANSWER);
+        let end = until.max(Instant::now() + answer);
         (tokio::time::timeout_at(end.into(), write).await)
             .unwrap_or_else(|_| Err(Fault::unanswered()))
     };
@@ -491,7 +521,7 @@ async fn once(
 
 /// One try of `input` for a caller that makes the next one itself (#2879): of part 0, or of the
 /// Enter behind a message, part 1. A multiplexer that hangs holds the pane no longer than
-/// [`TRIES`], however long the caller goes on.
+/// [`SILENT`] at a check and [`TYPED`] at the write, however long the caller goes on.
 pub(crate) async fn one_try(
     gate: &impl Gate,
     target: &View,
@@ -517,7 +547,8 @@ pub(crate) async fn one_try(
         Input::Key { key } => Call::Key(key.name()),
         Input::History { .. } | Input::Fit { .. } | Input::Release | Input::Probe => return Ok(()),
     };
-    once(gate, target, &call, until.min(Instant::now() + TRIES), free).await
+    let until = until.min(Instant::now() + CHECKS);
+    once(gate, target, &call, (until, TYPED), free).await
 }
 
 /// Writes what `input` types, once the gate lets it.
@@ -757,8 +788,8 @@ mod tests {
     struct Open;
 
     impl Gate for Open {
-        async fn may(&self) -> Result<(), Fault> {
-            Ok(())
+        async fn may(&self) -> Result<bool, Fault> {
+            Ok(false)
         }
         fn asks_since(&self) -> Option<u64> {
             None
@@ -822,19 +853,19 @@ mod tests {
             timely.may().await
         };
         let may = async |beat| may_lack(beat, false).await;
-        assert_eq!(may(Some(10_000)).await, Ok(()));
-        assert_eq!(may(Some(10_000 - LATE_MS)).await, Ok(()));
+        assert_eq!(may(Some(10_000)).await, Ok(false));
+        assert_eq!(may(Some(10_000 - LATE_MS)).await, Ok(false));
         for late in [None, Some(10_001), Some(10_000 - LATE_MS - 1)] {
             let no = Err(Fault::new(Proof::Late, "it came too late"));
             assert_eq!(may(late).await, no, "{late:?}");
         }
         // The hub's own panes take a page that says none, and still refuse a late one.
-        assert_eq!(may_lack(None, true).await, Ok(()));
+        assert_eq!(may_lack(None, true).await, Ok(false));
         assert!(may_lack(Some(10_001), true).await.is_err());
         assert!(may_lack(Some(1), true).await.is_err());
         // Asked again at each write: the Enter of a message whose paste was in time.
         let beat = Some(10_000);
-        assert_eq!(may(beat).await, Ok(()));
+        assert_eq!(may(beat).await, Ok(false));
         now.store(3_600_000, Ordering::SeqCst);
         assert!(may(beat).await.is_err());
     }

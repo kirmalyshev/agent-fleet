@@ -826,8 +826,8 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
         };
         let mut send = Vec::new();
         // A caller on another host did not wait for the answer: it is told (#1390), unless
-        // the refusal below already goes to it.
-        let told = done.blocked.as_ref().is_some_and(|b| b.to == req.by);
+        // the refusal below already goes to it. An ok answer's tell is of one tree that stayed.
+        let told = !done.ok && done.blocked.as_ref().is_some_and(|b| b.to == req.by);
         if !told
             && req.by.starts_with("agent:")
             && crate::state::agent_host(&req.by) != Some(host.cfg.host.as_str())
@@ -1857,7 +1857,7 @@ mod tests {
         let boss = "agent:far/s/boss";
         let f = fx();
         configure(&f);
-        std::fs::write(f.wt.join("work-in-progress.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(f.wt.join("my.key"), "x").unwrap();
         let (sock, _calls) = herdr(f.co.parent().unwrap());
         let (host, store) = serving_host(&f, sock);
         let (_, mut sp) = spawned_in(&f, "agent:h/s/t-1");

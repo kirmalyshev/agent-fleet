@@ -4,6 +4,7 @@ import type {HeavyQueue} from './fleet.ts';
 import type {OnBoard} from './tokens.ts';
 import {hasGoals, type GivenGoal, type GoalsBoard} from './goals.ts';
 import type {Item} from './inbox.ts';
+import type {TaskWait} from './waits.ts';
 
 /** The parts of the hub's `/board` answer the page reads. */
 export type Task = {phase?: {kind: string; outcome?: string; sub?: string}; state?: string};
@@ -36,20 +37,24 @@ export type Board = {
   /** The goals (#2130), empty or not; a hub older than goals sends none. */
   goals?: GoalsBoard;
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
-  given?: {/** Goals are asked about here (#3035): Start new offers to skip it. */ stages?: boolean; coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
+  given?: {/** The hub takes words about a task and under a report (#3251); an older one sends none. */ says?: boolean; /** Goals are asked about here (#3035): Start new offers to skip it. */ stages?: boolean; coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
   /** `[hub] pane_message_field`: a computer has a message field under a pane's terminal (#2093). */
   pane_message_field?: boolean;
   images?: Record<string, string[]>;
   worktree_of?: Record<string, string>;
+  /** Whom each waiting task waits for (#3241); a hub from before sends none. */
+  waits?: Record<string, TaskWait>;
   /** The coordinator or domain lead each other agent stands under (#1718). */
   under?: Record<string, string>;
+  /** Each agent's program and model in words (#3258); a hub from before sends none. */
+  running_on?: Record<string, string>;
   /** Each machine's heavy queue (#2598); a hub from before sends none. */
   heavy?: HeavyQueue[];
   /** Why each agent at rest rests, and the work nobody has (#2576); a hub from before sends none. */
   rest?: AtRest;
   tokens?: OnBoard;
   /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
-  task_window?: {total: number; shipped: number};
+  task_window?: {total: number; shipped: number; /** `1`: of the finished tasks of 7 days, only those of a day are here. */ ended_days?: number};
 };
 
 /** Whether the fleet has more than one machine, so that a line says which. */
@@ -66,15 +71,20 @@ export type Given = {
   outcome?: 'unlinked' | 'working' | 'done' | 'failed' | 'answered' | null;
   /** The coordinator's words on a task that needed no work (#1902). */
   answer?: string | null;
+  /** The card its report speaks of (#3251). */
+  card?: ReportCard;
   agents?: Started[];
   /** The goal it came to (#2130). */
   goal?: GivenGoal;
 };
 
+/** A question a report names or came with. With no `answer` it is open, where `open` says so; else it was withdrawn. */
+export type ReportCard = {id: string; question: string; answer?: string; at?: string; open?: boolean};
+
 /** Work handed in from a chat (#2192); absent from an older hub. `tasks`: open ones first. */
 export type Chats = {tasks: ChatTask[]; answered: ChatAnswer[]};
 /** `words`: the first line of the person's. `report`: what the coordinator said of the end. */
-export type ChatTask = {id: string; words: string; repo: string; since: string; state: Given['state']; outcome: NonNullable<Given['outcome']>; report: string | null; agents: Started[]};
+export type ChatTask = {id: string; words: string; repo: string; since: string; state: Given['state']; outcome: NonNullable<Given['outcome']>; report: string | null; card?: ReportCard; agents: Started[]};
 /** A question a chat closed with the person's words, listed for a day. */
 export type ChatAnswer = {ask: string; question: string; answer: string; chat: string; again: boolean};
 
@@ -95,7 +105,7 @@ export function taskState({phase, state}: Task): string | undefined {
 
 /** The number beside Inbox, the one tab that has one. With goals the hub counts it: every
  * question, and what else waits on them (`goals.ts`). */
-export const inboxCount = ({inbox, goals}: Board): number => (goals && hasGoals(goals) ? goals.inbox : undefined) ?? (inbox ?? []).filter(item => !item.answer).length;
+export const inboxCount = ({inbox, goals}: Board): number => (goals && hasGoals(goals) ? goals.inbox : undefined) ?? (inbox ?? []).filter(item => !item.answer && !item.isKept).length;
 
 export function age(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));

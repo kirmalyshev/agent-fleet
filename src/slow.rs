@@ -4,14 +4,16 @@
 //! Once a day the root gets a digest (`digest`). The decisions
 //! are pure; the host runs them against the log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 
-use crate::event::{Event, Known, MsgSent};
+use crate::brief::spawn_task;
+use crate::event::{Event, Known, MsgSent, TellKind};
 use crate::fleet_config::{SlowConfig, load_in};
 use crate::host::Host;
-use crate::state::{State, task_project};
+use crate::hub::{FNV_START, fnv1a};
+use crate::state::{Spawn, State, task_project};
 
 /// A tell due now: `SLOW` (ref: the task), `CHAIN` (the blocker), `DECISION` (the ask) or
 /// `DIGEST` (`digest:<date>`).
@@ -782,13 +784,21 @@ struct Card<'a> {
     action: String,
     until: Option<DateTime<Utc>>,
     held: Vec<Held<'a>>,
+    /// `claude-trust` alone: when the hold of each repository began.
+    began: BTreeMap<Option<&'a str>, DateTime<Utc>>,
 }
 
 /// The dialogs the fleet never answers, by the cause text the spawn or stuck check gives them.
 fn dialog(text: &str) -> Option<&'static str> {
-    use crate::program::screen::{CLAUDE_TRUST_CAUSE, HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE};
+    use crate::program::screen::{
+        CLAUDE_OFFER_CAUSE, CLAUDE_TRUST_CAUSE, CLAUDE_WOULD_ASK, HOOK_REVIEW_CAUSE,
+        SWITCH_PICKER_CAUSE,
+    };
     [
         (CLAUDE_TRUST_CAUSE, "claude-trust"),
+        // Refused before a pane was made (#489).
+        (CLAUDE_WOULD_ASK, "claude-trust"),
+        (CLAUDE_OFFER_CAUSE, "claude-renderer"),
         (HOOK_REVIEW_CAUSE, "codex-hooks"),
         (SWITCH_PICKER_CAUSE, "codex-picker"),
     ]
@@ -811,14 +821,116 @@ fn prs_of(s: &State, agent: &str, why: Option<&str>) -> Vec<String> {
     .collect()
 }
 
-/// Whether host `h`'s latest health, newer than `since`, says Claude Code trusts `repo` there.
-fn trusted_since(s: &State, h: &str, repo: &str, since: DateTime<Utc>) -> bool {
-    s.hosts.get(h).is_some_and(|x| {
-        x.ts > since
-            && x.claude_untrusted
-                .as_ref()
-                .is_some_and(|u| !u.iter().any(|r| r == repo))
-    })
+/// The spawns refused for an untrusted folder that still hold: of each host, repository and
+/// profile the newest one, until the coordinator was told the folder is trusted (#3346).
+fn untrusted_spawns(s: &State) -> BTreeMap<(&str, &str, &str), (&str, &Spawn)> {
+    let mut out: BTreeMap<_, (&str, &Spawn)> = BTreeMap::new();
+    for (id, sp) in &s.spawns {
+        if !refused_for_trust(s, sp) {
+            continue;
+        }
+        let r = &sp.request;
+        let key = (r.host.as_str(), r.repo.as_str(), r.profile.as_str());
+        let newest = out.entry(key).or_insert((id.as_str(), sp));
+        if sp.since > newest.1.since {
+            *newest = (id.as_str(), sp);
+        }
+    }
+    out.retain(|_, (_, sp)| !sp.trust_told && !cleared(s, sp));
+    out
+}
+
+/// A spawn refused for an untrusted folder, unless its task ended before anybody heard of the
+/// trust. One the coordinator was told of stays, so that it goes on hiding older ones.
+fn refused_for_trust(s: &State, sp: &Spawn) -> bool {
+    let refused = sp
+        .result()
+        .filter(|x| !x.ok)
+        .and_then(|x| x.error.as_deref())
+        .and_then(dialog);
+    refused == Some("claude-trust") && (sp.trust_told || !ended(s, sp))
+}
+
+/// Whether `sp`'s own task ended after the start was asked for: nobody waits for that start
+/// (#3359). A task the state does not know is not an ended one.
+fn ended(s: &State, sp: &Spawn) -> bool {
+    spawn_task(&sp.request)
+        .and_then(|t| s.tasks.get(&t))
+        .is_some_and(|t| t.state().is_terminal() && t.since > sp.since)
+}
+
+/// Whether what a failed spawn met is over: its agent is up, or a later spawn started in the
+/// same repository on that host.
+fn cleared(s: &State, sp: &Spawn) -> bool {
+    let r = &sp.request;
+    s.agents.contains_key(&r.agent)
+        || s.spawns.values().any(|o| {
+            o.request.host == r.host
+                && o.request.repo == r.repo
+                && o.since > sp.since
+                && o.result().is_some_and(|x| x.ok)
+        })
+}
+
+/// Tells the coordinator once that a folder a spawn of this host was refused for is trusted now,
+/// asked of that folder with the profile's own config. Only the refusing host can see it. The
+/// fleet never answers the question itself.
+pub(crate) async fn tell_trusted(host: &Host, state: &State) {
+    let Some(root) = state.coordinator() else {
+        return;
+    };
+    let here = untrusted_spawns(state)
+        .into_iter()
+        .filter(|((h, ..), _)| *h == host.cfg.host);
+    let mut checkouts = None;
+    for ((_, repo, profile), (id, sp)) in here {
+        // A newer start of them still stands unanswered: its end is told, not this one's.
+        let standing = state.spawns.values().any(|o| {
+            o.result().is_none()
+                && o.since > sp.since
+                && o.request.host == host.cfg.host
+                && o.request.repo == repo
+                && o.request.profile == profile
+        });
+        if standing {
+            continue;
+        }
+        let checkouts =
+            checkouts.get_or_insert_with(|| host.cfg.checkouts_now().unwrap_or_default());
+        let Some((_, folder)) = checkouts.iter().find(|(r, _)| r.eq_ignore_ascii_case(repo)) else {
+            continue;
+        };
+        // A file that does not load answers nothing: the next pass asks again.
+        let Ok((cfg, _)) = load_in(folder, host.cfg.config_dir.as_deref()) else {
+            continue;
+        };
+        let Some(prof) = cfg.profiles.get(profile) else {
+            continue;
+        };
+        if crate::lean::trust_asked(prof, folder).is_some() {
+            continue;
+        }
+        let mut env = host.presence(Known::MsgSent(MsgSent {
+            to: root.to_string(),
+            kind: TellKind::Unblocked.wire().into(),
+            reference: id.to_string(),
+            text: format!(
+                "Claude Code trusts {repo} on {} now, so the spawn it refused can be made: \
+                 if the work is still wanted, spawn {} again",
+                host.cfg.host,
+                crate::agent_id::short(&sp.request.agent)
+            ),
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        }));
+        // Of the spawn alone, so the log takes it once, also from a restarted host.
+        let at = sp.answered().unwrap_or(sp.since).timestamp_millis();
+        let hash = fnv1a(FNV_START, format!("trusted {id}").as_bytes());
+        env.id =
+            ulid::Ulid::from_parts(u64::try_from(at).unwrap_or_default(), hash.into()).to_string();
+        host.publish(env).await;
+    }
 }
 
 /// The person-only causes holding now, by `<cause>@<host>`: a spawn that failed on, or an up
@@ -833,7 +945,11 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             .filter(|sp| sp.request.agent == agent)
             .max_by_key(|sp| sp.since)
     };
-    for sp in s.spawns.values() {
+    let trust: BTreeSet<&str> = untrusted_spawns(s)
+        .into_values()
+        .map(|(id, _)| id)
+        .collect();
+    for (id, sp) in &s.spawns {
         let r = &sp.request;
         let Some(kind) = sp
             .result()
@@ -844,19 +960,11 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             continue;
         };
         let since = sp.answered().unwrap_or(sp.since);
-        // A later spawn that started in the same repository on that host proves it cleared.
-        let later_ok = || {
-            s.spawns.values().any(|o| {
-                o.request.host == r.host
-                    && o.request.repo == r.repo
-                    && o.since > sp.since
-                    && o.result().is_some_and(|x| x.ok)
-            })
+        let holds = match kind {
+            "claude-trust" => trust.contains(id.as_str()),
+            _ => !cleared(s, sp),
         };
-        if s.agents.contains_key(&r.agent)
-            || later_ok()
-            || (kind == "claude-trust" && trusted_since(s, &r.host, &r.repo, since))
-        {
+        if !holds {
             continue;
         }
         let held = &mut out.entry(format!("{kind}@{}", r.host)).or_default().held;
@@ -932,6 +1040,25 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                 prs: Vec::new(),
             });
     }
+    // Of each repository the first hold still standing. Only its newest refusal holds, so the
+    // older ones count here, or a second one would pass for a repository new to the card.
+    for (key, card) in &mut out {
+        let Some(host) = key.strip_prefix("claude-trust@") else {
+            continue;
+        };
+        let older = s.spawns.values().filter(|sp| {
+            sp.request.host == host && refused_for_trust(s, sp) && !sp.trust_told && !cleared(s, sp)
+        });
+        for (repo, since) in card.held.iter().map(|h| (h.repo, h.since)) {
+            let first = card.began.entry(repo).or_insert(since);
+            *first = (*first).min(since);
+        }
+        for sp in older {
+            if let Some(first) = card.began.get_mut(&Some(sp.request.repo.as_str())) {
+                *first = (*first).min(sp.answered().unwrap_or(sp.since));
+            }
+        }
+    }
     for (key, card) in &mut out {
         let (kind, host) = key.rsplit_once('@').unwrap_or((key, ""));
         let mut repos: Vec<&str> = card.held.iter().filter_map(|h| h.repo).collect();
@@ -956,6 +1083,10 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                 format!(
                     "on {host}, run `claude` once in the checkout of {each}{repos} and accept that you trust the folder"
                 ),
+            ),
+            "claude-renderer" => (
+                "Claude Code offers its fullscreen renderer".to_string(),
+                format!("on {host}, run `claude` once yourself and answer the offer"),
             ),
             "codex-hooks" => (
                 format!("codex wants a hook in {repos} reviewed"),
@@ -1126,13 +1257,30 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
         let mine = |a: &crate::state::Ask| {
             a.by.starts_with("host:") && a.cause.as_deref() == Some(key.as_str())
         };
-        let settled = s.asks.values().any(|x| match x {
+        let open = s.asks.values().any(|x| match x {
             crate::state::AskState::Open(a) => mine(a),
             crate::state::AskState::Passed(p) => mine(&p.ask),
             crate::state::AskState::Pending(p) => mine(&p.ask),
-            crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
-            crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
+            _ => false,
         });
+        // A settled card covers what held when it was closed. A trust card covers only the
+        // repositories it was raised for: one refused while it stood open is not in its text,
+        // so one whose hold began after the raise is news (#3359).
+        let trust = !card.began.is_empty();
+        let covers = |raised: DateTime<Utc>, closed| if trust { raised } else { closed };
+        let closed = s.asks.values().filter_map(|x| match x {
+            crate::state::AskState::Answered(x) if mine(&x.ask) => Some(covers(x.ask.since, x.at)),
+            crate::state::AskState::Withdrawn(x) if mine(&x.ask) => Some(covers(x.ask.since, x.at)),
+            _ => None,
+        });
+        let closed = closed.max();
+        let unseen = |t: &DateTime<Utc>| closed.is_none_or(|c| c < *t);
+        let news = if trust {
+            card.began.values().copied().filter(unseen).min()
+        } else {
+            Some(since).filter(unseen)
+        };
+        let Some(since) = news else { continue };
         let root_idle = key.starts_with("root-idle@");
         // Tasks already put before the operator, or fewer of them, are no news (#1779).
         let carded = root_idle && s.coordinator_work_ids(now).is_subset(&s.carded_for);
@@ -1142,7 +1290,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
         } else {
             min
         };
-        if now - since < wait || settled || carded || resets_soon {
+        if now - since < wait || open || carded || resets_soon {
             continue;
         }
         out.push(Step::Raise {
@@ -1281,6 +1429,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                         answer: None,
                         reason,
                         standing: None,
+                        quoted: None,
                     }))
                     .re(ask),
                 )
@@ -2816,6 +2965,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: Some(error.into()),
+                model: None,
             }),
         );
         e.re = Some(req.into());
@@ -2827,6 +2977,349 @@ mod tests {
             "{}; the screen:\nAccessing workspace:",
             crate::program::screen::CLAUDE_TRUST_CAUSE
         )
+    }
+
+    fn unblocked(spawn: &str) -> Known {
+        Known::MsgSent(MsgSent {
+            to: ROOT.into(),
+            kind: "UNBLOCKED".into(),
+            reference: spawn.into(),
+            text: "trusted".into(),
+            closes: Vec::new(),
+            group: None,
+            answer_by: None,
+        })
+    }
+
+    /// What the refusing host writes once the folder is trusted.
+    fn trusted_tell(id: &str, mins: i64, spawn: &str) -> Event {
+        event(id, mins, "s", unblocked(spawn))
+    }
+
+    fn refused_before_its_pane() -> String {
+        format!(
+            "{} o/r on h, and the fleet never answers",
+            crate::program::screen::CLAUDE_WOULD_ASK
+        )
+    }
+
+    /// #3346: a spawn refused before its pane is the same stall, also where no review profile
+    /// makes the health report list the repository; only a host's tell about it ends the hold.
+    #[test]
+    fn a_spawn_refused_before_its_pane_holds_the_trust_card_until_the_coordinator_is_told() {
+        let cfg = SlowConfig::default();
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        log.push(spawn_failed("sp7", 0, RV, &refused_before_its_pane()));
+        log.push(health("h1", 5, &[]));
+        assert_eq!(causes(&log, 15), ["claude-trust@h"]);
+        // An agent's tell with that ref says nothing of the folder.
+        log.push(by("fake", WORKER, None, unblocked("sp7")));
+        assert!(!fold(&log).spawns["sp7"].trust_told);
+        assert_eq!(escalations(&fold(&log), "h", at(15), &cfg).len(), 1);
+
+        log.push(trusted_tell("told", 16, "sp7"));
+        let mut s = fold(&log);
+        assert!(s.spawns["sp7"].trust_told);
+        // The tell leaves the state before the record does: the mark stays with the record.
+        s.mail.clear();
+        assert!(escalations(&s, "h", at(60), &cfg).is_empty());
+        assert!(untrusted_spawns(&s).is_empty());
+    }
+
+    /// A start of `agent` for issue `issue` of `repo`, refused for the trust at `mins`.
+    fn refused_start(id: &str, mins: i64, agent: &str, repo: &str, issue: u64) -> [Event; 2] {
+        let mut asked = reviewer_spawn(id, mins, agent, issue);
+        if let Body::Known(Known::SpawnRequested(r)) = &mut asked.body {
+            r.repo = repo.into();
+            r.issue = Some(issue);
+        }
+        [asked, spawn_failed(id, mins, agent, &trust_error())]
+    }
+
+    /// Task `t` opened and cancelled at `mins`.
+    fn cancelled(id: &str, mins: i64, t: &str) -> [Event; 2] {
+        let created = Known::TaskCreated(TaskCreated {
+            title: t.into(),
+            url: None,
+        });
+        let ended = Known::TaskState(TaskStateChanged {
+            state: TaskState::Canceled,
+            reason: None,
+        });
+        [
+            other_task(&format!("{id}-c"), mins, t, created),
+            other_task(&format!("{id}-e"), mins, t, ended),
+        ]
+    }
+
+    fn withdrawn(id: &str, mins: i64, ask: &str) -> Event {
+        let mut w = event(
+            id,
+            mins,
+            "s",
+            Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
+                reason: "cleared".into(),
+                standing: None,
+                quoted: None,
+            }),
+        );
+        w.re = Some(ask.into());
+        w
+    }
+
+    /// #3359: a refusal whose task ended since holds no card; an end from before the start was
+    /// asked for, and a task the state does not know, change nothing.
+    #[test]
+    fn a_refused_start_whose_task_ended_holds_no_trust_card() {
+        let cfg = SlowConfig::default();
+        let task = crate::state::task_id("o/r", 7);
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        let got = escalations(&fold(&log), "h", at(16), &cfg);
+        assert_eq!(got.len(), 1, "{got:?}");
+        log.push(raised("esc1", 16, &got[0]));
+        log.extend(cancelled("x", 20, &task));
+        let got = escalations(&fold(&log), "h", at(21), &cfg);
+        assert!(
+            matches!(&got[..], [Step::Withdraw { ask, .. }] if ask == "esc1"),
+            "{got:?}"
+        );
+
+        let mut log = fixture();
+        log.extend(cancelled("x", 0, &task));
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        assert_eq!(
+            causes(&log, 16),
+            ["claude-trust@h"],
+            "ended before the start"
+        );
+    }
+
+    /// #3359: once the trust is given, a cancelled start is not to be made again.
+    #[tokio::test]
+    async fn nobody_is_told_to_spawn_a_cancelled_start_again() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let config = dir.path().join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        let toml = format!(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n\
+             env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n[[rules]]\nprofile = \"p\"\n",
+            config.display()
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        let key = co.to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+        std::fs::write(config.join(".claude.json"), said.to_string()).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        log.extend(cancelled("x", 20, &crate::state::task_id("o/r", 7)));
+        tell_trusted(&host, &fold(&log)).await;
+        assert!(msgs(&host).is_empty(), "{:?}", msgs(&host));
+    }
+
+    /// #3359: the cancelled start on record hides no later refusal of another repository.
+    #[test]
+    fn a_cancelled_start_hides_no_other_repositorys_refusal() {
+        let cfg = SlowConfig::default();
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        let got = escalations(&fold(&log), "h", at(16), &cfg);
+        log.push(raised("esc1", 16, &got[0]));
+        log.extend(cancelled("x", 20, &crate::state::task_id("o/r", 7)));
+        log.push(withdrawn("w1", 21, "esc1"));
+        log.extend(refused_start("sp8", 30, "agent:h/s/rv8", "o/other", 8));
+        let got = escalations(&fold(&log), "h", at(45), &cfg);
+        let [Step::Raise { question, .. }] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert!(question.contains("o/other"), "{question}");
+        assert!(question.contains("1 agent blocked"), "{question}");
+    }
+
+    /// #3359: nor does a start still wanted, once its card was withdrawn; a second refusal of
+    /// its own repository adds nothing.
+    #[test]
+    fn a_withdrawn_trust_card_covers_only_the_repositories_it_held() {
+        let cfg = SlowConfig::default();
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        let got = escalations(&fold(&log), "h", at(16), &cfg);
+        log.push(raised("esc1", 16, &got[0]));
+        log.push(withdrawn("w1", 21, "esc1"));
+        let mut other = log.clone();
+        other.extend(refused_start("sp9", 30, "agent:h/s/rv9", "o/other", 9));
+        assert_eq!(causes(&other, 45), ["claude-trust@h"], "another repository");
+        log.extend(refused_start("sp8", 30, "agent:h/s/rv8", "o/r", 8));
+        assert!(causes(&log, 60).is_empty(), "the same repository");
+        log.extend(refused_start("sp9", 70, "agent:h/s/rv9", "o/other", 9));
+        assert!(causes(&log, 84).is_empty(), "held 14 min");
+        assert_eq!(causes(&log, 85), ["claude-trust@h"]);
+    }
+
+    /// #3359: a repository refused while the card stood open is not in it, so it has a card of
+    /// its own once that one is answered.
+    #[test]
+    fn a_repository_refused_while_the_card_was_open_raises_its_own_after_the_answer() {
+        let cfg = SlowConfig::default();
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        let got = escalations(&fold(&log), "h", at(16), &cfg);
+        log.push(raised("esc1", 16, &got[0]));
+        let mut answer = event(
+            "ans1",
+            30,
+            "s",
+            Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
+                avoidable: None,
+                answer: "done".into(),
+                approve: false,
+                approves: None,
+                msg: "m".into(),
+            }),
+        );
+        answer.re = Some("esc1".into());
+        let mut alone = log.clone();
+        alone.push(answer.clone());
+        assert!(causes(&alone, 45).is_empty(), "the card named it");
+        log.extend(refused_start("sp8", 20, "agent:h/s/rv8", "o/other", 8));
+        assert!(causes(&log, 40).is_empty(), "one open card");
+        log.push(answer);
+        let got = escalations(&fold(&log), "h", at(45), &cfg);
+        let [Step::Raise { question, .. }] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert!(question.contains("o/other"), "{question}");
+    }
+
+    /// #3346: a snapshot from before the mark still loads, and an unmarked record writes none.
+    #[test]
+    fn a_spawn_record_without_the_trust_mark_loads() {
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        let written = serde_json::to_value(&fold(&log).spawns["sp7"]).unwrap();
+        assert!(written.get("trust_told").is_none(), "{written}");
+        let read: Spawn = serde_json::from_value(written).unwrap();
+        assert!(!read.trust_told);
+    }
+
+    /// #3346: the refusing host asks the refused folder with the profile's own config, and tells
+    /// the coordinator once it is trusted; another host says nothing.
+    #[tokio::test]
+    async fn the_coordinator_is_told_once_the_refused_folder_is_trusted() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let config = dir.path().join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        let toml = format!(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n\
+             env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n[[rules]]\nprofile = \"p\"\n",
+            config.display()
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        log.push(spawn_failed("sp7", 0, RV, &refused_before_its_pane()));
+        let s = fold(&log);
+        tell_trusted(&host, &s).await;
+        assert!(msgs(&host).is_empty(), "claude would still ask");
+
+        let key = co.to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+        std::fs::write(config.join(".claude.json"), said.to_string()).unwrap();
+        let mut elsewhere = s.clone();
+        elsewhere.spawns.get_mut("sp7").unwrap().request.host = "other".into();
+        tell_trusted(&host, &elsewhere).await;
+        assert!(msgs(&host).is_empty(), "not this host's folder");
+
+        tell_trusted(&host, &s).await;
+        tell_trusted(&host, &s).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (
+                got[0].to.as_str(),
+                got[0].kind.as_str(),
+                got[0].reference.as_str()
+            ),
+            (ROOT, "UNBLOCKED", "sp7")
+        );
+        assert!(
+            got[0].text.contains("o/r") && got[0].text.contains("spawn rv7 again"),
+            "{}",
+            got[0].text
+        );
+    }
+
+    /// #3346: beside a newer start that still stands nothing says "spawn again"; its end does,
+    /// once.
+    #[tokio::test]
+    async fn no_retell_beside_a_newer_start_that_still_stands() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let config = dir.path().join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        let toml = format!(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n\
+             env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n[[rules]]\nprofile = \"p\"\n",
+            config.display()
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        let key = co.to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+        std::fs::write(config.join(".claude.json"), said.to_string()).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        log.push(spawn_failed("sp7", 0, RV, &refused_before_its_pane()));
+        log.push(reviewer_spawn("sp9", 1, "agent:h/s/rv9", 9));
+        tell_trusted(&host, &fold(&log)).await;
+        assert!(msgs(&host).is_empty(), "sp9 stands");
+
+        log.push(spawn_failed("sp9", 20, "agent:h/s/rv9", &trust_error()));
+        tell_trusted(&host, &fold(&log)).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reference, "sp9");
+    }
+
+    /// #3346: a host's `BLOCKED` about a start is word only: no blocker, no ask, nothing that
+    /// waits.
+    #[test]
+    fn a_hosts_blocked_about_a_start_raises_nothing() {
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        let before = fold(&log);
+        log.push(event(
+            "b1",
+            3,
+            "s",
+            Known::MsgSent(MsgSent {
+                to: ROOT.into(),
+                kind: "BLOCKED".into(),
+                reference: "sp7".into(),
+                text: "not known yet".into(),
+                closes: Vec::new(),
+                group: None,
+                answer_by: None,
+            }),
+        ));
+        let after = fold(&log);
+        assert_eq!(after.blockers.len(), before.blockers.len());
+        assert_eq!(after.asks.len(), before.asks.len());
+        assert_eq!(after.waiting.len(), before.waiting.len());
     }
 
     /// The ask a `Step::Raise` becomes once the host publishes it.
@@ -3447,8 +3940,9 @@ mod tests {
         let s = fold(&log);
         assert!(s.asks["esc1"].ask().cause.is_some());
         assert!(escalations(&s, "h", at(60), &cfg).is_empty());
-        // The operator trusts the folder: the host's health stops listing it, and the ask goes.
-        log.push(health("hh", 70, &[]));
+        // The operator trusts the folder: the refusing host tells the coordinator, and the ask
+        // goes. The older refusal of the same profile does not come back.
+        log.push(trusted_tell("hh", 70, "sp8"));
         let s = fold(&log);
         let got = escalations(&s, "h", at(71), &cfg);
         assert!(
@@ -3740,7 +4234,7 @@ mod tests {
         log.push(answer);
         assert!(causes(&log, 60).is_empty(), "answered: not asked again");
         // Cleared and withdrawn, then a new spawn stalls on the same dialog: a new ask.
-        log.push(health("hh", 70, &[]));
+        log.push(trusted_tell("hh", 70, "sp7"));
         let mut w = event(
             "w1",
             71,
@@ -3749,6 +4243,7 @@ mod tests {
                 answer: None,
                 reason: "cleared".into(),
                 standing: None,
+                quoted: None,
             }),
         );
         w.re = Some("esc1".into());

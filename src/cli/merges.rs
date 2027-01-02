@@ -265,7 +265,8 @@ fn dismissable(found: &serde_json::Value, workflow: &str, branch: &str, run: u64
             word("headBranch")
         );
     }
-    if !red_main::failed(found) {
+    // A cancelled run can hold a failed job, and a row of them is a workflow that does not start.
+    if !red_main::failed(found) && word("conclusion") != "cancelled" {
         bail!("run {run} has not failed ({:?})", word("conclusion"));
     }
     if !matches!(word("event"), "push" | "schedule") {
@@ -978,9 +979,9 @@ mod tests {
     /// must not fail over that.
     #[tokio::test]
     async fn the_state_before_a_merge_is_waited_for_while_the_hub_restarts() {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = free.local_addr().unwrap();
-        drop(free);
+        // The test keeps the port from the start: another could take one it let go of.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let client = crate::client::Client::new(
             &format!("http://{at}"),
@@ -988,8 +989,12 @@ mod tests {
             dir.path().join("spool.jsonl"),
         );
         let back = async {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let listener = tokio::net::TcpListener::bind(at).await.unwrap();
+            // Not up yet: who calls is hung up on, the first one and all for 300 ms.
+            drop(listener.accept().await.unwrap());
+            let up = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+            while let Ok(call) = tokio::time::timeout_at(up, listener.accept()).await {
+                drop(call.unwrap());
+            }
             let state = || async { axum::Json(crate::state::State::default()) };
             let app = axum::Router::new().route("/state", axum::routing::get(state));
             axum::serve(listener, app).await.unwrap();
@@ -1400,6 +1405,7 @@ mod dismiss_tests {
         side["headBranch"] = "topic".into();
         for event in ["push", "schedule"] {
             dismissable(&run("ci", "failure", event), "ci", "main", 3).unwrap();
+            dismissable(&run("ci", "cancelled", event), "ci", "main", 3).unwrap();
         }
         for (found, says) in [
             (run("docs", "failure", "push"), "of the workflow \"docs\""),

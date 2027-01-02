@@ -81,7 +81,7 @@ export type GoalMark = 'asking' | 'working' | 'stuck' | 'idle' | 'none';
 /** A goal's tasks by the part of its bar each is in (#2576). */
 export type Way = {done: number; working: number; yours: number; held: number; todo: number};
 /** Why a goal moves or does not, in the hub's words. */
-export type Holds = {line: 'moves' | 'operator' | 'stuck' | 'paused'; text: string; since?: string; /** Said after `since`. */ rest?: string};
+export type Holds = {line: 'moves' | 'operator' | 'stuck' | 'paused'; text: string; since?: string; /** When what holds it ends: said here, in the reader's zone. */ until?: string; /** Said after `since`. */ rest?: string};
 
 export type GoalRow = {
   way?: Way;
@@ -118,7 +118,30 @@ export type GoalRow = {
 };
 
 /** The goals as the queues take them; the page sorts nothing. */
-export type GoalsOrder = {goals: OrderedGoal[]};
+export type GoalsOrder = {goals: OrderedGoal[]; /** What waits outside the fleet, over all goals and work with none. */ outside?: SameWaits[]};
+
+/** A task an agent has. `shared`: the agent is at work, on this or another of its `of`. */
+export type Work = {id: string; title: string; does: 'works' | 'shared' | 'asks' | 'handed' | 'rests' | 'nobody'; agent?: string; of?: number};
+/** A task that waits. */
+export type Wait = {
+  id: string;
+  title: string;
+  /** Only in `outside`; absent for work with no goal. */
+  goal?: string;
+  /** The title of the task before it. */
+  after?: string;
+  since?: string;
+  /** When it ends, or is looked at again. */
+  until?: string;
+  /** That time is over, and it still waits. */
+  past?: true;
+  /** Its end in an agent's words. */
+  ends?: string;
+  /** Who looks again then. */
+  looks?: string;
+};
+/** Tasks that wait for the same, the longest wait first. `time`: for a time alone. */
+export type SameWaits = {kind: 'task' | 'who' | 'not-said' | 'failed' | 'outside' | 'time'; who?: string; tasks: Wait[]};
 
 export type OrderedGoal = {
   id: string;
@@ -130,7 +153,16 @@ export type OrderedGoal = {
   /** An arrow can take it past the goal beside it. */
   up?: true;
   down?: true;
-  /** Under way (`working`) and blocked. */
+  /** Short, for its head. Absent from an older hub, as is all down to `own`. */
+  name?: string;
+  /** Where it stands beside what waits for the person. */
+  beside?: Holds;
+  /** What waits for the person with no card of its own. */
+  steps?: string[];
+  work?: Work[];
+  /** What waits for our own work. */
+  own?: SameWaits[];
+  /** Under way (`working`) and blocked: only for an older hub's order. */
   begun: GoalTask[];
   /** What nobody has begun, in its order. */
   free: (GoalTask & {person?: true})[];
@@ -204,6 +236,8 @@ export type GoalPage = {
   id: string;
   project: string;
   phase: 'proposed' | 'open' | 'closing' | 'reached' | 'dropped';
+  /** Of an ended one; absent from an older hub, and for one ended before it was kept. */
+  ended?: EndedBy;
   /** Every `by` of this file is `you` or an agent id. */
   /** `accepted`: from the log. */
   words: Words & {by: string; at: string; /** "you said yes" */ accepted?: boolean; /** "not accepted by you yet", with Accept. */ canAccept?: boolean};
@@ -324,8 +358,11 @@ export type NoGoal = {
   goals: (GoalName & {project: string})[];
 };
 
+/** Who ended a goal: `you` or an agent id, and the person's words it was ended on (#3306). */
+export type EndedBy = {by: string; words?: string};
+
 /** GET `reached`: the rows that fold under "2 goals reached". */
-export type Reached = {goals: (GoalName & {outcome: 'reached' | 'dropped'; at: string; lead?: string})[]};
+export type Reached = {goals: (GoalName & {outcome: 'reached' | 'dropped'; at: string; lead?: string; ended?: EndedBy})[]};
 
 /** What became of a text sent with Start new: one more field of `board.given.sent`. */
 export type GivenGoal = GoalName & {project: string; isNew: boolean; version: number; known?: string};

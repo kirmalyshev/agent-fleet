@@ -19,6 +19,7 @@ flow 1
 hub 1
 hub/goals 2
 hub/goals/decisions 1
+hub/goals/groups 1
 hub/goals/press 1
 idle_work 3
 idle_work/page 1
@@ -44,4 +45,4 @@ tui/goals 1
 tui/going 1
 tui/help 1
 tui/rows 3
-ui 2
+ui 3

@@ -466,6 +466,13 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await polled(page);
       assert.equal(await words(page), 'yearly, but say the monthly price too');
       await card(page, 'first').getByRole('textbox').fill('');
+      // With the caret still in it the card stays, over a board read too.
+      await polled(page);
+      assert.equal(await words(page), '');
+      await card(page, 'first').getByRole('textbox').pressSequentially('anew');
+      assert.equal(await words(page), 'anew');
+      await card(page, 'first').getByRole('textbox').fill('');
+      await card(page, 'first').getByRole('textbox').blur();
       await card(page, 'first').waitFor({state: 'detached'});
     }));
 
@@ -487,6 +494,25 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await typeThenDrop(page, hub);
       await settle(page);
       await card(page, 'first').getByRole('button', {name: 'Send my words'}).click();
+      await card(page, 'first').waitFor({state: 'detached'});
+    }));
+
+  test('#3114: a first answer that did not reach the hub keeps its card though the board lists it no longer', () =>
+    open(async (page, hub) => {
+      await page.route('**/board/answer', route => route.abort());
+      await settle(page);
+      await card(page, 'first').getByRole('button', {name: /Monthly first/}).click();
+      await card(page, 'first').getByText('Not saved: The hub is unreachable.').waitFor();
+      // Answered elsewhere, and long over before this page's next read.
+      hub.change(items => items.filter(item => item.id !== 'first'));
+      await polled(page);
+      await card(page, 'first').getByText('Your choice is kept:').waitFor();
+      // The two open ones.
+      await page.waitForFunction(() => document.title.startsWith('(2) '));
+      await page.reload();
+      await card(page, 'first').getByText('Not saved: The hub is unreachable.').waitFor();
+      await polled(page);
+      await card(page, 'first').getByRole('button', {name: 'Discard'}).click();
       await card(page, 'first').waitFor({state: 'detached'});
     }));
 
@@ -920,6 +946,23 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         {width},
       ));
 
+    test(`#2536: a task the board lists before the hub's reply is here stands once, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.change(() => []);
+          await soon(page, field(page).waitFor());
+          const release = hub.holdReply();
+          await field(page).fill('tidy the release notes');
+          await sendTask(page).click();
+          const rows = page.locator('[data-given]').filter({hasText: 'tidy the release notes'});
+          // The hub's own row, by its id: the page's has none of the hub's.
+          await soon(page, page.locator('[data-line="t1"]').waitFor());
+          assert.equal(await rows.count(), 1);
+          release();
+        },
+        {width},
+      ));
+
     test(`#2192: a refused 'This was not me' says so on its row, at ${width} px`, () =>
       open(
         async (page, hub) => {
@@ -1042,7 +1085,11 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           await soon(page, link('#102').waitFor());
           assert.equal(await link('#102').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/102');
           assert.equal(await link('acme/storefront-and-checkout#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/101');
-          assert.equal(await link('Open build log').count(), 1);
+          assert.equal(await link('Build log').count(), 1);
+          // A link out of the board is underlined, in the text, the head and the options (#3277).
+          const lines = await (width < 768 ? page.locator('body') : first).locator('a[target="_blank"]').evaluateAll(all => all.map(a => getComputedStyle(a).textDecorationLine));
+          assert.ok(lines.length >= 4);
+          assert.deepEqual([...new Set(lines)], ['underline']);
           assert.equal(await link('#101').getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/pull/101');
           await page.getByRole('tooltip').waitFor({state: 'hidden'});
           assert.doesNotMatch(await first.innerText(), /https:/);

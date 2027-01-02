@@ -1,6 +1,7 @@
 //! The Agents and Tasks tabs.
 
 use super::*;
+use crate::state::TaskWaitKind;
 
 /// Blocked first, then stuck, working and idle; by name within each.
 pub(super) fn agents_in_order(s: &State) -> Vec<(&String, &crate::state::Agent)> {
@@ -249,7 +250,17 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
     let room = left_of(width, &columns);
     let rows = (all.iter())
         .map(|(id, t)| {
+            let wait = (s.task_wait(id, t)).filter(|w| w.holds).map(|w| w.kind);
             let (word, style) = match stands(s, id, t) {
+                Some(Stands::Blocked | Stands::InWork) if wait.is_some() => {
+                    let word = match wait {
+                        Some(TaskWaitKind::Operator) => "Operator",
+                        Some(TaskWaitKind::Outside) => "Outside",
+                        Some(TaskWaitKind::Inside) => "On fleet",
+                        _ => "Waits",
+                    };
+                    (word, waits())
+                }
                 Some(Stands::Blocked) => ("Blocked", waits()),
                 Some(Stands::Failed) => ("Failed", waits()),
                 Some(Stands::InWork) => ("In work", Style::new().fg(Color::Green)),
@@ -271,6 +282,7 @@ pub(super) fn tasks(app: &App, now: DateTime<Utc>, width: u16) -> View<'_> {
             Span::raw(format!("  {}", t.title)),
         ])];
         l.extend(t.url.clone().map(Line::raw));
+        l.extend((s.task_wait(id, t)).map(|w| Line::styled(flat(&w.short(now)), waits())));
         for b in s
             .blockers
             .values()

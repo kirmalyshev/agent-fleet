@@ -2,6 +2,7 @@
 //! config, before any context), `coordinator rotate` (hand the role to a fresh session) and
 //! `coordinator tick` (wake the coordinator only on change).
 
+use crate::program::start::{Coordinator, Fit, Guard, coordinates, found, proved};
 use crate::*;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -103,6 +104,12 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 "already connected:"
             };
             println!("{what} {repo} {}", top.display());
+            // Said now, not when the first task fails to start (#3344).
+            if let Ok((cfg, _)) = crate::fleet_config::load_in(&top, Some(&dir))
+                && let Some(command) = crate::lean::every_claude_asks(&cfg, &top)
+            {
+                println!("{}", crate::lean::trust_sentence(repo, &top, &command));
+            }
             match crate::forge::to_ask(repo) {
                 crate::forge::Forge::GitHub => {
                     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -157,11 +164,51 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             // Resolved before the start, and absolute: the program starts in another folder.
             let folder = rotate::coordinator_folder(&dir)?;
             let dir = std::path::absolute(&dir)?;
-            let argv = setup::coordinator_argv(
+            let of = crate::program::Program::of(program);
+            let asks = of.is_some_and(|p| p.start.proof.is_some());
+            if let (Some(pane), true) = (pane, asks) {
+                if let Fit::Refused(why) = coordinates(program) {
+                    bail!("{why}");
+                }
+                let line = super::onboard::typed_command(instance, &["coordinator", program])?;
+                let sock = mux::Mux::herdr(herdr_socket()?);
+                let wait = &super::coordinator_pane::WAIT;
+                let session = crate::agent_id::session_here(|k| std::env::var(k).ok());
+                let session = session.context("no herdr session here")?;
+                let id = format!("agent:{}/{session}/{COORDINATOR}", host_name(cli));
+                let file = found(program, &Default::default(), None);
+                let checked = crate::pane_setup::Checked {
+                    word: of.map_or("", |p| p.process),
+                    file: file.with_context(|| format!("{program} is not on this PATH"))?,
+                    bin: crate::tmpdir::bin(&id).context("no scratch folder for the agent")?,
+                    // The command asks in that shell, with its own.
+                    vars: &[],
+                };
+                return super::coordinator_pane::start(
+                    &sock,
+                    pane,
+                    program,
+                    &line,
+                    COORDINATOR,
+                    folder.as_deref(),
+                    &checked,
+                    wait,
+                )
+                .await;
+            }
+            // Where it will work: the folder of the machine's file, else this one.
+            let here = || std::env::current_dir().unwrap_or_default();
+            let works_in = folder.clone().unwrap_or_else(here);
+            // Before the prompt and the settings are written.
+            if of.is_some_and(|p| matches!(p.start.guard, Guard::OnStart(None))) {
+                crate::lean::guard::admitted(None).await?;
+            }
+            let mut argv = setup::coordinator_argv(
                 program,
                 &dir,
                 prompt,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
+                &works_in,
             )?;
             if program == "cursor"
                 && let Some(why) =
@@ -169,6 +216,24 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             {
                 bail!("coordinator cursor: {why}");
             }
+            if let Fit::Warned(why) = coordinates(program) {
+                eprintln!("warning: {why}");
+            }
+            if let Some(proof) = of.and_then(|p| p.start.proof) {
+                // It becomes this process, so it gets what this one has.
+                let told = own_variables(proof.env, |v| std::env::var_os(v))?;
+                // What was asked is what starts: the same file, by its full path.
+                let file = found(program, &Default::default(), None);
+                let own = before_prompt(own_args(&argv, false));
+                let (at, env) = (works_in.to_string_lossy(), Default::default());
+                let more = proved(program, file.clone(), Some(told), own, &at, &env, &[]).await?;
+                let end = own.len() + 1;
+                argv.splice(end..end, more);
+                if let Some(file) = file {
+                    argv[0] = file.to_string_lossy().into_owned();
+                }
+            }
+            let own = own_args(&argv, pane.is_some());
             if crate::fleet_config::registered(&dir)?.is_empty() {
                 eprintln!(
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
@@ -180,19 +245,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 && let Some(session) = crate::agent_id::session_here(|k| std::env::var(k).ok())
             {
                 let id = format!("agent:{}/{session}/{COORDINATOR}", host_name(cli));
-                let how = crate::program::Program::of(program).map(|p| p.start.coordinator);
-                let args = match how {
-                    Some(crate::program::start::Coordinator::PromptFile) => {
-                        // Past the program's name, or herdr's `agent start … --`.
-                        let skip = match pane {
-                            Some(_) => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
-                            None => 1,
-                        };
-                        &argv[skip..]
-                    }
-                    // Its arguments are the prompt itself: built from the config again.
-                    _ => &[],
-                };
+                let args = of.map_or(&[][..], |p| recorded(p.start.coordinator, own));
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let at = folder.as_deref().unwrap_or(&cwd);
                 match crate::client::Paths::resolve(instance) {
@@ -215,7 +268,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             };
             if let Some(folder) = &folder {
                 let sock = mux::Mux::herdr(herdr_socket()?);
-                rotate::folder_reachable(&sock, pane, folder).await?;
+                rotate::folder_reachable(&sock, pane, folder, program).await?;
                 rotate::enter_folder(&sock, pane, folder, rotate::CD_WAIT).await?;
             }
             let st = std::process::Command::new(&argv[0])
@@ -393,7 +446,7 @@ async fn root_elsewhere(cli: &Cli) -> Option<String> {
     let paths = crate::client::Paths::resolve(&cli.instance).ok()?;
     let token_file = cli.token_file.clone().unwrap_or_else(|| paths.token());
     let token = crate::client::read_token(&token_file).ok()?;
-    let url = cli.hub.clone().unwrap_or_else(|| paths.hub_url());
+    let url = (cli.hub.clone()).or_else(|| paths.hub_url(&cli.instance))?;
     let client = crate::client::Client::new(&url, token, paths.spool());
     let asked = tokio::time::timeout(std::time::Duration::from_secs(5), client.state());
     let state = asked.await.ok()?.ok()?;
@@ -798,6 +851,44 @@ fn rotate_acks(
     acks
 }
 
+/// What a tick writes with: the sealed host that started it, else this program's own token.
+struct TickOut<'a> {
+    ctx: &'a Ctx,
+    /// What was not written, and why: such a tick did not complete (#3239).
+    unwritten: std::sync::Mutex<Vec<String>>,
+}
+
+impl TickOut<'_> {
+    async fn write(&self, what: &str, e: Envelope<Known>) -> Result<()> {
+        let wrote = match tick::handed::host() {
+            Some(host) => host.write(&e).await.map(|line| println!("{line}")),
+            None => self.ctx.write(e).await.map(drop),
+        };
+        // A conflict is the hub's word that the fleet moved on meanwhile: nothing is broken.
+        let moved_on = |e: &anyhow::Error| {
+            e.downcast_ref::<crate::client::Refused>()
+                .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT)
+        };
+        if let Err(e) = &wrote
+            && !moved_on(e)
+        {
+            let line = format!("{what} not written: {e:#}");
+            self.unwritten.lock().unwrap().push(line);
+        }
+        wrote
+    }
+
+    /// The first of what was not written, and how many there are.
+    fn all_written(&self) -> Result<()> {
+        let unwritten = self.unwritten.lock().unwrap();
+        match unwritten.as_slice() {
+            [] => Ok(()),
+            [one] => bail!("{one}"),
+            [first, rest @ ..] => bail!("{first}; and {} more", rest.len()),
+        }
+    }
+}
+
 pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let Cmd::Coordinator {
         cmd: Some(CoordinatorCmd::Tick { dry_run, baseline }),
@@ -1073,6 +1164,10 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         write_failed = true;
     }
     reported = tick::reported_or_raw(reported, &snap, read_failed || write_failed);
+    let out = TickOut {
+        ctx,
+        unwritten: Default::default(),
+    };
     // The wake first: it never waits on the PR lookups and writes below.
     // #1469: told once for each shipped text, with the changes and like one.
     let stale = crate::shipped::untold(&dir);
@@ -1141,7 +1236,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                 group: None,
                 answer_by: None,
             });
-            ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
+            let e = Envelope::new(by, &ctx.cli.project, body);
+            out.write(tick::TICK_KIND, e).await?;
             if let Err(e) = crate::shipped::mark_told(&dir, &stale) {
                 eprintln!("agent-fleet: tick: what was told is not kept: {e}");
             }
@@ -1191,38 +1287,63 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         id: format!("host:{}", ctx.host_name()),
     };
     for o in observed {
-        let what = format!("{}#{}", o.repo, o.pr);
+        let what = format!("pr.state of {}#{}", o.repo, o.pr);
         let body = Known::PrState(o);
         // An unwritten observation is written by the next tick.
-        if let Err(e) = ctx
-            .write(Envelope::new(host.clone(), &ctx.cli.project, body))
-            .await
-        {
-            eprintln!("agent-fleet: tick: pr.state of {what} not written: {e:#}");
+        let e = Envelope::new(host.clone(), &ctx.cli.project, body);
+        if let Err(e) = out.write(&what, e).await {
+            eprintln!("agent-fleet: tick: {what} not written: {e:#}");
         }
     }
-    write_rings(ctx, &host, rings).await;
+    write_rings(&out, &host, rings).await;
+    // #1563: the marks of CI time. One that was not written is owed again by the next tick.
+    if !*dry_run && replica.is_none() {
+        let (owed, mut book) =
+            crate::ci_mark::look(&gh, &dir, &checkouts, &state, chrono::Utc::now()).await;
+        for owed in owed {
+            let what = format!("INFO {} to {}", owed.ring.reference, owed.ring.to);
+            println!("coordinator tick: {what}");
+            let body = Known::MsgSent(owed.ring.clone());
+            let e = Envelope::new(host.clone(), &ctx.cli.project, body);
+            match out.write(&what, e).await {
+                Ok(()) => book.said(&owed),
+                Err(e) => eprintln!("agent-fleet: tick: {what} not written: {e:#}"),
+            }
+        }
+        book.save(&dir);
+    }
     // A tick that failed above does not count; a quiet one does.
-    if woke.is_ok()
-        && !*dry_run
-        && let Err(e) = tick::write_completed(&tick::completed_path(&dir), chrono::Utc::now())
-    {
+    let completed = tick::completed_path(&dir);
+    let before = tick::read_completed(&completed).ok().flatten();
+    let counts = woke.is_ok() && out.all_written().is_ok() && !*dry_run;
+    if counts && let Err(e) = tick::write_completed(&completed, chrono::Utc::now()) {
         eprintln!("agent-fleet: tick: completion not recorded: {e:#}");
     }
     // #3173: last, as it may wait a minute for its second look: nothing else waits with it.
     if let Some(book) = lost_book.filter(|_| !lists.is_empty()) {
         let mut book = book;
         let book = book.as_mut().map_err(|why| why.as_str());
-        running_jobs(ctx, &host, &gh, &dir, &state, &lists, book, main_runs).await;
+        running_jobs(&out, &host, &gh, &dir, &state, &lists, book, main_runs).await;
     }
-    woke
+    let written = out.all_written();
+    if counts && written.is_err() {
+        // What was refused last takes the completion back.
+        let back = match before {
+            Some(at) => tick::write_completed(&completed, at),
+            None => std::fs::remove_file(&completed).map_err(Into::into),
+        };
+        if let Err(e) = back {
+            eprintln!("agent-fleet: tick: completion not taken back: {e:#}");
+        }
+    }
+    woke.and(written)
 }
 
 /// #3173: the running jobs of the open PRs and default branches: whose machine is gone, which are
 /// slow, and what waits long for a machine. `main_runs` has the runs the red reads listed.
 #[allow(clippy::too_many_arguments)]
 async fn running_jobs(
-    ctx: &Ctx,
+    out: &TickOut<'_>,
     host: &Actor,
     gh: &str,
     dir: &std::path::Path,
@@ -1241,29 +1362,29 @@ async fn running_jobs(
     if let Some(mut seen) = seen {
         let lost = std::mem::take(&mut seen.lost);
         let lost = red_main::silent::again::act(gh, state, dir, book, lost).await;
-        let spooled = tick::spooled_tells(&ctx.paths.spool());
+        let spooled = tick::spooled_tells(&out.ctx.paths.spool());
         let rings = red_main::silent::rings(state, &lost, &spooled);
-        write_rings(ctx, host, rings).await;
+        write_rings(out, host, rings).await;
         let main_runs = main_runs.unwrap_or_default();
         let asks = (gh, &cache, &main_runs);
         let who = |repo: &str| ci_time::lead(state, repo, chrono::Utc::now());
         let rings = red_main::usual::rings(asks, state, dir, &seen, &spooled, &who).await;
-        write_rings(ctx, host, rings).await;
+        write_rings(out, host, rings).await;
     }
     if let Err(e) = cache.save(&file) {
         eprintln!("agent-fleet: tick: workflow files not kept: {e:#}");
     }
 }
 
-async fn write_rings(ctx: &Ctx, host: &Actor, rings: Vec<MsgSent>) {
+async fn write_rings(out: &TickOut<'_>, host: &Actor, rings: Vec<MsgSent>) {
     for ring in rings {
         let what = format!("{} {} to {}", ring.kind, ring.reference, ring.to);
         println!("coordinator tick: {what}");
         // The write prints whether it was sent or spooled; a spooled ring is not built
         // again while it waits, and an unwritten one is owed again by the next tick.
         let body = Known::MsgSent(ring);
-        let e = Envelope::new(host.clone(), &ctx.cli.project, body);
-        if let Err(e) = ctx.write(e).await {
+        let e = Envelope::new(host.clone(), &out.ctx.cli.project, body);
+        if let Err(e) = out.write(&what, e).await {
             eprintln!("agent-fleet: tick: {what} not written: {e:#}");
         }
     }
@@ -1380,7 +1501,10 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
             return Err(anyhow::Error::msg(reason));
         }
-        let (name, argv, folder) = match rotate::prepare(&dir, &me.id, pane, &handover) {
+        // The fresh session starts where the pane's shell stands, unless a folder is configured.
+        let stood = rotate::pane_shell(&sock, pane).await.ok().map(|(at, _)| at);
+        let prepared = rotate::prepare(&dir, &me.id, pane, &handover, stood.as_deref()).await;
+        let (name, argv, folder) = match prepared {
             Ok(p) => (p.name, p.argv, p.folder.map(|f| (f, p.prompt))),
             Err(e) => {
                 let reason = format!("{e:#}");
@@ -1455,7 +1579,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         // Where the fresh session starts, for its start record.
         let at = match &folder {
             Some((path, _)) => path.clone(),
-            None => std::env::current_dir().unwrap_or_default(),
+            None => stood.unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
         };
         let start_args = argv.clone();
         let data = ctx.paths.dir.clone();
@@ -1657,7 +1781,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // A bad fleet.toml refuses here, before the old session is told to end its turn.
     crate::fleet_config::coordinator_model(&dir)?;
     if let Some(folder) = rotate::coordinator_folder(&dir)? {
-        rotate::folder_reachable(&sock, &pane, &folder).await?;
+        rotate::folder_reachable(&sock, &pane, &folder, setup::ROTATES_TO).await?;
     }
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -1685,6 +1809,43 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// What a program that takes this process's place gets of `vars`. One that is no text cannot be
+/// put into the question as it is, so nothing is asked and nothing starts.
+fn own_variables(
+    vars: &[&str],
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<crate::program::start::Told> {
+    let has = |v: &&str| {
+        let value = var(v).map(std::ffi::OsString::into_string).transpose();
+        let value = value.map_err(|_| anyhow::anyhow!("{v} is not valid UTF-8: not started"))?;
+        Ok((v.to_string(), value))
+    };
+    vars.iter().map(has).collect()
+}
+
+/// The program's own arguments in `argv`: past its name, or herdr's `agent start … --`.
+fn own_args(argv: &[String], in_pane: bool) -> &[String] {
+    let skip = match in_pane {
+        true => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
+        false => 1,
+    };
+    &argv[skip..]
+}
+
+fn before_prompt(own: &[String]) -> &[String] {
+    own.split(|a| a == "--").next().unwrap_or_default()
+}
+
+/// What the record of a start by hand keeps of its arguments.
+fn recorded(how: Coordinator, own: &[String]) -> &[String] {
+    match how {
+        Coordinator::PromptFile => own,
+        // Its arguments are the prompt itself: built from the config again.
+        Coordinator::Args(_) => &[],
+        Coordinator::ByPath(_) => before_prompt(own),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// #2227: a coordinator in a chat is not rotated, and the words say how to a fresh chat.
@@ -1707,6 +1868,46 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_variable_that_is_no_text_starts_nothing() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = |v: &str| (v == "CODEX_HOME").then(|| std::ffi::OsString::from_vec(vec![0xff]));
+        let why = own_variables(&["HOME", "CODEX_HOME"], odd).unwrap_err();
+        assert!(why.to_string().contains("CODEX_HOME is not valid"), "{why}");
+        let none = own_variables(&["HOME", "CODEX_HOME"], |v| {
+            (v == "HOME").then(|| "".into())
+        });
+        let none = none.unwrap();
+        assert_eq!(
+            (none["HOME"].as_deref(), &none["CODEX_HOME"]),
+            (Some(""), &None)
+        );
+    }
+
+    /// Claude's record is what it was before there was a general start: all but the program.
+    #[test]
+    fn a_start_by_hand_is_recorded_with_what_a_restart_needs() {
+        let d = tempfile::tempdir().unwrap();
+        for pane in [None, Some(("p1", COORDINATOR))] {
+            let start = |kind: &str| {
+                let argv = setup::coordinator_argv(kind, d.path(), "P".into(), pane, d.path());
+                let how = crate::program::Program::of(kind).unwrap().start.coordinator;
+                let argv = argv.unwrap();
+                let own = own_args(&argv, pane.is_some());
+                (own.to_vec(), recorded(how, own).to_vec())
+            };
+            let (own, kept) = start("claude");
+            assert_eq!(own[..2], ["--name", COORDINATOR]);
+            assert_eq!(kept, own);
+            if pane.is_none() {
+                assert!(start("omp").1.is_empty());
+                let (own, kept) = start("codex");
+                assert_eq!(kept, crate::program::codex_guard_args());
+                assert_eq!(kept[..], own[..own.len() - 2]);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn doctor_names_a_coordinator_resumed_without_its_folder_and_lean_start() {
@@ -1850,6 +2051,21 @@ mod tests {
             id: c.into(),
         };
         (ctx, me, seed, server, session)
+    }
+
+    #[tokio::test]
+    async fn a_rotation_without_the_guard_prepares_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let away = crate::tmpdir::base().unwrap().join("no-guard");
+        std::fs::create_dir_all(&away).unwrap();
+        let prepare = async || rotate::prepare(dir.path(), "agent:h/s/c", "w:1", "h", None).await;
+        let Err(e) = prepare().await else {
+            panic!("refused");
+        };
+        assert!(format!("{e:#}").contains("claude is not started"), "{e:#}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        std::fs::remove_dir(&away).unwrap();
+        prepare().await.unwrap();
     }
 
     #[tokio::test]

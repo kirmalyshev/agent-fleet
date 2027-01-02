@@ -759,6 +759,23 @@ pub const ANSWER_KEPT: chrono::Duration = chrono::Duration::hours(24);
 /// host may be off for days, and only its answer in the state lets anything go.
 pub const ONE_CARD_KEPT: chrono::Duration = chrono::Duration::days(30);
 
+/// The hub's Undo time (#1269): how long an answer is held before it is sent. The page keeps an
+/// answered card at least this long, so there is one clock (#1350).
+pub const UNDO_TIME: chrono::Duration = chrono::Duration::seconds(5);
+
+/// How long `/board` still sends a card after its Undo time and its taking (#3114). The Inbox hides
+/// it sooner (`isOver`, `web/src/inbox.ts`), and that stays the visible rule, so this time must stay
+/// longer. A card still on screen can leave at this time all the same: a Change opened with nothing
+/// typed, and the answered cards a goal's page shows, which have no time limit of their own.
+pub const LONG_OVER: chrono::Duration = chrono::Duration::minutes(10);
+
+/// What "Send it back: the lead decides" answers (#2881); `web/src/inbox.ts` writes the same.
+pub(crate) const SENT_BACK: &str = "Decide this yourself";
+
+/// How the answer of a question passed on begins when its card is sent back: "Sent back: <name>
+/// decides". `web/src/inbox.ts` reads the same.
+pub(crate) const SENT_BACK_FOR: &str = "Sent back: ";
+
 /// One Inbox row: a question from a lead or the root coordinator, open or answered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxItem {
@@ -790,6 +807,27 @@ pub struct InboxItem {
     /// too (`decide::chat_may_close`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_back: Option<String>,
+}
+
+impl InboxItem {
+    /// "Long over" (#3114): answered, taken by an agent, nothing pending, and [`LONG_OVER`] past
+    /// the later of that taking and the end of the Undo time, by the hub's clock. `/board` leaves
+    /// such a card out; the state keeps it. An open card never is.
+    pub fn is_long_over(&self, now: DateTime<Utc>) -> bool {
+        let Some(a) = self.answer.as_ref().filter(|_| self.pending.is_none()) else {
+            return false;
+        };
+        let Some(taken) = a.acked else {
+            return false;
+        };
+        // The one card about the old worktrees (#2968), answered in own words: it can still be
+        // changed to its option.
+        if self.ask.about_old_trees() && !self.ask.options.contains(&a.answer) {
+            return false;
+        }
+        let undo_ends = a.hold.as_ref().map_or(a.at + UNDO_TIME, |h| h.until);
+        now - taken.max(undo_ends) >= LONG_OVER
+    }
 }
 
 /// A question that outlived its asker (#1415).
@@ -2129,6 +2167,7 @@ mod tests {
                         answer: words,
                         reason: "r".into(),
                         standing: None,
+                        quoted: None,
                     }),
                 );
                 answer.actor.id = ROOT.into();
@@ -2441,6 +2480,7 @@ mod tests {
                     answer: None,
                     reason: "r".into(),
                     standing: None,
+                    quoted: None,
                 }),
             );
             e.re = Some(re.into());
@@ -3024,6 +3064,86 @@ mod tests {
         assert_eq!((s.blockers.len(), s.msgs().len()), (0, 0));
     }
 
+    /// #3114: each side of "long over", by one card's fields.
+    #[test]
+    fn an_answered_card_is_long_over_ten_minutes_after_its_taking_and_its_undo_time() {
+        let mut s = State::default();
+        s.apply(&role("agent:h/s/dl", Level::DomainLead));
+        let ask = ask_by("agent:h/s/dl", "which?");
+        s.apply(&ask);
+        let mut card = s.inbox().remove(0);
+        let at = |secs: i64| ask.ts + chrono::Duration::seconds(secs);
+        assert!(
+            !card.is_long_over(at(400 * 86_400)),
+            "an open card, whatever its age"
+        );
+
+        let answered = Answered {
+            ask: card.ask.clone(),
+            answer: "a".into(),
+            approve: false,
+            approves: None,
+            msg: "m".into(),
+            at: at(0),
+            acked: None,
+            hold: None,
+            avoidable: None,
+            by: None,
+            rule: None,
+            why: None,
+            event: None,
+            claimed_at: None,
+            claimed_words: None,
+            claimed_to: vec![],
+        };
+        card.answer = Some(answered.clone());
+        assert!(!card.is_long_over(at(86_400)), "not taken");
+
+        // Taken during the Undo time: its end counts, then the taking where that is later.
+        for (acked, over) in [(1, 5 + 600), (60, 60 + 600)] {
+            card.answer.as_mut().unwrap().acked = Some(at(acked));
+            assert!(!card.is_long_over(at(over - 1)), "{acked}");
+            assert!(card.is_long_over(at(over)), "{acked}");
+        }
+        // A held answer has its own end.
+        let taken = card.answer.as_mut().unwrap();
+        taken.acked = Some(at(1));
+        taken.hold = Some(AnswerHold {
+            held: "h".into(),
+            press: "p".into(),
+            until: at(30),
+        });
+        assert!(!card.is_long_over(at(629)));
+        assert!(card.is_long_over(at(630)));
+
+        let long = at(86_400);
+        let mut merge = card.clone();
+        merge.ask.rule = Some("merge approval".into());
+        assert!(is_merge_approval(merge.ask.rule.as_deref()));
+        assert!(merge.is_long_over(long), "a merge card");
+
+        let mut changing = card.clone();
+        changing.pending = Some(PendingAnswer {
+            answer: "b".into(),
+            approve: false,
+            held: "h2".into(),
+            until: at(5),
+            by: "human:board".into(),
+            at: at(0),
+            avoidable: None,
+        });
+        assert!(!changing.is_long_over(long), "a change is pending");
+
+        let mut trees = card.clone();
+        trees.ask.cause = Some("ownerless@h/before-fleet".into());
+        assert!(trees.is_long_over(long), "answered with its option");
+        trees.answer.as_mut().unwrap().answer = "not yet".into();
+        assert!(
+            !trees.is_long_over(long),
+            "own words: it can still be changed"
+        );
+    }
+
     fn ask_by(agent: &str, q: &str) -> Event {
         let mut e = ev(
             ActorKind::Agent,
@@ -3106,6 +3226,7 @@ mod tests {
                 answer: None,
                 reason: "merged already".into(),
                 standing: None,
+                quoted: None,
             }),
         )
         .re(&aid);
@@ -3319,6 +3440,7 @@ mod tests {
                     answer: None,
                     reason: "x".into(),
                     standing: None,
+                    quoted: None,
                 }),
             )
             .re(&aid)
@@ -3343,6 +3465,7 @@ mod tests {
                     answer: None,
                     reason: "x".into(),
                     standing: None,
+                    quoted: None,
                 }),
             )
             .re(&ask2.id)
@@ -3778,6 +3901,7 @@ mod tests {
                     reason: "answered in chat".into(),
                     answer: Some("yes, merge".into()),
                     standing: None,
+                    quoted: None,
                 }),
             )
             .re(&chat.id)

@@ -717,6 +717,7 @@ pub(crate) mod tests {
             reason: "x".into(),
             answer: Some(delete.clone()),
             standing: None,
+            quoted: None,
         });
         write_event(&mut s, "", ActorKind::Host, back, Some("c"));
         assert_eq!(said_start(&s, "h", &raised()), Said::Withdrawn);

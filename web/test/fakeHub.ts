@@ -102,6 +102,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   let loads: string | null = null;
   let serves: string | null = null;
   let isReplyLost = false;
+  /** Set by `holdReply`: what the reply to a task waits for, once the hub has taken it. */
+  let replyGate: Promise<void> | null = null;
   const posts: Record<string, unknown>[] = [];
   const delivered: {ask: string; answer: string}[] = [];
   const tasks: {press: string; text: string}[] = [];
@@ -144,7 +146,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       if (isDown) return request.socket.destroy();
       const {search, searchParams} = new URL(request.url!, 'http://hub');
       const since = searchParams.get('since');
-      asked.push(search.replace(/([?&])since=[^&]*(&|$)/, (_, before, after) => (after ? before : '')));
+      // Which finished tasks are asked for (`ended`) is no part of how a request waits.
+      asked.push(search.replace(/([?&])ended=1d(&|$)/, (_, before, after) => (after ? before : '')).replace(/([?&])since=[^&]*(&|$)/, (_, before, after) => (after ? before : '')));
       sinces.push(since);
       const waits: Record<string, string> = {...(keeps && {'board-wait': '20'}), ...(serves && {'board-page': serves})};
       const held = request.headers['if-none-match'];
@@ -185,6 +188,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       }
       // Taken, and the reply lost on the way back.
       if (isReplyLost) return request.socket.destroy();
+      if (replyGate) await replyGate;
       return json(200, {id: given.sent[0].id, duplicate: false});
     }
     if (path === '/board/retake') {
@@ -235,6 +239,15 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       gate = new Promise(done => (release = done));
       return () => {
         gate = null;
+        release();
+      };
+    },
+    /** A task is taken and on the board, but its press has no reply until the returned function is called. */
+    holdReply() {
+      let release!: () => void;
+      replyGate = new Promise(done => (release = done));
+      return () => {
+        replyGate = null;
         release();
       };
     },

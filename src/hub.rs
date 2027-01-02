@@ -31,11 +31,12 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
 use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
-use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, State};
+use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, Ended, SENT_BACK, SENT_BACK_FOR, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
 mod app;
+mod board_fields;
 mod book;
 mod chats;
 mod commit;
@@ -50,8 +51,10 @@ mod panes;
 mod peers;
 mod phones;
 mod said;
+mod say;
 mod unread;
 mod wait;
+mod words;
 
 /// How many recent timings of a posted event the hub keeps for its percentiles.
 const TIMINGS: usize = 1000;
@@ -99,9 +102,9 @@ pub struct Hub {
     /// Behind a lock of its own: a board is built from a hub nobody changes.
     rest_next: Mutex<crate::idle_work::page::Ranked>,
     /// The newest `/board` body of each mode: without all tasks, and with.
-    board_cache: [Option<Built>; 2],
+    board_cache: [Option<Built>; 3],
     /// What changed on the board of each mode, for those who ask with `since`.
-    board_deltas: [Arc<Mutex<delta::Deltas>>; 2],
+    board_deltas: [Arc<Mutex<delta::Deltas>>; 3],
     /// What was said of a page whose merged board was not the hub's.
     differs: differs::Said,
     /// The `/board` requests kept until the board is another one.
@@ -434,7 +437,7 @@ impl Hub {
             runs: None,
             rest_read: (0, None),
             rest_next: Default::default(),
-            board_cache: [None, None],
+            board_cache: [None, None, None],
             board_deltas: Default::default(),
             differs: Default::default(),
             committer: None,
@@ -746,6 +749,8 @@ impl Hub {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
+        self.refuses_close(&e)?;
+        self.refuses_answer(&e)?;
         self.refuses_mark(&e)?;
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
@@ -1153,12 +1158,11 @@ impl Hub {
             }
         };
         let coordinator = self.state.coordinator() == Some(writer);
-        // Line breaks and runs of spaces are not words.
-        let spaced = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match went_to {
             Some((to, said)) if coordinator || self.state.recipient(&to) == Some(writer) => {
-                let said = spaced(&said);
-                if words.all(|w| said.contains(&spaced(w))) {
+                // Not the line under them: a title is not what the person wrote there.
+                let said = say::words_of(&said);
+                if words.all(|w| words::stands_in(said, w)) {
                     return Ok(());
                 }
                 Err(Reject::Conflict(format!(
@@ -1389,10 +1393,24 @@ impl Hub {
         self.append(checked(e)?)
     }
 
+    /// The merges whose host says nothing of them (#1388), counted by this hub's clock from when
+    /// its log took each.
+    fn untaken(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> BTreeMap<String, crate::state::Untaken> {
+        let arrived = |id: &str| {
+            self.store.arrived(id).unwrap_or_else(|e| {
+                eprintln!("agent-fleet hub: when {id} arrived cannot be read: {e:#}");
+                None
+            })
+        };
+        self.state.untaken_merges(&arrived, now)
+    }
+
     /// What the board's task field shows: who would get a task now, and what became of the
     /// newest ones sent from the board (the fold keeps an ended tell for a day).
     fn given(&self, now: chrono::DateTime<chrono::Utc>) -> Value {
-        use crate::tell::MailState as S;
         let mail = self.board_tasks();
         // Listed while its tell is kept, and after that while its work is unfinished.
         let ids = self.task_ids(&mail);
@@ -1419,17 +1437,7 @@ impl Hub {
             .filter(|(_, id)| !dismissed.contains(*id) && !is_over(id))
             .map(|(since, id)| {
                 let m = mail.get(id);
-                let state = match m.map(|m| m.state()) {
-                    Some(S::Sent) if now - since >= crate::doctor::UNDELIVERED => "late",
-                    Some(S::Sent) => "sent",
-                    // `Dropped`: rung by a host that asks for no `msg.read`.
-                    Some(S::Delivered { .. } | S::Digested { .. } | S::Dropped { .. }) => {
-                        "delivered"
-                    }
-                    // Agents linked to it: it was read before its tell was let go.
-                    Some(S::Read { .. }) | None => "read",
-                    Some(S::DeadLettered { .. }) => "dead",
-                };
+                let state = say::how_far(m.copied(), since, now);
                 let work = self.state.given_work.get(id);
                 let text = m.map(|m| m.msg.text.as_str());
                 let goal = self.state.goal_of_given(id).and_then(|(goal, is_new)| {
@@ -1444,7 +1452,7 @@ impl Hub {
                 let mut row = json!({
                     "id": id,
                     "press": m.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF)),
-                    "text": text.or_else(|| work.map(|w| w.text.as_str())),
+                    "text": text.or_else(|| work.map(|w| w.text.as_str())).map(say::words_of),
                     // An answer's line counts its age from the answer.
                     "since": answered_at(id).unwrap_or(since),
                     "state": state,
@@ -1455,6 +1463,9 @@ impl Hub {
                     }),
                     "agents": work.map(|w| self.started_for(w)).unwrap_or_default(),
                 });
+                if let Some(card) = work.and_then(|w| self.report_card(id, w)) {
+                    row["card"] = card;
+                }
                 if let Some(goal) = goal {
                     row["goal"] = goal;
                 }
@@ -1463,8 +1474,8 @@ impl Hub {
             .collect();
         let mut sent = sent;
         let older = sent.split_off(sent.len().min(GIVEN_SHOWN));
-        let mut given =
-            json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos });
+        let mut given = json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos,
+            "says": true });
         // Start new offers "Start without questions" only where goals are asked about at all.
         if !self.state.stages_off {
             given["stages"] = json!(true);
@@ -1610,7 +1621,7 @@ impl Hub {
             .set_meta(CLEARED, &note)
             .map_err(|e| internal(e.to_string()))?;
         // No event says so: the board is built anew.
-        self.board_cache = [None, None];
+        self.board_cache = [None, None, None];
         self.waiters.changed();
         Ok(())
     }
@@ -1645,7 +1656,7 @@ impl Hub {
             .set_meta(DISMISSED, &note)
             .map_err(|e| Reject::Internal(e.to_string()))?;
         // No event says so: the board is built anew.
-        self.board_cache = [None, None];
+        self.board_cache = [None, None, None];
         Ok(())
     }
 
@@ -2345,13 +2356,6 @@ fn host_of(ask: &crate::state::Ask) -> Option<&str> {
     ask.by.strip_prefix("host:")
 }
 
-/// What "Send it back: the lead decides" answers (#2881); `web/src/inbox.ts` writes the same.
-const SENT_BACK: &str = "Decide this yourself";
-
-/// How the answer of a question passed on begins when its card is sent back: "Sent back: <name>
-/// decides". `web/src/inbox.ts` reads the same.
-const SENT_BACK_FOR: &str = "Sent back: ";
-
 /// The last part of an agent's id.
 fn short_name(agent: &str) -> &str {
     agent.rsplit('/').next().unwrap_or(agent)
@@ -2366,9 +2370,8 @@ fn order_to_decide(by: &str, question: &str, answer: &str, asker: Option<&str>) 
     )
 }
 
-/// How long a held answer waits for an Undo before the hub sends it (#1269). The page keeps an
-/// answered card at least this long, so there is one clock (#1350).
-const HOLD: chrono::Duration = chrono::Duration::seconds(5);
+/// How long a held answer waits for an Undo before the hub sends it (#1269).
+const HOLD: chrono::Duration = crate::state::UNDO_TIME;
 
 /// How long the one who has an answer may leave it unread before it goes one higher (#1350).
 const HAND_ON: chrono::Duration = chrono::Duration::minutes(3);
@@ -3333,6 +3336,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
         .route("/board/dismiss", post(post_dismiss))
+        .route("/board/say", get(say::get_say).post(say::post_say))
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
@@ -3519,10 +3523,15 @@ struct Board {
     due: Option<Instant>,
 }
 
-/// The board as it is now. With `every`, a body built less than that ago stands for now, so kept
-/// requests build no more often.
-fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Board, Reject> {
-    let now = chrono::Utc::now();
+/// The board as it is at `now`. With `every`, a body built less than that ago stands for now, so
+/// kept requests build no more often.
+fn current_board(
+    hub: &Shared,
+    ended: Ended,
+    every: Option<Duration>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Board, Reject> {
+    // Time alone changes a board (a finding, a card that is long over): each minute builds anew.
     let minute = now.timestamp() as u64 / 60;
     let (scan_dirs, rest_files) = {
         let hub = hub.lock().unwrap();
@@ -3557,14 +3566,14 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
         .collect();
     let key = board_key(
         hub.events,
-        all,
+        ended,
         &hub.board_start,
         minute,
         // Both only rise, so the sum changes with either.
         hub.images_version + hub.peers.turns,
         &images,
     );
-    if let Some(built) = &hub.board_cache[usize::from(all)] {
+    if let Some(built) = &hub.board_cache[ended as usize] {
         let is_current = built.key == key;
         let due = every
             .map(|every| built.at + every)
@@ -3578,7 +3587,7 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
             });
         }
     }
-    let mut body = board_json(&hub, all, now)?;
+    let mut body = board_json(&hub, ended, now)?;
     let mut spliced = serde_json::to_vec(&images).map_err(|e| Reject::Internal(e.to_string()))?;
     spliced.extend_from_slice(b"}");
     body.pop(); // the closing brace makes room for `"images":…`
@@ -3587,7 +3596,7 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
     let etag = content_etag(&body);
     let body = Bytes::from(body);
     let at = Instant::now();
-    hub.board_cache[usize::from(all)] = Some(Built {
+    hub.board_cache[ended as usize] = Some(Built {
         key,
         etag: etag.clone(),
         body: body.clone(),
@@ -3610,7 +3619,13 @@ async fn get_board(
     Query(q): Query<BoardQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let all = q.all.as_deref() == Some("1") || q.all.as_deref() == Some("true");
+    let ended = if q.all.as_deref() == Some("1") || q.all.as_deref() == Some("true") {
+        Ended::All
+    } else if q.ended.as_deref() == Some("1d") {
+        Ended::Day
+    } else {
+        Ended::Week
+    };
     let asked = q.wait.map(|s| Duration::from_secs(s).min(wait::HOLD));
     let mut kept = asked.and_then(|_| hub.lock().unwrap().waiters.keep());
     // Told to the page unless a wait is refused: only a hub that says so is asked to wait.
@@ -3618,14 +3633,14 @@ async fn get_board(
     let until = tokio::time::Instant::now() + asked.unwrap_or_default();
     let (etag, body) = loop {
         let every = kept.is_some().then_some(wait::BUILD_EVERY);
-        let board = match current_board(&hub, all, every) {
+        let board = match current_board(&hub, ended, every, chrono::Utc::now()) {
             Ok(board) => board,
             Err(r) => return reject(r),
         };
         if !if_none_match(&headers, &board.etag) {
             break match &q.since {
                 Some(since) => {
-                    let deltas = hub.lock().unwrap().board_deltas[usize::from(all)].clone();
+                    let deltas = hub.lock().unwrap().board_deltas[ended as usize].clone();
                     let newest = delta::Newest {
                         at: board.at,
                         etag: board.etag,
@@ -3718,6 +3733,8 @@ fn content_etag(body: &[u8]) -> String {
 #[derive(Deserialize)]
 struct BoardQuery {
     all: Option<String>,
+    /// `1d`: of the finished tasks only those of `Ended::Day`.
+    ended: Option<String>,
     wait: Option<u64>,
     /// The `ETag` of the board the asker holds; empty: none yet, and it will ask for changes.
     since: Option<String>,
@@ -3736,7 +3753,7 @@ pub(crate) fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
 /// Names what a build is of, so an unchanged hub builds nothing.
 fn board_key(
     events: u64,
-    all: bool,
+    ended: Ended,
     start: &str,
     minute: u64,
     images_version: u64,
@@ -3756,7 +3773,11 @@ fn board_key(
     let build = build.get(..12).unwrap_or(build);
     format!(
         "{events:x}-{}-{build}-{start}-{minute:x}-{images_version:x}-{hash:x}",
-        if all { "all" } else { "window" }
+        match ended {
+            Ended::All => "all",
+            Ended::Week => "window",
+            Ended::Day => "day",
+        }
     )
 }
 
@@ -3827,7 +3848,7 @@ fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject>
 /// computed from the full state; `state` itself is only what the browser's views read.
 fn board_json(
     hub: &Hub,
-    all_tasks: bool,
+    ended: Ended,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<u8>, Reject> {
     let s = &hub.state;
@@ -3836,10 +3857,11 @@ fn board_json(
         .iter()
         .filter_map(|(id, a)| Some((id, crate::state::worktree_of(s, a)?.0)))
         .collect();
-    let inbox = hub.inbox_shown(s.inbox());
-    let mut projected = s.board_projection(now, all_tasks);
-    // The newest event's id is another with every event, and the page never reads it.
-    projected.last = None;
+    let mut inbox = s.inbox();
+    inbox.retain(|i| !i.is_long_over(now));
+    // A card says its task's title: that task is always sent.
+    let carded: Vec<String> = inbox.iter().filter_map(|i| i.ask.task.clone()).collect();
+    let inbox = hub.inbox_shown(inbox);
     let mut body = Vec::with_capacity(64 * 1024);
     let limits = crate::doctor::HeavyLimits {
         quiet_tells: hub.quiet_tells,
@@ -3851,9 +3873,24 @@ fn board_json(
             .as_ref()
             .and_then(|h| crate::doctor::hub_finding(h, now)),
     );
+    findings.extend(crate::doctor::untaken_findings(s, &hub.untaken(now)));
+    // So do an open question and a finding.
+    let named: BTreeSet<&str> = (carded.iter().map(String::as_str))
+        .chain(s.asks.values().filter_map(|a| a.open()?.task.as_deref()))
+        .chain(findings.iter().map(|f| f.subject.as_str()))
+        .collect();
+    let mut projected = s.board_window(now, ended, &named);
+    // The newest event's id is another with every event, and the page never reads it.
+    projected.last = None;
     put(&mut body, b"{\"findings\":", &findings)?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
+    // Whom each waiting task waits for (#3241); a page from before reads none of it.
+    let waits: BTreeMap<&String, crate::state::TaskWait> = (projected.tasks.iter())
+        .filter_map(|(id, t)| Some((id, s.task_wait(id, t)?)))
+        .collect();
+    put(&mut body, b",\"waits\":", &waits)?;
+    put(&mut body, b",\"running_on\":", &crate::ui::running_on(s))?;
     put(&mut body, b",\"heavy\":", &crate::broadcast::queues(s))?;
     let rest = crate::idle_work::page::page(
         s,
@@ -3868,15 +3905,16 @@ fn board_json(
     if hub.pane_message_field {
         put(&mut body, b",\"pane_message_field\":", &true)?;
     }
-    put(
-        &mut body,
-        b",\"task_window\":",
-        &json!({
-            "total": s.tasks.len(),
-            "shipped": projected.tasks.len(),
-            "all": all_tasks,
-        }),
-    )?;
+    let mut window = json!({
+        "total": s.tasks.len(),
+        "shipped": projected.tasks.len(),
+        "all": ended == Ended::All,
+    });
+    // Says the older finished tasks of the 7 days are not here; a hub from before says nothing.
+    if ended == Ended::Day {
+        window["ended_days"] = 1.into();
+    }
+    put(&mut body, b",\"task_window\":", &window)?;
     let peers = hub.peer_links();
     if !peers.is_empty() {
         put(&mut body, b",\"peers\":", &peers)?;
@@ -3885,7 +3923,10 @@ fn board_json(
     if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks, &hub.prices) {
         put(&mut body, b",\"tokens\":", &tokens)?;
     }
-    put(&mut body, b",\"state\":", &projected)?;
+    let mut state =
+        serde_json::to_value(&projected).map_err(|e| Reject::Internal(e.to_string()))?;
+    board_fields::leave_out(&mut state);
+    put(&mut body, b",\"state\":", &state)?;
     body.extend_from_slice(b"}");
     Ok(body)
 }
@@ -4356,6 +4397,7 @@ async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Respons
         let hub = hub.lock().unwrap();
         let mut state = hub.state.clone();
         state.hub = hub.runs.clone();
+        state.untaken = hub.untaken(chrono::Utc::now());
         state
     };
     // For a caller that must run the same build as the hub (#2227).
@@ -6783,6 +6825,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&a2_spawn_id);
@@ -7108,6 +7151,7 @@ mod tests {
             .await
             .unwrap();
         assert!(board["state"]["agents"].is_object() && board["findings"].is_array());
+        assert!(board["running_on"].is_object());
     }
 
     /// One more line in the log: a task write on the same task, so a long log does not mean a
@@ -7912,6 +7956,12 @@ mod tests {
         write_task(&mut h, "task:p/open", None);
         write_task(&mut h, "task:p/recent", Some(chrono::Duration::days(2)));
         write_task(&mut h, "task:p/old", Some(chrono::Duration::days(8)));
+        write_task(&mut h, "task:p/today", Some(chrono::Duration::hours(23)));
+        // A card or a finding that names a task finished days ago keeps it in the one-day window.
+        let named = BTreeSet::from(["task:p/recent", "task:p/old"]);
+        let kept = h.state.board_window(chrono::Utc::now(), Ended::Day, &named);
+        assert!(kept.tasks.contains_key("task:p/recent"));
+        assert!(!kept.tasks.contains_key("task:p/old"));
         mail(&mut h, "sent", false);
         mail(&mut h, "read", true);
         h.state.spawns.insert(
@@ -7977,13 +8027,15 @@ mod tests {
         assert!(tasks.contains_key("task:p/open"), "{tasks:?}");
         assert!(tasks.contains_key("task:p/recent"), "{tasks:?}");
         assert!(!tasks.contains_key("task:p/old"), "{tasks:?}");
-        assert_eq!(board["task_window"]["total"], 3);
-        assert_eq!(board["task_window"]["shipped"], 2);
+        assert_eq!(board["task_window"]["total"], 4);
+        assert_eq!(board["task_window"]["shipped"], 3);
         assert_eq!(board["task_window"]["all"], false);
+        assert!(board["task_window"].get("ended_days").is_none());
         assert!(state["mail"].get("sent").is_some(), "{}", state["mail"]);
         assert!(state["mail"].get("read").is_none(), "{}", state["mail"]);
         assert_eq!(state["spawns"], json!({}));
-        assert_eq!(state["rotations"], json!({}));
+        // No page reads it (#2405).
+        assert!(state.get("rotations").is_none());
         assert!(state["roles"].get("agent:h/s/up").is_some());
         assert!(state["roles"].get("agent:h/s/gone").is_none());
 
@@ -7997,10 +8049,27 @@ mod tests {
             .await
             .unwrap();
         let tasks = all["state"]["tasks"].as_object().unwrap();
-        assert_eq!(tasks.len(), 3, "{tasks:?}");
+        assert_eq!(tasks.len(), 4, "{tasks:?}");
         assert!(tasks.contains_key("task:p/old"));
-        assert_eq!(all["task_window"]["shipped"], 3);
+        assert_eq!(all["task_window"]["shipped"], 4);
         assert_eq!(all["task_window"]["all"], true);
+
+        let day: Value = http
+            .get(format!("{base}/board?ended=1d"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tasks = day["state"]["tasks"].as_object().unwrap();
+        assert_eq!(
+            tasks.keys().collect::<Vec<_>>(),
+            ["task:p/open", "task:p/today"]
+        );
+        assert_eq!(day["task_window"]["ended_days"], 1);
+        assert_eq!(day["task_window"]["total"], 4);
     }
 
     #[tokio::test]
@@ -8210,6 +8279,55 @@ mod tests {
         );
     }
 
+    /// #1388: the hub counts from when its log took the request, whatever the asker's clock says,
+    /// and both the state and the board it answers with name the merge nobody took up.
+    #[tokio::test]
+    async fn a_merge_no_host_takes_up_is_said_by_the_hubs_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let store = Store::open(&db).unwrap();
+        let asker = event::Actor {
+            kind: ActorKind::Agent,
+            id: "agent:mac/s/me".into(),
+        };
+        let request = event::MergeRequested {
+            repo: "o/r".into(),
+            pr: 7,
+            sha: "abcdef1".into(),
+            host: "box".into(),
+            allow_pin_rewind: None,
+            skip_review: None,
+        };
+        let mut e = event::Envelope::new(asker, "p", Known::MergeRequested(request));
+        // The asker's clock is an hour behind.
+        e.ts = chrono::Utc::now() - chrono::Duration::hours(1);
+        let id = e.id.clone();
+        store.bulk(&[e.into_event()]).unwrap();
+        let (base, http) = board_server(Hub::new(store).unwrap()).await;
+        let get = async |path: &str| {
+            let r = http.get(format!("{base}{path}")).bearer_auth("tok");
+            r.send().await.unwrap().json::<Value>().await.unwrap()
+        };
+        assert!(get("/state").await["untaken"].is_null(), "asked just now");
+
+        let before = (chrono::Utc::now() - chrono::Duration::minutes(6)).timestamp_millis();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE events SET at = ?1 WHERE id = ?2", (before, &id))
+            .unwrap();
+        let untaken = get("/state").await["untaken"][&id].clone();
+        assert!(untaken["asked_s"].as_i64().unwrap() >= 360, "{untaken}");
+        assert!(
+            untaken["heard_s"].is_null(),
+            "no host of that name: {untaken}"
+        );
+        let board = get("/board").await;
+        let named = (board["findings"].as_array().unwrap().iter())
+            .filter(|f| f["kind"] == "untaken-merge" && f["subject"] == "o/r#7")
+            .count();
+        assert_eq!(named, 1, "{}", board["findings"]);
+    }
+
     /// #1664: `/state` compresses for a client that asks, and is the same state.
     #[tokio::test]
     async fn the_state_compresses_only_when_the_client_accepts_gzip() {
@@ -8264,8 +8382,8 @@ mod tests {
         let one = BTreeMap::from([("ab".to_string(), vec!["c.png".to_string()])]);
         let other = BTreeMap::from([("a".to_string(), vec!["bc.png".to_string()])]);
         assert_ne!(
-            board_key(7, false, "start", 8, 9, &one),
-            board_key(7, false, "start", 8, 9, &other)
+            board_key(7, Ended::Week, "start", 8, 9, &one),
+            board_key(7, Ended::Week, "start", 8, 9, &other)
         );
     }
 
@@ -8480,6 +8598,7 @@ console.log("ok");
                 started: None,
                 by: "agent:h/s/up".into(),
                 since: now,
+                woken: None,
             },
         );
         h.state.asks.insert(
@@ -8655,6 +8774,10 @@ console.log("ok");
         assert!(!p.queued.contains_key("queued-left"));
         assert!(p.episodes.contains_key("agent:h/s/up"));
         assert!(!p.episodes.contains_key("agent:h/s/down"));
+
+        let board = super::board_json(&h, Ended::Week, now).ok().unwrap();
+        let board: Value = serde_json::from_slice(&board).unwrap();
+        super::board_fields::tests::all_listed(&board);
     }
 
     fn agent(id: &str) -> Actor {
@@ -8804,6 +8927,20 @@ console.log("ok");
         let _ = lead_asks(&mut h, "agent:h/s/root", Level::RootCoordinator);
         h.hand_on(chrono::Utc::now() + chrono::Duration::minutes(10));
         assert_eq!(told(&h, &ask).len(), 2);
+    }
+
+    /// #3260: what a person types on the card of a refused coordinator is its next message.
+    #[test]
+    fn words_on_the_card_of_a_refusal_are_told_to_the_coordinator() {
+        let mut h = hub();
+        let ask = host_escalates(&mut h);
+        h.answer(&ask, "try again", false, None).unwrap();
+        let tells = told(&h, &ask);
+        assert_eq!(tells.len(), 1);
+        let (to, kind, text) = &tells[0];
+        assert_eq!((to.as_str(), kind.as_str()), ("coordinator", "ANSWER"));
+        assert!(text.starts_with("try again ["), "{text}");
+        assert_eq!(h.state.pending_for(event::COORDINATOR).0, 1);
     }
 
     /// #2968: a person who types "Delete" on the one card about the old worktrees is told that
@@ -9253,6 +9390,7 @@ console.log("ok");
             answer: Some("do it".into()),
             reason: "answered in chat".into(),
             standing: None,
+            quoted: None,
         });
         post(&mut h, lead, chat, Some(&card)).unwrap();
         assert_eq!(
@@ -9309,6 +9447,7 @@ console.log("ok");
                 answer: answer.map(Into::into),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -9384,6 +9523,7 @@ console.log("ok");
                 answer: answer.map(Into::into),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(id);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -9498,6 +9638,7 @@ console.log("ok");
             answer: Some("yes".into()),
             reason: "r".into(),
             standing: None,
+            quoted: None,
         });
         let e = Envelope::new(agent(new), "p", body).re(&card);
         h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -9513,6 +9654,7 @@ console.log("ok");
                 answer: None,
                 reason: "stale".into(),
                 standing: None,
+                quoted: None,
             }),
         )
         .re(ask);
@@ -9791,6 +9933,52 @@ console.log("ok");
         let id = h.submit(&serde_json::to_value(ask).unwrap()).unwrap().id;
         h.answer(&id, "b", false, None).unwrap();
         id
+    }
+
+    /// #3114: an answered card that is long over leaves `/board`. Time alone does it: no event,
+    /// and the next build, a kept request's too, has another body and another `ETag`.
+    #[test]
+    fn a_long_over_card_leaves_the_board_with_time_alone() {
+        let mut h = hub();
+        let id = answered_under_a_lead(&mut h);
+        let answered = h.state.asks[&id].answered().unwrap();
+        let ack = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: None,
+                ack: false,
+                session: None,
+                taken: false,
+            }),
+        )
+        .re(answered.msg.clone());
+        h.submit(&serde_json::to_value(ack).unwrap()).unwrap();
+        assert!(h.state.asks[&id].answered().unwrap().acked.is_some());
+        let events = h.events;
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let board = |later: i64| {
+            let now = chrono::Utc::now() + chrono::Duration::minutes(later);
+            let built = current_board(&shared, Ended::Week, None, now).ok().unwrap();
+            let body: Value = serde_json::from_slice(&built.body).unwrap();
+            (built.etag, body["inbox"].clone())
+        };
+        let (etag, inbox) = board(0);
+        assert_eq!(inbox[0]["id"], id.as_str());
+        // The question is there once, on the item.
+        assert!(inbox[0]["ask"]["question"].is_string());
+        assert_eq!(inbox[0]["answer"]["answer"], "b");
+        assert!(inbox[0]["answer"].get("ask").is_none());
+        let (later, inbox) = board(11);
+        assert_eq!(inbox, json!([]));
+        assert_ne!(later, etag);
+        assert_eq!(shared.lock().unwrap().events, events);
     }
 
     /// Its host's word on `id`: up in `state`, or with `None` gone.
@@ -11176,6 +11364,7 @@ console.log("ok");
                 answer: answer.map(str::to_string),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(by), "p", body).re(ask);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -11428,6 +11617,7 @@ console.log("ok");
                 answer: Some("blue".into()),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(chat), "p", words).re(&card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -11983,7 +12173,7 @@ console.log("ok");
         ask["data"]["lead"] = "agent:h/s/lead".into();
         ask["data"]["reference"] = "o/r#7".into();
         h.submit(&ask).unwrap();
-        let b = super::board_json(&h, false, chrono::Utc::now());
+        let b = super::board_json(&h, Ended::Week, chrono::Utc::now());
         let b: Value = serde_json::from_slice(&b.ok().unwrap()).unwrap();
         let item = |id: &Value| {
             let all = b["inbox"].as_array().unwrap();

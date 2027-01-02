@@ -76,6 +76,8 @@ impl Start {
             settings: None,
             args: self.args.clone(),
             cwd: self.cwd.clone(),
+            env: self.env.clone(),
+            unset: self.unset_env.clone(),
         }
     }
 }
@@ -374,12 +376,23 @@ impl Host {
         if let Err(why) = self.shell_ready(pane, &start.cwd).await {
             return Outcome::NotTyped(why);
         }
-        if let Err(e) = crate::lean::refresh_status_line(&start.settings) {
-            eprintln!("agent-fleet host: start of {agent}: status line: {e:#}");
+        if let Err(e) = crate::lean::guard::admitted(None).await {
+            return Outcome::NotTyped(format!("{e:#}"));
+        }
+        if let Err(e) = crate::lean::refresh_settings(&start.settings) {
+            return Outcome::NotTyped(format!("the guard's entry: {e:#}"));
         }
         if let Err(Stop::Fail(why) | Stop::Refuse(why)) = self.right_shell(agent, pane, start).await
         {
             return Outcome::NotTyped(why);
+        }
+        let mut plan = start.plan();
+        match self.restart_asked(agent, &plan).await {
+            Ok(more) => plan.args.extend(more),
+            Err(Stop::Fail(why) | Stop::Refuse(why)) => return Outcome::NotTyped(why),
+            Err(Stop::Later) => {
+                return Outcome::NotTyped("the program was not asked before its start".into());
+            }
         }
         // Again, right before the line: the setup takes seconds, and the multiplexer or a
         // person may have started the program meanwhile.
@@ -391,7 +404,6 @@ impl Host {
                 "it could not be written down that it is about to be typed".into(),
             );
         }
-        let plan = start.plan();
         if let Err(why) = self.right_start(agent, pane, &plan, &mut may_type).await {
             return Outcome::Failed(why);
         }
@@ -500,6 +512,7 @@ impl Host {
                 pane: pane.into(),
                 phase: Phase::Waiting,
                 recover: String::new(),
+                proof: None,
                 right: true,
             };
             r.runs.insert(id.clone(), run);
@@ -545,11 +558,7 @@ impl Host {
         let step = match &run.phase {
             Phase::Restarted => Step::Done(id.into()),
             Phase::Refused { .. } => Step::Refused(id.into()),
-            Phase::Failed { why } if run.recover.is_empty() => Step::Failed(id.into(), why.clone()),
-            Phase::Failed { why } => Step::Failed(
-                id.into(),
-                format!("{why}. Recover it with: {}", run.recover),
-            ),
+            Phase::Failed { why } => Step::Failed(id.into(), run.failure(why)),
             _ => return,
         };
         let done = matches!(step, Step::Done(_));
@@ -601,6 +610,9 @@ impl Host {
         let permits = self.restarts.lock().unwrap().typed.0.clone();
         let (start, plan, shell, _busy, _permit) = loop {
             if resting(&self.restart_agent(pane).await?) {
+                let plan = self.right_proof(agent, pane).await?.plan();
+                let more = self.restart_asked(agent, &plan).await?;
+                guard_found().await?;
                 // Before the typing lock, never while holding it.
                 let Ok(permit) = permits.clone().acquire_owned().await else {
                     return refuse("no turn to start it");
@@ -619,10 +631,9 @@ impl Host {
                     let Some(shell) = self.shell_pid(pane).await else {
                         return refuse("herdr does not say which shell its pane has");
                     };
-                    if let Err(e) = crate::lean::refresh_status_line(&start.settings) {
-                        eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
-                    }
-                    let plan = start.plan();
+                    settings_afresh(&start.settings)?;
+                    let mut plan = start.plan();
+                    plan.args.extend(more);
                     self.restart_exit(id, agent, pane, &plan).await?;
                     break (start, plan, shell, busy, permit);
                 }

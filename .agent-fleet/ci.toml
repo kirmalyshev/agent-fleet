@@ -1,0 +1,10 @@
+# The marks of CI time (#1563, src/ci_mark.rs): the coordinator tells the lead of CI once when one
+# is passed, and again only after it was back under. A first guess: mend them once main shows what
+# is usual.
+pr_checks_min = 8
+workflow = "rust.yml"
+last = "fleet-lead"
+
+[main_min]
+test = 9
+test-files = 9

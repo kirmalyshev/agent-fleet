@@ -14,7 +14,6 @@ import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {folded} from '../answers.ts';
 import {OpenPane, usePanes} from '../OpenPane.tsx';
 import {age, taskState, TERMINAL, type Board} from '../board.ts';
-import {ExtLink} from '../ExtLink.tsx';
 import {headingOf, isShort, optParts, refLabel, shortText, webUrl} from '../inbox.ts';
 import {PlainWords} from '../PlainWords.tsx';
 import {SentFiles} from '../Attach.tsx';
@@ -24,8 +23,10 @@ import {column, COLUMN_CAP, COLUMNS, kanbanCards, matching, yoursFirst, type Fle
 import {useGrowing} from '../useGrowing.ts';
 import {Context, QuestionBody, QuestionLinks, FailedPress, ManyRepos, NoteBox, OnTheWay, Options, lateLine, manyReposOf, Name, useActions, useBoardTruth, SendBack, WhyYou} from './Inbox.tsx';
 import {Filter} from '../Filter.tsx';
+import {taskAddress} from '../taskView.ts';
+import {waitWords} from '../waits.ts';
 import {named, seatOf} from '../team.ts';
-import {AgentLink} from '../agentLink.tsx';
+import {AgentLink, RunsOn} from '../agentLink.tsx';
 import {ForGoal, LedGoals} from '../ForGoal.tsx';
 import {Members} from './marks.tsx';
 import {TitleStart} from '../StartNew.tsx';
@@ -49,14 +50,14 @@ function Reason({text}: {text?: string}) {
   );
 }
 
-function Head({name, url, at, agent}: {name: string; url?: string | null; at: string; /** The card is this agent's, not a task's. */ agent?: string}) {
+function Head({name, task, at, agent}: {name: string; /** The card's task: its page (#3251) has the web address. */ task?: string; at: string; /** The card is this agent's, not a task's. */ agent?: string}) {
   return (
     <HStack gap={2} hAlign="between" vAlign="start">
       <StackItem size="fill">
         {agent ? (
           <AgentLink agent={agent} name={name} />
-        ) : url && webUrl(url) ? (
-          <ExtLink type="code" href={url} tooltip={url}>{name}</ExtLink>
+        ) : task ? (
+          <Link href={taskAddress(task)} hasUnderline><Text type="code" wordBreak="break-all">{name}</Text></Link>
         ) : (
           <Text type="code" wordBreak="break-all">{name}</Text>
         )}
@@ -95,7 +96,7 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
   return (
     <Card padding={3} data-row="">
       <VStack gap={1}>
-        <Head name={name} url={task?.url} at={card.since} agent={task ? undefined : seat} />
+        <Head name={name} task={task ? card.id! : undefined} at={card.since} agent={task ? undefined : seat} />
         {title && <Text color={task ? 'primary' : 'secondary'} wordBreak="break-word">{title}</Text>}
         <ForGoal task={task} board={board} />
         {!task && <LedGoals agent={seat} board={board} />}
@@ -110,13 +111,16 @@ function WorkCard({card, board, fleet, pane}: {card: KCard; board: Board; fleet:
             <OpenPane to={pane} isFinger={isPhone} />
           </StackItem>
         </HStack>
-        {member && <Members id={card.id ?? card.agent!} agents={[card.who!]} />}
+        {task && card.who && !member && <RunsOn agent={card.who} />}
+        {member && <Members id={card.id ?? card.agent!} agents={[card.who!]} withRuns={!!task} />}
         {outcome && outcome !== 'completed' && (
           <HStack>
             <Token size="sm" color={outcome === 'failed' ? 'red' : 'default'} label={outcome} />
           </HStack>
         )}
-        <Reason text={card.reason} />
+        {card.wait && <Text type="supporting" weight="medium" display="block" wordBreak="break-word">{waitWords(card.wait)}</Text>}
+        {/* A wait for a task before it says the whole of it: nothing records since when. */}
+        {!(card.wait && !card.wait.since) && <Reason text={card.reason} />}
       </VStack>
     </Card>
   );
@@ -161,7 +165,7 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
               {pictures > 0 && (
                 <Text display="block">
                   {plural(pictures, 'picture')}
-                  {item && <>, <Link href={`#inbox/${encodeURIComponent(id)}`}>open it in the Inbox</Link></>}
+                  {item && <>, <Link href={`#inbox/${encodeURIComponent(id)}`} hasUnderline>open it in the Inbox</Link></>}
                 </Text>
               )}
               {!item && (
@@ -239,7 +243,7 @@ export function KanbanTab({board, token, skew, askedAt}: {board: Board; token: s
   // As the Inbox's number: a question that is answered, or whose answer is on its way, waits no more.
   const inbox = board.inbox ?? [];
   const onTheWay = new Set(inbox.filter(i => i.answer || folded(i, mine[i.id])).map(i => i.id));
-  const all = useMemo(() => kanbanCards(fleet, Date.now()), [fleet]);
+  const all = useMemo(() => kanbanCards(fleet, Date.now(), board.waits), [fleet, board.waits]);
   const paneOf = usePanes(token, all.length > 0);
   const cards = matching(all, fleet, filter, board.under);
   const agents = Object.values(fleet.agents);

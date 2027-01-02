@@ -123,6 +123,7 @@ async fn requests_loop(host: Arc<Host>) {
         crate::idle::tell_whose(&host, state, &mut whose_told).await;
         crate::idle::idle(&host, state).await;
         crate::slow::slow(&host, state, events).await;
+        crate::slow::tell_trusted(&host, state).await;
         // A missing standing lead goes ahead of reviewers and the queue (#1265).
         crate::standing::serve(&host, state, &mut leads_seen).await;
         crate::review::serve(&host, state, &mut review_warned, &mut review_open_checks).await;

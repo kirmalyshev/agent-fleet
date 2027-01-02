@@ -54,12 +54,13 @@ At the end, open the board for me, signed in. Then tell me how my questions reac
 
 Stay near it: it needs your yes on the way, to run commands, to install what is missing, to sign in
 and to set the fleet up. If Claude Code has not been told to trust your project's folder, setup
-stops before it starts anything and says what you type. With Claude as the coordinator and the T3
-Code desktop app open, it also asks where you talk to the coordinator: in T3 Code or in a terminal.
-After a yes for T3 Code, approve there what the new chat asks, right after the start. At the end,
-with your yes, it tests the fleet with one small task on your own subscription to the AI program:
-an agent reads your project and says in one sentence what it is. Setup also tells you when the
-fleet could merge nothing in your repository, because no check there runs by itself. When it is
+stops before it starts anything and says what you type. It asks who says yes to merging a change
+that is ready; if you do not choose, the fleet asks you every time. With Claude as the coordinator
+and the T3 Code desktop app open, it also asks where you talk to the coordinator: in T3 Code or in a
+terminal. After a yes for T3 Code, approve there what the new chat asks, right after the start. At
+the end, with your yes, it tests the fleet with one small task on your own subscription to the AI
+program: an agent reads your project and says in one sentence what it is. Setup also tells you when
+the fleet could merge nothing in your repository, because no check there runs by itself. When it is
 done, tell the coordinator what you want: on the board, or in its chat if you chose T3 Code.
 [Your first day](FIRST-DAY.md) shows what to say.
 
@@ -116,22 +117,28 @@ agent program there yourself.
 | Program | Installs the fleet for you | The fleet starts it as a worker | Can be the coordinator | Hooks and kill guard | Usage limits seen |
 |---|---|---|---|---|---|
 | Claude Code (`claude`) | yes | yes | yes | yes, the fleet sets them | yes |
-| Codex (`codex`) | not tried to the end | yes | by `spawn`, not tried | no | yes |
-| Devin (`devin`) | not tried | yes | by `spawn`, not tried | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
-| Antigravity (`agy`) | not tried | yes | by `spawn`, not tried | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
+| Codex (`codex`) | not tried to the end | yes | yes, with [full access](GUIDE.md#wire-the-agents); tried with a stand-in model | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
+| Devin (`devin`) | not tried | yes | by `spawn`: not tried, has the guard only where you added it | yes, after you [add them](GUIDE.md#wire-the-agents) | yes |
+| Antigravity (`agy`) | not tried | yes | by `spawn`: not tried, runs without the guard | [kill guard only](GUIDE.md#wire-the-agents), set by the fleet | yes |
 | Oh My Pi (`omp`) | not tried | yes by the code, not tried | yes by the code, not tried | no | no |
 | Cursor (`cursor`) | not tried | yes by the code, no full live run | yes by the code, no full live run | not seen to work | no |
-| Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | no | yes, the fleet sets them | yes, once reached |
+| Grok Build (`grok`) | not tried | yes by the code, not yet with a real model | by `spawn --branch`: not tried; in a worktree of its own, with the guard | yes, the fleet sets them | yes, once reached |
 | Gemini CLI | not tried | no | no | no | no |
 | Copilot | not tried | no | no | no | no |
-| OpenCode | not tried | no | no | no | no |
+| OpenCode | not tried | no | by `spawn`: not tried, runs without the guard | no | no |
 | Amp | not tried | no | no | no | no |
-| Any other | not tried | no | no | no | no |
+| Any other, by a [file](EXTENDING.md) of its own | not tried | no | by `spawn`: not tried, runs without the guard | no | no |
 
 - **Worker**: an agent that the fleet starts on a task. On [tmux](GUIDE.md#run-on-tmux) the fleet
   starts only `claude`, `codex`, `devin` and `agy`, on [T3 Code](GUIDE.md#run-on-t3-code) only
   `claude` and `codex`.
-- **Coordinator**: the agent you talk to. Only `claude` can hand the role to a fresh session when
+- **Coordinator**: the agent you talk to. Every program the fleet knows may be it, by
+  `agent-fleet spawn … --level root-coordinator`. It works in your own folder, and the fleet brings
+  the kill guard only to `claude` and `codex` there: each start of another warns that it runs without
+  the guard. Devin has it where you added its hook yourself. Grok Build never works in
+  your folder: with `--branch <name>` it works in a worktree of its own and has the guard. `agent-fleet coordinator <program>` starts `claude`, `codex`, `omp` and `cursor`, and the
+  others once the guard reaches them. Codex takes the role only with full access: with its default
+  rights its commands do not reach the fleet. Only `claude` can hand the role to a fresh session when
   its context is full.
 - **Kill guard**: a hook that stops an agent from killing processes that are not its own. Without
   it, only the agent's instructions say so.
@@ -465,7 +472,7 @@ first machine, and that workers run without asking (`fleet.toml`).
 | `401 Unauthorized: missing or wrong bearer token` | The hub was not restarted after `mint-token`, or the `token` file here is not the copy. Check its size and rights with `ls -l`, never print it. To mint again, first delete the line that starts `host:NAME` from `hub-tokens` in the hub's data directory. |
 | `read token …: No such file` | The copy did not arrive: step D. |
 | `not a host of this instance` | The name in `--host` is wrong, or the host has not reported yet. `agent-fleet ps` shows the names. |
-| `no spawn.result … within 10 min` | The host is down, or it serves another session than `SESSION`. Read its pane. |
+| `no spawn.result … within 10 min` | The message says what is known of the host. It is down, busy, older than the request, or serves another session than `SESSION`, or the agent has shown no turn yet and may still begin. Read the host's pane and the agent's; do not start the task again meanwhile. |
 | `no checkout for OWNER/NAME on this host` | Step F, on the machine the spawn names. |
 | `would ask to trust`, or `never showed its input prompt` with a screen below | The program waits for the person: signed out, a first question, or the folder. Step G. |
 | `no profile "…" in fleet.toml` | Use a name from this machine's `fleet.toml`. |

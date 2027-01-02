@@ -6,11 +6,14 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{Host, roots, silent};
-use crate::event::{AskRaised, AskWithdrawn, COORDINATOR, Known};
+use crate::agent_id::short;
+use crate::event::{AskRaised, AskWithdrawn, Body, COORDINATOR, Known};
 use crate::mux::Mux;
-use crate::program::start::Coordinator;
+use crate::program::start::{Fit, coordinates};
 use crate::rotate::{self, Rotation, Vacancy};
 use crate::seat::{MayStart, may_start_coordinator};
+use crate::starts;
+use crate::state::State;
 
 /// How long there is no coordinator, outside a rotation, before the card: a restart passes
 /// through such a gap.
@@ -48,8 +51,8 @@ struct Facts<'a> {
     host: &'a str,
     /// The fleet's program as this fleet's commands name it.
     fleet: &'a str,
-    /// The program of the last coordinator.
-    kind: &'a str,
+    /// The program of the last coordinator; `None` where the card cannot name it.
+    kind: Option<&'a str>,
     since: DateTime<Utc>,
     now: DateTime<Utc>,
     vacancy: Option<&'a Vacancy>,
@@ -102,7 +105,11 @@ fn card(f: &Facts) -> AskRaised {
     });
     // Without a pane named: what stands in the old one may be a person's words.
     let mut says = format!(
-        "{}open a new, empty pane and run there: {} coordinator {}",
+        "{}{}open a new, empty pane and run there: {} coordinator {}",
+        match f.kind {
+            Some(_) => "",
+            None => "The fleet cannot say which program ran last. ",
+        },
         match f.vacancy {
             Some(_) => format!(
                 "To start one yourself, look for a workspace \"{COORDINATOR}\" first; if nothing \
@@ -111,8 +118,11 @@ fn card(f: &Facts) -> AskRaised {
             None => "To start one yourself, ".into(),
         },
         f.fleet,
-        f.kind,
+        f.kind.unwrap_or("<program>"),
     );
+    if f.kind.is_none() {
+        says += ", with the name of your program";
+    }
     if f.handover {
         says += ". Then tell it to read coordinator-handover.md in the fleet's config folder: the \
                  old one's notes, which it does not get by itself";
@@ -161,6 +171,34 @@ impl Host {
         }
     }
 
+    /// The `agent.up` of the coordinator last up here, and its program, from the log: one that
+    /// came and went between two passes was seen by none (#3231). `seen` is the one a pass saw
+    /// last, and nothing before it is read.
+    fn last_up(&self, s: &State, seen: &str) -> Option<(String, Option<String>)> {
+        let ups = self
+            .replica
+            .lock()
+            .unwrap()
+            .of_types(&["agent.up"], 0, seen, usize::MAX);
+        let ups = match ups {
+            Ok(ups) => ups,
+            Err(e) => {
+                eprintln!("agent-fleet host: the last coordinator is not read: {e:#}");
+                return None;
+            }
+        };
+        let ours = ups.into_iter().filter_map(|(_, e)| match e.body {
+            Body::Known(Known::AgentUp(up))
+                if up.host == self.cfg.host
+                    && (s.is_root(&up.agent) || short(&up.agent) == COORDINATOR) =>
+            {
+                Some((e.id, up.kind))
+            }
+            _ => None,
+        });
+        ours.max_by(|a, b| a.0.cmp(&b.0))
+    }
+
     /// The operator's card while this host's coordinator is gone, in whatever way: one for each
     /// time, taken back when one is up. Nothing is said or taken back while the hub is away.
     pub(in crate::host) async fn vacancy_card(&self, dir: &Path) {
@@ -207,6 +245,7 @@ impl Host {
                     answer: None,
                     reason: "a coordinator is up".into(),
                     standing: None,
+                    quoted: None,
                 });
                 self.publish(self.presence(body).re(id)).await;
             }
@@ -240,17 +279,23 @@ impl Host {
             None => away >= CARD_AFTER,
         };
         if due && !seen.carded {
-            let last = ulid::Ulid::from_string(&seen.session).ok();
+            let (session, kind) = self
+                .last_up(s, &seen.session)
+                .unwrap_or_else(|| (seen.session.clone(), Some(seen.kind.clone())));
+            let last = ulid::Ulid::from_string(&session).ok();
             let last = last.map(|id| DateTime::<Utc>::from(id.datetime()));
-            let root = s.root_coordinator_holder();
-            let can = |kind: &str| {
-                let p = crate::program::Program::of(kind);
-                p.is_some_and(|p| !matches!(p.start.coordinator, Coordinator::No))
+            // A start by hand of another program since then: one the log does not show as a
+            // coordinator may have run. A restart writes the record anew, with the same program.
+            let other_since = match starts::read(&self.cfg.data_dir, &self.agent_id(COORDINATOR)) {
+                starts::Read::Found(r) => r.at > last && Some(&r.kind) != kind.as_ref(),
+                _ => false,
             };
+            let root = s.root_coordinator_holder();
+            let can = |kind: &String| !matches!(coordinates(kind), Fit::Refused(_));
             let kind = match vacancy {
-                None if can(&seen.kind) => seen.kind.as_str(),
+                None => kind.filter(|k| !other_since && can(k)),
                 // The one a rotation starts.
-                _ => crate::setup::ROTATES_TO,
+                Some(_) => Some(crate::setup::ROTATES_TO.into()),
             };
             let fleet = match &self.cfg.mux {
                 Mux::Joined(j) => j.command(),
@@ -259,7 +304,7 @@ impl Host {
             let card = card(&Facts {
                 host: &self.cfg.host,
                 fleet: &fleet,
-                kind,
+                kind: kind.as_deref(),
                 since,
                 now,
                 vacancy: vacancy.map(|v| v.as_ref()),
@@ -279,7 +324,6 @@ impl Host {
 mod tests {
     use super::super::tests::{ROOT, Rig};
     use super::*;
-    use crate::event::Body;
     use crate::host::tests::FakeStart;
     use serde_json::json;
 
@@ -419,6 +463,52 @@ mod tests {
         assert!(rig.host.seen().gone.is_none());
     }
 
+    /// #3231: one of another program that is up and gone between two passes was seen by none,
+    /// and is the last all the same. It may have gone before it took the role. Where the card
+    /// cannot tell which ran last, as with a start by hand that got no name and no role, no
+    /// program is named in its place.
+    #[tokio::test]
+    async fn the_card_names_the_last_coordinator_up_also_one_no_pass_saw() {
+        const NONE: &str = "coordinator <program>, with the name of your program";
+        for (agent, kind, by_hand, named) in [
+            (ROOT, Some("omp"), false, "coordinator omp."),
+            (
+                "agent:h/s/coordinator",
+                Some("omp"),
+                false,
+                "coordinator omp.",
+            ),
+            (ROOT, None, false, NONE),
+            ("agent:h/s/w:2", Some("omp"), true, NONE),
+        ] {
+            let rig = Rig::up().await;
+            rig.pass().await;
+            *rig.fake.left.lock().unwrap() = true;
+            rig.down();
+            if by_hand {
+                // Written before the program starts, under the coordinator's name.
+                let (data, id) = (&rig.host.cfg.data_dir, rig.host.agent_id(COORDINATOR));
+                starts::coordinator(data, &id, "omp", &[], &rig.cfg);
+            }
+            let up = json!({ "agent": agent, "host": "h", "pane": "w:2", "kind": kind,
+                "state": "idle" });
+            let brief = rig.add(Known::AgentUp(serde_json::from_value(up).unwrap()));
+            rig.add(Known::AgentDown(crate::event::AgentDown {
+                agent: agent.into(),
+                reason: Some("agent left the pane".into()),
+                session: Some(brief),
+            }));
+            rig.pass().await;
+            let mut seen = rig.host.seen();
+            seen.gone = seen.gone.map(|t| t - CARD_AFTER);
+            rig.host.set_seen(&seen);
+            rig.pass().await;
+            let (open, _) = rig.cards();
+            let says = open[0].recommendation.clone().unwrap();
+            assert!(says.contains(named), "{agent}: {says}");
+        }
+    }
+
     #[tokio::test]
     async fn a_broken_file_of_what_was_seen_is_written_anew() {
         let rig = Rig::up().await;
@@ -437,7 +527,7 @@ mod tests {
         let facts = Facts {
             host: "h",
             fleet: "agent-fleet",
-            kind: "omp",
+            kind: Some("omp"),
             since: at(8, 5),
             now: at(9, 0),
             vacancy: None,

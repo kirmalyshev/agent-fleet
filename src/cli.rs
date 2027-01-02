@@ -5,6 +5,7 @@ pub(crate) mod assess;
 pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod coordinator_move;
+mod coordinator_pane;
 pub(crate) mod ctx;
 pub(crate) mod due;
 pub(crate) mod ended;
@@ -40,7 +41,8 @@ use crate::*;
 pub(crate) struct Cli {
     /// Which fleet: one instance per project or product, each with its own hub, log, token,
     /// spool, replica and fleet.toml [default: in a herdr pane, the instance named after its
-    /// session when that instance has a hub file; else `default`].
+    /// session when this computer has one (its fleet.toml or its hub file); else `default`].
+    /// One other than `default` with no hub yet stops the command.
     #[arg(
         long,
         global = true,
@@ -50,7 +52,8 @@ pub(crate) struct Cli {
     )]
     pub(crate) instance: String,
     /// Hub URL, or a comma-separated list of the same hub's URLs: the first that answers is used
-    /// until it fails [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
+    /// until it fails [default: the one this instance's hub wrote; for the default instance else
+    /// http://127.0.0.1:7710].
     #[arg(long, global = true, env = "AGENT_FLEET_HUB")]
     pub(crate) hub: Option<String>,
     /// Bearer token file [default: <data dir>/token].
@@ -439,17 +442,17 @@ pub(crate) enum Cmd {
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each
-    /// connected repository with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this
-    /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
-    /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
+    /// connected repository with the project rules to read for it. With `claude`,
+    /// `codex`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its
+    /// first message has it take the root-coordinator role. Only `claude` and `codex` support `--pane`, only `claude` `rotate`. `tick` snapshots host pressure, quota, PRs
     /// and probes and wakes the coordinator only on change.
     #[command(args_conflicts_with_subcommands = true)]
     Coordinator {
         #[command(subcommand)]
         cmd: Option<CoordinatorCmd>,
-        /// The agent program to start (`claude`, `omp` or `cursor`). Omit to print the prompt.
+        /// The agent program to start (`claude`, `codex`, `omp` or `cursor`). Omit to print the prompt.
         program: Option<String>,
-        /// Start Claude in this herdr pane (at a shell prompt) instead of this terminal.
+        /// Start it in this herdr pane (at a shell prompt) instead of this terminal.
         #[arg(long, requires = "program")]
         pane: Option<String>,
     },
@@ -509,7 +512,9 @@ pub(crate) enum Cmd {
     Block {
         task: String,
         what: String,
-        /// Who or what has to act.
+        /// Who or what has to act: an agent or a task of the fleet, `human:<name>` for a person
+        /// who operates it, or an outside party in your words, as `--owner "Acme support"`. The
+        /// task says whom it waits for; with none named, that is not said.
         #[arg(long)]
         owner: Option<String>,
         /// The condition that clears it.
@@ -706,7 +711,7 @@ pub(crate) enum Cmd {
         recommendation: Option<String>,
         /// Context shown under the question. A line holds at most 280 characters (links not
         /// counted) and one link. http(s) URLs and owner/repo#n become links, and a
-        /// "Label: <url>" line becomes an "Open <label>" link. Write one item per line:
+        /// "Label: <url>" line becomes a link named by the label as written. Write one item per line:
         ///
         /// - owner/repo#101 developer tool: also deletes old test databases
         /// - owner/repo#102 two-way sync: users edit fields, the other side gets the change
@@ -933,9 +938,12 @@ pub(crate) enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
-    /// retire and are shown to you and the agent's lead until `--decide` says stash (a patch
-    /// first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove`
+    /// Close an agent and retire its worktree, locked: unsaved changes are saved as a patch
+    /// first. A change no patch can hold, a new or changed secret, or an ignored note of its own
+    /// in a tree with changes, stops the retire and is named to you and the agent's lead; `--decide` then says stash
+    /// (takes the tree, secrets too) or keep, or delete, which is a person's alone. The answer
+    /// names the ignored env files, keys, notes and pictures that went and are not as in the main
+    /// checkout. fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
     /// through the hub, so the request and the host's result are in the log. An agent whose
     /// spawn record is gone still retires: the pane closes and it is down, and the answer
@@ -976,7 +984,8 @@ pub(crate) enum Cmd {
         /// same record: the agent of this pane, else this machine's host. --as is not read.
         #[arg(long, requires = "give_up", value_name = "HOST", conflicts_with_all = ["decide", "agent", "result", "replace_lead", "pane_only"])]
         host: Option<String>,
-        /// What to do with real uncommitted changes: delete, keep, or stash.
+        /// What to do with unsaved changes: delete, keep, or stash. Without it they are saved as
+        /// `stash` does, and a new or changed secret, or an ignored note of the tree's own, keeps it.
         #[arg(long)]
         decide: Option<retire::Decide>,
         /// Replace a standing lead (domain-lead or root-coordinator); the reason is logged.
@@ -1825,7 +1834,32 @@ pub(crate) enum GoalCmd {
         #[arg(long)]
         left: Option<String>,
     },
-    /// Take back your proposal to close: the goal is open again.
+    /// End a goal on the person's word, quoted as they wrote it: the coordinator.
+    #[command(group = clap::ArgGroup::new("outcome").required(true))]
+    End {
+        goal: String,
+        /// The goal is reached.
+        #[arg(long, group = "outcome")]
+        reached: bool,
+        /// The goal is given up.
+        #[arg(long, group = "outcome")]
+        given_up: bool,
+        /// Their words; `-` reads them from the standard input.
+        #[arg(long)]
+        said: String,
+    },
+    /// Answer new words you proposed, on the person's word, quoted as they wrote it after
+    /// you proposed them: the coordinator.
+    Answer {
+        goal: String,
+        /// The person keeps the words as they are.
+        #[arg(long, required = true)]
+        refused: bool,
+        /// Their words; `-` reads them from the standard input.
+        #[arg(long)]
+        said: String,
+    },
+    /// Take back your proposal to close, or the new words you proposed.
     Return {
         goal: String,
         /// At most 500 characters.
@@ -1944,6 +1978,7 @@ pub(crate) enum TaskCmd {
     /// records what it waits on (`dep add`), so the fleet can ring the root when the chain stalls.
     Add {
         task: String,
+        /// What will be true, at most 60 characters. The rest belongs in the issue.
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -2067,7 +2102,7 @@ pub(crate) enum TaskCmd {
         /// The new slug, in the same project: no `/`, `:` or spaces.
         #[arg(required_unless_present = "title")]
         new_slug: Option<String>,
-        /// The new title.
+        /// The new title: what will be true, at most 60 characters.
         #[arg(long)]
         title: Option<String>,
     },
@@ -2192,7 +2227,7 @@ pub(crate) enum WorktreeCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum HookCmd {
-    /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
+    /// PreToolUse hook for Claude Code, Codex and Devin CLI: reads the tool call on stdin and refuses
     /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
     /// herdr, or types into another agent's herdr pane (use `agent-fleet tell`).
     Bash {
@@ -2236,6 +2271,13 @@ pub(crate) enum HookCmd {
     /// looks, and says nothing of any other. Always exits 0.
     Look {
         /// Ignored: a hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// SessionStart hook of a spawned claude, after a compaction: names the file of its brief
+    /// again. Says nothing where there is no such file. Always exits 0.
+    Brief {
+        /// The brief's file. A hook exits 0 on any error, argument errors included.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -2449,7 +2491,7 @@ mod tests {
                 continue;
             }
             assert!(worker.starts_with("yes"), "{row:?}");
-            let runs = setup::coordinator_argv(kind, d.path(), "P".into(), None).is_ok();
+            let runs = setup::coordinator_argv(kind, d.path(), "P".into(), None, d.path()).is_ok();
             assert_eq!(coordinator.starts_with("yes"), runs, "{row:?}");
         }
     }
