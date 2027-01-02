@@ -2409,6 +2409,27 @@ impl AgentHold<'_> {
         }
     }
 
+    /// The same for a page that says "Held" and the time itself (#3299): neither is in it.
+    pub fn words(&self) -> String {
+        let (b, by) = match self {
+            AgentHold::Dep { dep, .. } => return format!("waits for {dep}"),
+            AgentHold::Blocker { b, .. } => (b, b.owner.as_deref()),
+            AgentHold::Wait(b) | AgentHold::Kept { b, .. } => (b, None),
+        };
+        let until = b.until_words().map(|w| format!("until {w}"));
+        let parts = [Some(b.what.as_str()), by, until.as_deref()];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+
+    /// The time `words` leaves out.
+    pub fn ends(&self) -> Option<DateTime<Utc>> {
+        match self {
+            AgentHold::Blocker { b, .. } | AgentHold::Wait(b) => b.ends(),
+            AgentHold::Kept { b, .. } => Some(b.quiet_until()),
+            AgentHold::Dep { .. } => None,
+        }
+    }
+
     /// When it was set; a dependency records no such moment.
     pub fn since(&self) -> Option<DateTime<Utc>> {
         match self {

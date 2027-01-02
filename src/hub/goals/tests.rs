@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::event::*;
 
+mod groups;
+
 pub(in crate::hub) const ROOT: &str = "agent:h/s/root";
 pub(in crate::hub) const LEAD: &str = "agent:h/s/lead";
 const IDLE: &str = "agent:h/s/idle";

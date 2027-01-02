@@ -2837,13 +2837,33 @@ row has a line that leads up to it. New goals that wait for your first yes are n
 Inbox's number: a quiet line says how many there are and leads to **By project**, and while there is
 one the page does not say that nothing needs you.
 
+Under it, **Waits outside the fleet** says how many things outside hold how many tasks, over all goals
+and work with none. Opened, each is headed by the owner it was recorded with (`block --owner`), with
+when somebody looks again. A wait with a time and no owner is under "Days that must pass first".
+
 Below, **In order** lists the goals as the queues take them: the projects you put in order first, then the
-order of goals. Under a goal, its tasks under way and blocked are one line that opens, and the list
-holds what nobody has begun, five rows and then **more**; the first says whose next task it is. A pin
-marks what you placed. The arrows move a goal or a task one row; on a computer they show on the row
-under the pointer or with the focus, on a phone after **Change order**. What you move stays where you
-put it: an agent's later move cannot carry anything past it. An arrow does not take a goal past a
-project's place; **Order of projects** changes that. Under a filter there are no arrows.
+order of goals. A goal is headed by a short name made of its id, or its first words where the id says
+nothing. Its lines say what needs you, whether it moves or stands still, and what it waits for outside.
+What an agent recorded as your step (`block --owner human:operator`) with no question stands there as
+"Needs you" too; it has no button, and the number on top does not count it.
+
+A goal opens to its tasks in groups, and a group with nothing in it is absent:
+
+- **Waits outside the fleet**: what holds which task, and when somebody looks again. **It has happened…**
+  and **Go on without it…** open a field with those words, which you may change; **Send** gives them to
+  who has the task, else to the lead. So does "No day is set to look again", which asks for a day.
+- **In work**: who is at work on which. Tasks whose agent rests are one line that opens.
+- **Waits for our own work**: another task, an agent, or nobody named ("not said for whom"). Tasks with one
+  reason are one line that opens, as are those past their date and still held.
+- **Not started, in this order**: what nobody has begun; the first says whose next task it is.
+
+Times are in the zone of your browser. A title over 60 characters is cut at a word here; the task's own page
+has the whole. `task add --title` of a new task and `task rename --title` refuse a longer one.
+
+A pin marks what you placed. The arrows move a goal or a task one row; on a phone they show after **Change
+order**. What you move stays where you put it: an agent's later move cannot carry anything past it. An arrow
+does not take a goal past a project's place; **Order of projects** changes that. Under a filter there are no
+arrows, and a goal opens by itself where only a task of it matches.
 
 A goal's page starts with one sentence and one action. A wait of yours is said in its own words,
 and a **Next** line says what to do: look at its pull request (**Open PR**), else tell the lead in

@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::doctor::AgentHold;
 use crate::idle_work::{LONG, Rest, Why as RestWhy, rest};
 use crate::pr_lifecycle::{PrLifecycle, VerdictState};
-use crate::state::{Asked, Course, Goal, GoalPhase, OPERATOR, State, Task, TaskRow};
+use crate::state::{Asked, Course, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, TaskWaitKind};
 
 /// An agent between two turns says nothing of its goal for this long: one that rests with no known
 /// reason, or was told something. A lead has `LONG` (#3254).
@@ -22,13 +22,16 @@ pub enum What {
     Close,
     Change,
     Wait,
+    /// A blocker of a task whose owner is the operator (#3299), with no question open on it. No
+    /// card stands for it, so the Inbox's number has none.
+    Step,
 }
 
 /// The first that fits, in this order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Why {
-    /// Something waits for the operator, also when other work goes on. `n` in all, the same count
-    /// as `goal_waits_for_operator`; `what` and `id` are of the oldest.
+    /// Something waits for the operator, also when other work goes on. `n` in all: the count of
+    /// `goal_waits_for_operator` and each `What::Step`; `what` and `id` are of the oldest.
     Operator { what: What, id: String, n: usize },
     /// Somebody paused it (#3035): nothing new starts. Its choice, so it is neither moving nor
     /// stuck. It comes before all that its tasks and agents say.
@@ -126,6 +129,10 @@ pub enum TaskWhy {
     Operator {
         ask: String,
     },
+    /// Blocked by what the operator has to do, and no question says so: `What::Step`.
+    OperatorStep {
+        blocker: String,
+    },
     /// Blocked or failed, also when its holder works on something else.
     Blocked,
     /// Its holder works, and this is the only open task it could work on. `since`: when it got it.
@@ -182,7 +189,7 @@ impl TaskWhy {
     pub fn bar(&self) -> Bar {
         match self {
             TaskWhy::Done => Bar::Done,
-            TaskWhy::Operator { .. } => Bar::Operator,
+            TaskWhy::Operator { .. } | TaskWhy::OperatorStep { .. } => Bar::Operator,
             TaskWhy::Agent { rest, .. } => match rest.why {
                 RestWhy::Held(_) | RestWhy::OwesTask => Bar::Held,
                 _ => Bar::Agent,
@@ -210,13 +217,25 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
     if !matches!(g.phase(), GoalPhase::Open | GoalPhase::Closing(_)) {
         return None;
     }
-    let say = |why, since| Some(Stands { why, since });
-
     let asks = for_operator(s, goal);
     let n = asks.len();
     if let Some((since, what, id)) = asks.into_iter().min_by_key(|(since, ..)| *since) {
-        return say(Why::Operator { what, id, n }, Some(since));
+        let why = Why::Operator { what, id, n };
+        return Some(Stands {
+            why,
+            since: Some(since),
+        });
     }
+    beside_operator(s, goal, now)
+}
+
+/// The same with what waits for the operator left out: work may go on beside it (#3299).
+pub fn beside_operator(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> {
+    let g = s.goals.get(goal)?;
+    if !matches!(g.phase(), GoalPhase::Open | GoalPhase::Closing(_)) {
+        return None;
+    }
+    let say = |why, since| Some(Stands { why, since });
     // The stages before the tasks and agents: what they say of a goal that may start nothing
     // would read as a fault.
     if let Course::Paused { by, why, since, .. } = s.course_of(g) {
@@ -351,6 +370,9 @@ pub fn task_stands(s: &State, id: &str, now: DateTime<Utc>) -> Option<TaskWhy> {
         return Some(TaskWhy::Operator { ask: ask.clone() });
     }
     let owner = t.owner().map(|o| s.running_now(o));
+    if let Some(blocker) = step(s, id, t) {
+        return Some(TaskWhy::OperatorStep { blocker });
+    }
     if row == TaskRow::Blocked {
         return Some(TaskWhy::Blocked);
     }
@@ -529,6 +551,12 @@ fn handed_in(
 }
 
 /// What of `goal` waits for the operator: since when, what, and its id.
+/// The blocker of the open task `id` that the operator has to end.
+fn step(s: &State, id: &str, t: &Task) -> Option<String> {
+    let (blocker, _, kind, _) = s.blocker_of(id).filter(|_| !t.state().is_terminal())?;
+    (kind == TaskWaitKind::Operator).then(|| blocker.to_string())
+}
+
 fn for_operator(s: &State, goal: &str) -> Vec<(DateTime<Utc>, What, String)> {
     let mut out = Vec::new();
     for (id, a) in &s.asks {
@@ -538,6 +566,13 @@ fn for_operator(s: &State, goal: &str) -> Vec<(DateTime<Utc>, What, String)> {
         let task = ask.task.as_ref().and_then(|t| s.tasks.get(t));
         if task.and_then(|t| s.goal_of(t)) == Some(goal) {
             out.push((ask.since, What::Question, id.clone()));
+        }
+    }
+    for (id, t) in s.tasks.iter().filter(|(_, t)| s.goal_of(t) == Some(goal)) {
+        let asks = |a| (s.operators_open(a)).is_some_and(|a| a.task.as_deref() == Some(id));
+        if let Some(blocker) = step(s, id, t).filter(|_| !s.asks.values().any(asks)) {
+            let since = s.blockers.get(&blocker).map(|b| b.since);
+            out.extend(since.map(|since| (since, What::Step, blocker)));
         }
     }
     let Some(g) = s.goals.get(goal) else {

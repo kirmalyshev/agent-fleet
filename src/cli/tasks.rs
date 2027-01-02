@@ -606,6 +606,10 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 )
             })?;
             let new = !known.tasks.contains_key(&task);
+            // Only what this command would write: an older task keeps its title.
+            if new && let Some(title) = title {
+                crate::short_title::refuse_long(title)?;
+            }
             // Asked for: refused before anything is written. Inherited: only for new work.
             let goal = match goal {
                 Some(g) => Some(cli::goals::goal_id(g)),
@@ -746,6 +750,9 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 bail!(
                     "{slug:?} is not a slug: give the new slug alone, with no `/`, `:` or spaces"
                 );
+            }
+            if let Some(title) = title {
+                crate::short_title::refuse_long(title)?;
             }
             let to = new_slug.as_ref().map(|slug| format!("{project}/{slug}"));
             if to.as_deref() == Some(id.as_str()) && title.is_none() {

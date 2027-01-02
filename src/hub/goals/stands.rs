@@ -5,7 +5,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 
 use crate::agent_id::short;
-use crate::goal_stands::{Bar, Line, Preparing, What, Why, goal_stands, task_stands};
+use crate::goal_stands::{
+    Bar, Line, Preparing, Stands, What, Why, beside_operator, goal_stands, task_stands,
+};
 use crate::idle_work::Why as Rest;
 use crate::state::{State, TaskRow};
 
@@ -28,6 +30,10 @@ pub(super) struct Holds {
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     since: Option<DateTime<Utc>>,
+    /// When what holds it ends, or is looked at again. Apart, so that the page says it in the
+    /// reader's own zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<DateTime<Utc>>,
     /// What the line says after `since`.
     #[serde(skip_serializing_if = "Option::is_none")]
     rest: Option<String>,
@@ -85,7 +91,22 @@ pub(super) fn way<'a>(
 
 /// `None`: the goal has ended or is only proposed.
 pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Holds> {
-    let stands = goal_stands(state, goal, now)?;
+    said(state, goal, goal_stands(state, goal, now)?, now)
+}
+
+/// Where a goal stands beside what waits for the person; `None` where nothing waits, or nothing
+/// else is there to say.
+pub(super) fn beside(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Holds> {
+    let waits = goal_stands(state, goal, now)?.why.line() == Line::Operator;
+    let stands = beside_operator(state, goal, now).filter(|_| waits)?;
+    // "No task is open" would be untrue: what is open waits for the person.
+    if stands.why == Why::NoTask {
+        return None;
+    }
+    said(state, goal, stands, now)
+}
+
+fn said(state: &State, goal: &str, stands: Stands, now: DateTime<Utc>) -> Option<Holds> {
     let g = state.goals.get(goal)?;
     let line = match stands.why.line() {
         Line::Moves => "moves",
@@ -95,6 +116,13 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
     };
     let mut since = stands.since;
     let mut rest = None;
+    let mut until = None;
+    // The agent's hold in words, without "held" and without its time.
+    let mut held = |agent: &str, text: &str| {
+        let hold = crate::doctor::holds_of(state, agent, now).find(|h| h.text() == text);
+        until = hold.as_ref().and_then(|h| h.ends());
+        hold.map_or_else(|| text.to_string(), |h| h.words())
+    };
     let text = match &stands.why {
         Why::Operator { what, id, n } => {
             let (head, said) = match what {
@@ -109,6 +137,10 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
                 What::Wait => (
                     "Waits for you",
                     g.waits.get(id).map_or("something", |w| w.what.as_str()),
+                ),
+                What::Step => (
+                    "Waits for you",
+                    (state.blockers.get(id)).map_or("something", |b| b.what.as_str()),
                 ),
             };
             rest = Some(match n - 1 {
@@ -140,7 +172,7 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
             }
             Preparing::Rests { agent, rest: why } => {
                 let why = match why {
-                    Rest::Held(what) => format!("is held: {what}"),
+                    Rest::Held(what) => format!("is held: {}", held(agent, what)),
                     why => rests(why).into(),
                 };
                 format!("No questions yet: {} {why}", short(agent))
@@ -176,7 +208,7 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
         } => {
             let marks = state.goal_marks(goal, now);
             match why {
-                Rest::Held(what) => format!("Held: {what}"),
+                Rest::Held(what) => format!("Held: {}", held(agent, what)),
                 why if marks.does_not_move => {
                     since = None;
                     let days = (now - g.moved).num_days();
@@ -187,6 +219,7 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
         }
         Why::Blocked { task } => {
             let why = (state.tasks.get(task)).and_then(|t| state.why_blocked(task, t));
+            until = (state.holding(task).next()).and_then(|(_, b)| b.ends());
             format!("Held: {}", why.unwrap_or_else(|| "blocked".into()))
         }
         Why::HandedIn { .. } => "Handed in, waits for the merge".into(),
@@ -206,6 +239,7 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
         line,
         text: cut(text),
         since,
+        until,
         rest: rest.map(cut),
     })
 }

@@ -751,10 +751,36 @@ impl Blocker {
         self.wake_at.unwrap_or(self.since + KEPT_FOR)
     }
 
+    /// When it ends, or is looked at again: `wake_at`, else `unblocks_when` where that is a whole
+    /// time with its zone (#3299). A day in words, or a time with no zone, is none: nothing guesses.
+    pub(crate) fn ends(&self) -> Option<DateTime<Utc>> {
+        self.wake_at
+            .or_else(|| whole_time(self.unblocks_when.as_deref()?))
+    }
+
+    /// `unblocks_when` where it is words, for whoever `ends` tells nothing of them.
+    pub(crate) fn until_words(&self) -> Option<&str> {
+        let words = self.unblocks_when.as_deref()?.trim();
+        (!words.is_empty() && whole_time(words).is_none()).then_some(words)
+    }
+
     /// `quiet_until` as it is typed and read, the form of a due time.
     pub(crate) fn rests_until(&self) -> impl std::fmt::Display {
         self.quiet_until().format("%Y-%m-%dT%H:%MZ")
     }
+}
+
+/// RFC 3339 with its zone, the seconds left out if wanted.
+pub(crate) fn whole_time(text: &str) -> Option<DateTime<Utc>> {
+    let text = text.trim();
+    let zoned = match text.strip_suffix(['Z', 'z']) {
+        Some(local) => format!("{local}+00:00"),
+        None => text.to_string(),
+    };
+    DateTime::parse_from_rfc3339(&zoned)
+        .or_else(|_| DateTime::parse_from_str(&zoned, "%Y-%m-%dT%H:%M%:z"))
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
 }
 
 /// An agent's id as a wait names it; any other name as it is.
@@ -1180,6 +1206,19 @@ impl State {
             holds: idle || stopped,
             ..named
         })
+    }
+
+    /// The holding blocker of `id` that `task_wait` would name, and who has to act on it.
+    pub(crate) fn blocker_of<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> Option<(&'a str, &'a Blocker, TaskWaitKind, Option<String>)> {
+        self.holding(id)
+            .map(|(bid, b)| {
+                let (kind, who) = self.party(b);
+                (bid.as_str(), b, kind, who)
+            })
+            .min_by_key(|(_, b, kind, _)| (*kind, b.since))
     }
 
     /// Who has to act on a blocker, from its `pid` and `owner` as typed.

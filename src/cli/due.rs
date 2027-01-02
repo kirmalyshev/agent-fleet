@@ -10,18 +10,9 @@ use crate::*;
 /// The due time `text` says: RFC 3339 with its zone, the seconds left out if wanted, and ahead
 /// of `now`. A past one is a typo, or would ring at once.
 pub(crate) fn due_at(text: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
-    let zoned = match text.strip_suffix(['Z', 'z']) {
-        Some(local) => format!("{local}+00:00"),
-        None => text.to_string(),
-    };
-    let at = DateTime::parse_from_rfc3339(&zoned)
-        .or_else(|_| DateTime::parse_from_str(&zoned, "%Y-%m-%dT%H:%M%:z"))
-        .map_err(|_| {
-            anyhow!(
-                "{text:?} is no time with its zone: write it as 2026-03-02T03:00Z or with +01:00"
-            )
-        })?
-        .with_timezone(&Utc);
+    let at = crate::state::whole_time(text).ok_or_else(|| {
+        anyhow!("{text:?} is no time with its zone: write it as 2026-03-02T03:00Z or with +01:00")
+    })?;
     if at <= now {
         bail!("{text} is past: a due time lies ahead");
     }
