@@ -568,10 +568,9 @@ jobs:
         retention-days: 1
 
   # The server's program, as soon as main's Linux checks are green (#2374): `publish` waits for
-  # the Mac too. The tag `linux-` is one no Mac follows: a `build-` tag says tested on a Mac. What
-  # can fail here is GitHub's (attestation, upload, tag), and a red job of `main` holds every merge:
-  # each step goes on, the next one asks how it went, and the job ends green with an `::error`. A
-  # host then finds no program and builds, as before.
+  # the Mac too. The tag `linux-` is one no Mac follows: a `build-` tag says tested on a Mac. It is
+  # the mark a host of `main` waits for, so a commit left without one ends this job red (#3273),
+  # which holds merges until the job is run again.
   linux-program:
     if: >-
       !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
@@ -597,42 +596,66 @@ jobs:
     steps:
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       timeout-minutes: 3
-      continue-on-error: true
-      id: get
       with:
         pattern: agent-fleet-*
         merge-multiple: true
     - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-      if: steps.get.outcome == 'success'
       timeout-minutes: 3
-      continue-on-error: true
-      id: attest
       with:
         subject-path: agent-fleet-*
+    # GitHub's 5xx answers and lost connections are tried again, for about 5 minutes; a 4xx ends
+    # at once. `tests/ci_workflow.rs` runs this script against a stand-in `gh`.
     - name: Publish
-      if: steps.attest.outcome == 'success'
-      timeout-minutes: 5
-      continue-on-error: true
-      id: publish
+      timeout-minutes: 8
       run: |
         tag="linux-$GITHUB_SHA"
-        draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
-        if [ "$draft" = false ]; then exit 0; fi
-        if [ "$draft" = true ]; then gh release delete "$tag" --yes; fi
-        if ! gh release create "$tag" agent-fleet-* --target "$GITHUB_SHA" \
-          --prerelease --latest=false --title "Linux build of main at ${GITHUB_SHA::8}" \
-          --notes "Made by CI for self-update, not a product release. Check the file with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
-        then
-          # As in `publish`: a commit whose workflow files are no longer main's may be refused.
-          workflows() {
-            gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'
-          }
-          ours=$(workflows "$GITHUB_SHA") && theirs=$(workflows main) && [ "$ours" != "$theirs" ] || exit 1
+        log=publish.log
+        # A 5xx or a lost connection, as `gh` words them.
+        passing='HTTP 5[0-9][0-9]|(Get|Post|Patch|Put|Delete) "https://[^"]*": |error connecting to|Something went wrong while executing your query'
+        # As in `publish`: a commit whose workflow files are no longer main's may be refused.
+        workflows() {
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'
+        }
+        # Published, with every file up.
+        whole() {
+          case "$1" in "false "*) ;; *) return 1 ;; esac
+          for f in agent-fleet-*; do
+            case " ${1#false } " in *" $f "*) ;; *) return 1 ;; esac
+          done
+        }
+        # One try. What GitHub said of a failure is left in `$log`.
+        once() {
+          local got ours theirs
+          if got=$(gh release view "$tag" --json isDraft,assets \
+            --jq '"\(.isDraft) " + ([.assets[] | select(.state == "uploaded") | .name] | join(" "))' 2>"$log")
+          then
+            if whole "$got"; then return 0; fi
+            # Left half done by an earlier try: made anew, so there is never a second release.
+            gh release delete "$tag" --yes 2>"$log" || return 1
+          elif ! grep -q 'release not found' "$log"; then
+            return 1
+          fi
+          if gh release create "$tag" agent-fleet-* --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "Linux build of main at ${GITHUB_SHA::8}" \
+            --notes "Made by CI for self-update, not a product release. Check the file with: gh attestation verify <file> --repo $GITHUB_REPOSITORY" 2>"$log"
+          then return 0; fi
+          if grep -qE "$passing" "$log"; then return 1; fi
+          cat "$log" >&2
+          ours=$(workflows "$GITHUB_SHA" 2>"$log") && theirs=$(workflows main 2>"$log") &&
+            [ "$ours" != "$theirs" ] || return 1
           echo "::notice::no Linux build for $GITHUB_SHA: main has other workflow files by now"
-        fi
-    - if: steps.publish.outcome != 'success'
+        }
+        for pause in 15 30 60 120 none; do
+          if once; then exit 0; fi
+          cat "$log" >&2
+          grep -qE "$passing" "$log" && [ "$pause" != none ] || exit 1
+          echo "::warning::GitHub did not take the Linux program; again in $pause s"
+          sleep "$pause"
+        done
+    - name: No mark was published
+      if: failure()
       timeout-minutes: 1
-      run: echo "::error::no Linux program was published for $GITHUB_SHA; hosts build it themselves"
+      run: echo "::error::no Linux program was published for $GITHUB_SHA; a host that follows main does not take this commit until this job is run again or a later commit is published"
     - name: Keep the newest 20
       timeout-minutes: 3
       continue-on-error: true
