@@ -2954,11 +2954,18 @@ fn may_run_on(why: &str) -> String {
 }
 
 /// Why the pane of `old` is not to be closed for what may stand in its prompt line (#3075, #3085).
-/// One in a turn is left until it rests (#1390): the record says so, its screen does, or neither
-/// can tell. A shell in the background is no reason: it handed itself over. One the log has as
-/// down may still sit in its pane, by a program not known. A program whose prompt line the fleet
-/// cannot read at all keeps only a pane somebody opened by hand: the fleet's own would never close.
+/// An agent in a turn or with a shell in the background is no reason: it handed itself over. One
+/// the log has as down may still sit in its pane, by a program not known. A program whose prompt
+/// line the fleet cannot read at all keeps only a pane somebody opened by hand: the fleet's own
+/// would never close.
 async fn unsent(host: &Host, state: &State, old: &Spawn) -> Option<&'static str> {
+    let why = held_later(host, state, old, false).await;
+    why.filter(|why| *why != crate::retire::IN_TURN)
+}
+
+/// As `unsent`; `turns`: a turn is a reason too, by the record or by the screen. So a later pass
+/// asks: somebody gave the old session that turn after the handoff (#1390).
+async fn held_later(host: &Host, state: &State, old: &Spawn, turns: bool) -> Option<&'static str> {
     let up = state.agents.get(&old.request.agent);
     let landed = || old.result().and_then(|r| r.pane.as_deref());
     let pane = up.and_then(|a| a.pane.as_deref()).or_else(landed)?;
@@ -2967,7 +2974,7 @@ async fn unsent(host: &Host, state: &State, old: &Spawn) -> Option<&'static str>
     }
     let kind = up.and_then(|a| a.kind.as_deref());
     let boxless = kind.is_some_and(|k| !crate::program::screen::box_reader(k));
-    match up.map(|a| a.state) {
+    match up.map(|a| a.state).filter(|_| turns) {
         Some(AgentState::Working) => return Some(crate::retire::IN_TURN),
         Some(AgentState::Unknown) if boxless => return Some(WORK_UNKNOWN),
         _ => {}
@@ -3115,7 +3122,7 @@ async fn try_kept(host: &Host, state: &State, id: &str) -> Kept {
         true => Kept::Theirs(why),
         false => Kept::Open(Left::Held(why), why.to_string()),
     };
-    if let Some(why) = unsent(host, state, &old).await {
+    if let Some(why) = held_later(host, state, &old, true).await {
         return held(why);
     }
     if let Err(no) = host.end_noted(agent, pane, Duration::ZERO).await {
@@ -3128,7 +3135,7 @@ async fn try_kept(host: &Host, state: &State, id: &str) -> Kept {
     // Again, right before the close, and by what the log says now: it may have begun a turn.
     let fresh = host.view().ok();
     let fresh = fresh.as_ref().map_or(state, |v| &v.state);
-    if let Some(why) = unsent(host, fresh, &old).await {
+    if let Some(why) = held_later(host, fresh, &old, true).await {
         return held(why);
     }
     match close_replaced(host, &old, Some(pane)).await {
@@ -3458,7 +3465,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     {
                         eprintln!("agent-fleet host: {old_agent}'s pane stays open: {why}");
                         held_back = Some(why.into());
-                        drafted = (!old.adopted || why == crate::retire::IN_TURN).then_some(why);
+                        drafted = (!old.adopted).then_some(why);
                     }
                     // What the program moved out of the old pane goes first: closing the pane
                     // does not end it, and it would go on beside the replacement.
@@ -3490,7 +3497,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     {
                         eprintln!("agent-fleet host: {old_agent}'s pane stays open: {why}");
                         held_back = Some(why.into());
-                        drafted = (!old.adopted || why == crate::retire::IN_TURN).then_some(why);
+                        drafted = (!old.adopted).then_some(why);
                     }
                     // A forced handover keeps none: `close_kept` does not ask what it asks.
                     if let Some(held) = drafted
@@ -3500,12 +3507,9 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     {
                         let kept = KeptPane::told(Left::Held(held));
                         host.kept_panes.lock().unwrap().insert(id.into(), kept);
-                        let once = match held {
-                            crate::retire::IN_TURN | WORK_UNKNOWN => "it rests",
-                            _ => "that line is empty",
-                        };
-                        held_back =
-                            held_back.map(|why| format!("{why}. The host closes it once {once}"));
+                        held_back = held_back.map(|why| {
+                            format!("{why}. The host closes it once that line is empty")
+                        });
                     }
                     for _ in 0..3 {
                         if still.is_some() || held_back.is_some() {
@@ -10661,29 +10665,55 @@ profile = "devin"
         }
     }
 
-    /// #1390: no close cuts a turn: an old session that works is left, by the record or by its
-    /// screen alone, and closed by a later pass once it rests.
+    /// #3085: a turn at the handoff itself is no reason to leave the pane: the successor writes in
+    /// the same tree from its first minute.
+    #[tokio::test]
+    async fn a_replaced_session_in_its_turn_is_closed_at_the_handoff() {
+        let rule = "─".repeat(20);
+        let busy = format!("✻ Thinking… (3s · esc to interrupt)\n\n{rule}\n❯ \n{rule}\n");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, stub, r) = replaced_up(dir.path(), AgentState::Working, pane_read(&busy)).await;
+        let state = host.client.state().await.unwrap();
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
+        finish_up(&host, state.spawn_of(&r.agent).unwrap(), true).await;
+        assert!(stub.calls().contains(&"pane.close".to_string()));
+        assert!(host.kept_panes.lock().unwrap().is_empty());
+    }
+
+    /// #1390: a later pass cuts no turn: an old session whose pane was left over a draft, or by a
+    /// close that failed, and that works since, is left, by the record or by its screen alone, and
+    /// closed once it rests. Its lead hears each new reason once.
     #[tokio::test]
     async fn a_replaced_session_that_works_is_closed_only_once_it_rests() {
         let rule = "─".repeat(20);
         let empty = format!("{rule}\n❯ \n{rule}\n");
         let busy = format!("✻ Thinking… (3s · esc to interrupt)\n\n{empty}");
         let drafted = format!("{rule}\n❯ half a thought\n{rule}\n");
-        for (state_now, screen, adopted) in [
-            (AgentState::Working, &empty, false),
-            (AgentState::Idle, &busy, false),
-            (AgentState::Working, &empty, true),
-        ] {
-            let case = format!("{state_now:?} {adopted}");
+        for (by_record, failed) in [(true, false), (false, false), (true, true)] {
+            let case = format!("{by_record} {failed}");
             let dir = tempfile::tempdir().unwrap();
-            let (host, stub, r) = replaced_up(dir.path(), state_now, pane_read(screen)).await;
+            let at_first = if failed { &empty } else { &drafted };
+            let (host, stub, r) =
+                replaced_up(dir.path(), AgentState::Idle, pane_read(at_first)).await;
+            let script = |what: &'static str, answer: Value| {
+                stub.script
+                    .lock()
+                    .unwrap()
+                    .insert(what.into(), vec![answer]);
+            };
+            if failed {
+                script("pane.close", err("pane_wedged"));
+                script("workspace.close", err("workspace_wedged"));
+            }
             let mut state = host.client.state().await.unwrap();
-            let old = "agent:h/s/dv-7";
-            let closed = || stub.calls().contains(&"pane.close".to_string());
             let successor = state.spawn_of(&r.agent).unwrap().clone();
             finish_up(&host, &successor, true).await;
-            assert!(!closed(), "{case}: {:?}", stub.calls());
             assert_eq!(host.kept_panes.lock().unwrap().len(), 1, "{case}");
+            script("pane.close", json!({"result": {}}));
+            script("workspace.close", json!({"result": {}}));
+            let closes = || stub.calls().iter().filter(|c| *c == "pane.close").count();
+            let at_handoff = closes();
+            assert_eq!(at_handoff > 0, failed, "{case}");
             let said = || {
                 let all = host.replica.lock().unwrap().all().unwrap();
                 let to_lead = |e: &Event| match &e.body {
@@ -10694,59 +10724,46 @@ profile = "devin"
                 };
                 all.iter().filter_map(to_lead).collect::<Vec<_>>()
             };
-            let first = said();
-            assert!(first[0].contains("still working"), "{case}: {first:?}");
-            assert!(first[0].contains("once it rests"), "{case}: {first:?}");
-
+            let first = said().len();
             let pass = async |state: &State| {
                 for kept in host.kept_panes.lock().unwrap().values_mut() {
                     kept.tried = None;
                 }
                 close_kept(&host, state).await;
             };
-            for _ in 0..3 {
-                pass(&state).await;
-            }
-            assert!(!closed(), "{case}: {:?}", stub.calls());
-            assert_eq!(said().len(), first.len(), "{case}: told once: {:?}", said());
-
-            // Another reason is news, once; it is never closed over a draft.
-            let old_up = state.agents.get_mut(old).unwrap();
-            old_up.state = AgentState::Idle;
-            for sp in state.spawns.values_mut().filter(|s| s.request.agent == old) {
-                sp.adopted = adopted;
-            }
-            let shows = |text: &str| {
-                let read = vec![pane_read(text)];
-                stub.script
-                    .lock()
-                    .unwrap()
-                    .insert("agent.read".into(), read);
+            let now_in = |state: &mut State, to: &str| {
+                let to = json!({ "agent": "agent:h/s/dv-7", "state": to });
+                let to = Known::AgentState(serde_json::from_value(to).unwrap());
+                let to = Envelope::new(host_actor(), "p", to).into_event();
+                state.apply(&to);
+                host.replica.lock().unwrap().append(&to).unwrap();
             };
-            shows(&drafted);
+
+            // Somebody gave it a turn since: that is news, once.
+            match by_record {
+                true => {
+                    script("agent.read", pane_read(&empty));
+                    now_in(&mut state, "working");
+                }
+                false => script("agent.read", pane_read(&busy)),
+            }
             for _ in 0..3 {
                 pass(&state).await;
             }
-            assert!(!closed(), "{case}: {:?}", stub.calls());
-            let second = said();
-            assert_eq!(second.len(), first.len() + 1, "{case}: {second:?}");
-            let last = second.last().unwrap();
-            assert!(last.contains("text that was not sent"), "{case}: {last}");
+            assert_eq!(closes(), at_handoff, "{case}: {:?}", stub.calls());
+            let told = said();
+            assert_eq!(told.len(), first + 1, "{case}: {told:?}");
+            let last = told.last().unwrap();
+            assert!(last.contains("still working"), "{case}: {last}");
             assert!(!last.contains("ask retire"), "{case}: {last}");
-            assert_eq!(last.contains("--pane-only"), adopted, "{case}: {last}");
 
-            // Only the fleet's own goes once the line is empty. The log must say it rests too.
-            shows(&empty);
-            let rests = Known::AgentState(crate::event::AgentStateChanged {
-                state: AgentState::Idle,
-                ..serde_json::from_value(json!({ "agent": old, "state": "idle" })).unwrap()
-            });
-            let rests = Envelope::new(host_actor(), "p", rests).into_event();
-            host.replica.lock().unwrap().append(&rests).unwrap();
+            // At rest it goes, and nothing more is said.
+            script("agent.read", pane_read(&empty));
+            now_in(&mut state, "idle");
             pass(&state).await;
-            assert_eq!(closed(), !adopted, "{case}: {:?}", stub.calls());
+            assert_eq!(closes(), at_handoff + 1, "{case}: {:?}", stub.calls());
             assert!(host.kept_panes.lock().unwrap().is_empty(), "{case}");
-            assert_eq!(said().len(), second.len(), "{case}");
+            assert_eq!(said().len(), told.len(), "{case}");
         }
     }
 
@@ -10923,7 +10940,8 @@ profile = "devin"
                     agent: agent.into(),
                     host: "h".into(),
                     kind: Some(kind.into()),
-                    state: AgentState::Idle,
+                    // It ran `handoff` itself, so it is in a turn.
+                    state: AgentState::Working,
                     pane: Some(pane.into()),
                 })
             };
@@ -11050,6 +11068,13 @@ profile = "devin"
                     .lock()
                     .unwrap()
                     .insert("agent.read".into(), empty);
+                let mut state = state.clone();
+                let rests = Known::AgentState(
+                    serde_json::from_value(json!({ "agent": called, "state": "idle" })).unwrap(),
+                );
+                let rests = written(rests);
+                state.apply(&rests);
+                host.replica.lock().unwrap().append(&rests).unwrap();
                 // Due again, without the wait.
                 host.kept_panes
                     .lock()

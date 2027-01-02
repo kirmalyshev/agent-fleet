@@ -834,11 +834,12 @@ are of the project the goal is in now.
   closed only when its start is verified and every task moved, so review tells and FIX requests
   go to the right agent. The pane stays open, too, while its prompt line holds text that was not
   sent, or its screen cannot be read; a suggestion the program draws there is no text, nor are the
-  words Claude Code's list of sessions offers in its own empty box, and a background shell is no
-  reason (#3075, #3085). It stays open while the old session is in a turn, by its recorded state
-  or by its screen (#1390). The tell says why and names `retire <old> --pane-only`. The host asks
-  all of it again every 5 minutes, and after a close that failed, for as long as the successor is
-  up and the old agent was not started again, and closes the pane once nothing holds it. The lead
+  words Claude Code's list of sessions offers in its own empty box, and an agent in a turn or with
+  a background shell is no reason (#3075, #3085). The tell says why and names `retire <old>
+  --pane-only`. The host asks again every 5 minutes, also after a close that failed, for as long
+  as the successor is up and the old agent was not started again, and closes the pane once nothing
+  holds it. On such a later pass a turn of the old session holds it too, by its recorded state or
+  by its screen: somebody gave it that turn after the handoff (#1390). The lead
   hears (`INFO`) only when the reason changes. After a host restart the handoff is taken up again
   while the old agent is up and got no work since; a tell it never read is no work. Over what may
   be a draft the host does not try again for the pane of an agent started by hand, which stays
