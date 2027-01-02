@@ -148,7 +148,7 @@ function OneGoal({needs, onNeed, now, token, skew, row, goal, outside, number, b
       </div>
       {isOpen && (
         <div style={{...end, ...(isMobile && {paddingInlineStart: 0}), paddingBlock: '18px 6px', display: 'flex', flexDirection: 'column', gap: 24}}>
-          <OpenWork goal={goal} outside={outside} token={token} skew={skew} now={now} />
+          <OpenWork goal={goal} asked={new Set(needs.flatMap(n => (n.is === 'question' && n.item.ask.task) || []))} outside={outside} token={token} skew={skew} now={now} />
           {goal.free.length > 0 && (
             <Group title="Not started, in this order" n={goal.free.length}>
               <div role="list" aria-label={`Not started, ${name}`}>

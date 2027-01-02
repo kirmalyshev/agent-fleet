@@ -158,7 +158,7 @@ export function Outside({outside, ...sent}: Sent & {outside: SameWaits[]}) {
 }
 
 /** The groups above "Not started". An empty one is absent. */
-export function OpenWork({goal, outside, ...sent}: Sent & {goal: OrderedGoal; /** Of this goal alone. */ outside: SameWaits[]}) {
+export function OpenWork({goal, asked, outside, ...sent}: Sent & {goal: OrderedGoal; /** Its tasks with an open card on top. */ asked: ReadonlySet<string>; /** Of this goal alone. */ outside: SameWaits[]}) {
   const {work = [], own = []} = goal;
   const ownTasks = own.reduce((n, w) => n + w.tasks.length, 0);
   // An older hub sends these in one list, and no group.
@@ -179,7 +179,7 @@ export function OpenWork({goal, outside, ...sent}: Sent & {goal: OrderedGoal; /*
           ))}
         </Group>
       )}
-      {work.length > 0 && <Group title="In work" n={work.length}>{workLines(work).map(line => <Counted key={line.key} line={line} />)}</Group>}
+      {work.length > 0 && <Group title="In work" n={work.length}>{workLines(work, asked).map(line => <Counted key={line.key} line={line} />)}</Group>}
       {ownTasks > 0 && <Group title="Waits for our own work" n={ownTasks}>{ownLines(own, sent.now).map(line => <Counted key={line.key} line={line} />)}</Group>}
       {isOld && goal.begun.length > 0 && (
         <Group title="Under way or blocked" n={goal.begun.length}>

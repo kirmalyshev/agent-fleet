@@ -97,7 +97,8 @@ export function endings(w: SameWaits, now: number): {says: string; isLost: boole
 /** Rows with one reason: one row, or a counted line that opens. `note`: said over them. */
 export type Lines = {key: string; /** After the count. */ says: string; note?: {agent: string; says: string}; rows: {id: string; title: string; says?: string}[]};
 
-export function workLines(work: Work[]): Lines[] {
+/** `asked`: the tasks with an open card on top. An answer just given is not at the hub yet. */
+export function workLines(work: Work[], asked: ReadonlySet<string>): Lines[] {
   const row = (t: Work, says?: string) => ({id: t.id, title: t.title, says});
   const name = (t: Work) => (t.agent ? short(t.agent) : 'its agent');
   const of = (does: Work['does']) => work.filter(t => t.does === does);
@@ -112,7 +113,7 @@ export function workLines(work: Work[]): Lines[] {
       const has = tasks.length === work.length ? `all ${tasks.length}` : `${tasks.length} of them`;
       return {key: `shared ${agent}`, says: '', note: {agent, says: `has ${has} and is at work. Which one it does now is not recorded.`}, rows: tasks.map(t => row(t))};
     }),
-    ...of('asks').map(t => single(t, 'waits for your answer')),
+    ...of('asks').map(t => (asked.has(t.id) ? single(t, 'waits for your answer') : {key: t.id, says: '', rows: [row(t)]})),
     ...many('rests', t => `${name(t)} rests at this moment`, 'have an agent that rests at this moment'),
     ...many('handed', () => 'handed in, waits for the merge', 'are handed in and wait for the merge'),
     ...many('nobody', () => 'its agent is gone', 'have an agent that is gone'),

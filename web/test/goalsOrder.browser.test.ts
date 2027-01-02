@@ -116,6 +116,21 @@ test('a step of the person with no card is said in the goal\'s row, and the top 
   });
 });
 
+test('a task waits for your answer only while its card stands on top', () => {
+  const list = goals();
+  list[0] = {...list[0]!, work: [{id: id(20), title: 'Take card payments', does: 'asks', agent: agent('payments')}]};
+  const card = {id: 'q1', goal: {id: 'goal:bread', text: 'Bread'}, ask: {by: agent('payments'), question: 'Which bank?', options: ['Ours', 'Theirs'], task: id(20), since: new Date().toISOString()}};
+  board = {...ordered(list), inbox: [card]};
+  return at('goals/order', COMPUTER, async tab => {
+    await unfold(tab);
+    await tab.getByText('waits for your answer').waitFor();
+    board = {...ordered(list), inbox: []};
+    await tab.clock.runFor(4000);
+    await tab.getByText('Take card payments').waitFor();
+    await tab.waitForFunction(() => !document.body.textContent?.includes('waits for your answer'));
+  });
+});
+
 test('an older hub sends no groups: its one list stands in their place', () => {
   const list = goals().map(({name, work, own, ...goal}) => ({...goal, begun: [{...task(21, 'Print the labels', 'blocked'), why: 'waits for the printer'}]}));
   board = ordered(list);

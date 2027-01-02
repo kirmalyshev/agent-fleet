@@ -62,12 +62,21 @@ test('a goal takes its own of what waits outside, and its line names the longest
 
 test('work is a line each, and one line for what rests', () => {
   const t = (id: string, does: Work['does'], agent = 'agent:h/s/ann', of?: number): Work => ({id, title: id, does, agent, of});
-  const lines = workLines([t('a', 'rests'), t('b', 'works'), t('c', 'rests')]);
+  const none = new Set<string>();
+  const lines = workLines([t('a', 'rests'), t('b', 'works'), t('c', 'rests')], none);
   assert.deepEqual(lines.map(l => [l.rows.map(r => r.id).join(), l.says]), [['b', ''], ['a,c', 'have an agent that rests at this moment']]);
   assert.equal(lines[0]!.rows[0]!.says, 'ann is at work');
-  const [all] = workLines([t('a', 'shared', undefined, 2), t('b', 'shared', undefined, 2)]);
+  const [all] = workLines([t('a', 'shared', undefined, 2), t('b', 'shared', undefined, 2)], none);
   assert.equal(all!.note!.says, 'has all 2 and is at work. Which one it does now is not recorded.');
-  assert.equal(workLines([t('a', 'shared', undefined, 2)])[0]!.rows[0]!.says, 'ann is at work, on this or another of its 2');
+  assert.equal(workLines([t('a', 'shared', undefined, 2)], none)[0]!.rows[0]!.says, 'ann is at work, on this or another of its 2');
+});
+
+test('"waits for your answer" stands only beside an open card', () => {
+  const work: Work[] = [{id: 'a', title: 'a', does: 'asks'}];
+  const says = (asked: string[]) => workLines(work, new Set(asked))[0]!.rows[0]!.says;
+  assert.equal(says(['a']), 'waits for your answer');
+  assert.equal(says(['b']), undefined);
+  assert.equal(says([]), undefined);
 });
 
 test('what waits for our own work is a line a reason, and what is past its date comes first', () => {
