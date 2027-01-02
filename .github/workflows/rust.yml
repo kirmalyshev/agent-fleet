@@ -19,6 +19,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   # The tests' clones start no upkeep of git's own (#2306); `.agent-fleet/ready.sh` has it for a tree.
   GIT_CONFIG_SYSTEM: ${{ github.workspace }}/tests/no-upkeep.gitconfig
+  # The unit tests `mac-unit` runs, by a part of their names, and `mac-unit-2` skips.
+  MAC_UNIT_FIRST: "retire:: merge:: leftovers:: update::"
 
 # A push to main is a group of its own, so each merge runs its Linux jobs at once and fills the
 # cache; only the Mac jobs wait their turn (below). A PR's newer push cancels the older run.
@@ -121,11 +123,12 @@ jobs:
       timeout-minutes: 1
       run: find target/debug -type f -executable -size +50M -delete
 
-  # The Mac, in two parts that each build only what they run (#2916): the program with its unit
-  # tests here, the program and the tests of tests/ in `mac-rest`. `build-macos` below sums them.
+  # The Mac, in three parts that each build only what they run (#2916): the program with its unit
+  # tests here and in `mac-unit-2`, the program and the tests of tests/ in `mac-rest`. `build-macos`
+  # below sums them.
   mac-unit:
     # Every push to main, and a PR only when it asks with the label `mac` (#1751): a Mac host
-    # takes only a published commit, and nothing is published unless both parts passed on it.
+    # takes only a published commit, and nothing is published unless every part passed on it.
     # `!cancelled()`: GitHub asks a job's condition again when its run is cancelled, and lets the
     # job run on while it holds. The label holds, so the newer run of a PR waited for the older
     # one's whole Mac time (#1563).
@@ -137,13 +140,13 @@ jobs:
     # Two slots on main for each part (#1563): a push takes the second when its run's number is
     # odd. PR runs take numbers too, so this alternates by chance, not by turns. In each slot the
     # running job finishes, and a newer push replaces the waiting one, which ends `cancelled` and
-    # says nothing about its commit. So at most 4 Macs for main, and 2 for each PR with `mac`.
+    # says nothing about its commit. So at most 6 Macs for main, and 3 for each PR with `mac`.
     # Back to one slot: empty the name '-second' on the `group:` line of each part.
     concurrency:
       group: mac-unit-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'push' && (endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && '-second' || '' }}
       cancel-in-progress: false
     # Both limits are below the 51 min at which GitHub drops a job, so that a slow part ends red
-    # with a log. Before the split (6e402371) setup took 3 min, the build 22.4, these tests 16.3.
+    # with a log. In one job all unit tests came to 20 min of build and over 25 of tests (5d4b75b6).
     timeout-minutes: 50
     # No incremental results: they make each cache several times larger, the 10 GB are shared,
     # and this job comes after the merge (#1525).
@@ -156,7 +159,7 @@ jobs:
       timeout-minutes: 3
       with:
         fetch-depth: 0
-    # Restores what `mac-rest` saves, and saves nothing: both parts build the same dependencies.
+    # Restores what `mac-rest` saves, and saves nothing: all parts build the same dependencies.
     - uses: ./.github/actions/rust-cache
       with:
         of: mac-rest
@@ -166,10 +169,41 @@ jobs:
     - name: The board page
       timeout-minutes: 8
       run: scripts/build-page.sh
-    # The build and the tests took 38.7 min together there, with both compiles side by side.
+    # The tests of the modules of MAC_UNIT_FIRST, about half of the time.
     - name: Run tests
       timeout-minutes: 45
-      run: cargo test --verbose --bins
+      run: cargo test --verbose --bins -- $MAC_UNIT_FIRST
+
+  mac-unit-2:
+    # Every unit test that `mac-unit` leaves out, a new module's too: the same words, skipped.
+    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}
+    runs-on: macos-26-intel
+    concurrency:
+      group: mac-unit-2-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'push' && (endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && '-second' || '' }}
+      cancel-in-progress: false
+    # As `mac-unit`.
+    timeout-minutes: 50
+    env:
+      AGENT_FLEET_PAGE: built
+      CARGO_INCREMENTAL: "0"
+
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+      with:
+        fetch-depth: 0
+    - uses: ./.github/actions/rust-cache
+      with:
+        of: mac-rest
+      timeout-minutes: 5
+      continue-on-error: true
+    # The program embeds the page built here, never the copy kept in git (#2006).
+    - name: The board page
+      timeout-minutes: 8
+      run: scripts/build-page.sh
+    - name: Run tests
+      timeout-minutes: 45
+      run: cargo test --verbose --bins -- $(printf -- '--skip %s ' $MAC_UNIT_FIRST)
 
   mac-rest:
     if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}
@@ -245,18 +279,18 @@ jobs:
   # and on main when a part was thrown out of its slot and none failed, which says nothing about
   # the commit (`release` and `publish` want success).
   build-macos:
-    needs: [mac-unit, mac-rest]
+    needs: [mac-unit, mac-unit-2, mac-rest]
     if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) && !(github.event_name == 'push' && contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'failure')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-    - name: Both Mac parts succeeded
+    - name: Every Mac part succeeded
       timeout-minutes: 1
       env:
         RESULTS: ${{ join(needs.*.result, ' ') }}
       run: |
         echo "$RESULTS"
-        [ "$RESULTS" = "success success" ]
+        [ "$RESULTS" = "success success success" ]
 
   # The web tests on three machines (#1563). `web/test/shards.ts` says which files each takes. They
   # need no Rust: they run the committed page. The one that needs the hub is in `host-install`.

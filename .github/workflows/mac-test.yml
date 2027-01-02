@@ -2,7 +2,8 @@ name: Mac tests
 
 # The Mac tests of a commit that `main`'s run did not get through (#2003): a release runs them
 # before it publishes, in no group a newer push could throw it out of. It runs in one job what
-# rust.yml's `mac-unit` and `mac-rest` run in two; tests/release_workflow.rs compares them.
+# rust.yml's `mac-unit`, `mac-unit-2` and `mac-rest` run in three; tests/release_workflow.rs
+# compares them.
 on:
   workflow_call:
     outputs:

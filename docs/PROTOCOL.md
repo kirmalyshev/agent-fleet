@@ -6258,7 +6258,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    was asked for once more; and one to the same agent when the longest wait is under half of that. For labels that are
    not GitHub's, with no job at work on such a machine, it says that the machine may be off. `ci-waits.json` has the
    ones that go on. While either file cannot be read, nothing is said of its kind.
-   The job `build-macos` only sums `mac-unit` and `mac-rest`, on Linux (#2916): it counts as a Mac job here and in
+   The job `build-macos` only sums `mac-unit`, `mac-unit-2` and `mac-rest`, on Linux (#2916): it counts as a Mac job here and in
    a mend, and where a part is lost and none failed for itself it is lost with them and not counted.
    A failed job, by name, stands until the job of that
    name passes in a newer push run, which may still be going; cancelled, skipped or still running
