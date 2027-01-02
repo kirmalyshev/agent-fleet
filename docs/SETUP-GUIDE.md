@@ -145,8 +145,9 @@ For you, not to read out: answer their questions about it from these rules.
   with the files git ignores, such as `.env`. The branch stays. To keep one:
   `git -C <its folder> worktree lock .`
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
-  as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
-  not keep your own work there.
+  as a patch first; the files git ignores are not. With commits that are not pushed it stays, and so it
+  does with a new or changed env file or key that git does not ignore. So do not keep your own work
+  there.
 - The fleet's own copies of a git index, `agent-fleet-index-*` in the temporary folder, which a host
   that was stopped in the middle of a look left there: when a host starts, those over an hour old.
 - Programs left running in the background, such as a preview server whose terminal was closed, in a
