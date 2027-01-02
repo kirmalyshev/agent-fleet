@@ -192,6 +192,10 @@ struct Proving {
     session: Option<crate::first_turn::Watch>,
     /// The brief's text: never quoted back from the screen.
     brief: String,
+    /// The profile's config still asked about the folder when the start was left open. Judged
+    /// then, so a failure names the trust also where the person gave it meanwhile, and the
+    /// coordinator hears that the start can be made (#3346).
+    asked: bool,
 }
 
 /// One start left open, kept by the process that made it. After a restart of the host it is
@@ -616,6 +620,25 @@ async fn fetch(checkout: &Path, args: &[&str], left: &mut Duration) -> Result<()
     Ok(())
 }
 
+/// The checkout of `r`'s repository here and the command to type, where the config of `r`'s
+/// profile still asks about that folder (#3346). A file that does not load says nothing.
+fn trust_missing(host: &Host, r: &SpawnRequested) -> Option<(PathBuf, String)> {
+    let checkout = host.cfg.checkouts_now().ok()?.remove(&r.repo)?;
+    let (cfg, _) = load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+    let command = crate::lean::trust_asked(cfg.profiles.get(&r.profile)?, &checkout)?;
+    Some((checkout, command))
+}
+
+/// What a start that failed to show a turn or its input box also says where the profile's config
+/// still asks about the folder: claude's first screens come ahead of that question, and no check
+/// of the screen knows them (#3346).
+fn trust_unasked(prof: &Profile, checkout: &Path) -> String {
+    match crate::lean::trust_asked(prof, checkout) {
+        Some(_) => format!("{CLAUDE_TRUST_CAUSE}. "),
+        None => String::new(),
+    }
+}
+
 /// The whole request: worktree or workspace, ready, env scrub, agent start, brief. `made`
 /// accumulates what was created so the caller can hand it back on failure.
 async fn run_spawn(
@@ -738,7 +761,7 @@ async fn run_spawn(
         && claude_trusts_tree(c, &checkout, &tree) == Some(false)
     {
         bail!(
-            "{CLAUDE_WOULD_ASK} {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder; nothing retries this: spawn again once it is trusted",
+            "{CLAUDE_WOULD_ASK} {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder; nothing retries this: once it is trusted, the coordinator is told to spawn again",
             r.repo,
             host.cfg.host,
             crate::lean::trust_command(&checkout, c, h, &prof.unset_env)
@@ -1459,12 +1482,19 @@ async fn run_spawn(
                 since: started,
                 session,
                 brief,
+                asked: crate::lean::trust_asked(&prof, &checkout).is_some(),
             });
         }
-        Ok(Brief::NeverTook) => bail!("the agent never took the brief; the screen:\n{screen}"),
+        Ok(Brief::NeverTook) => bail!(
+            "{}the agent never took the brief; the screen:\n{screen}",
+            trust_unasked(&prof, &checkout)
+        ),
         Ok(Brief::RunFailed { why }) => bail!("the agent's first run failed: {why}"),
         Ok(_) => bail!("the brief is undelivered; the screen:\n{screen}"),
-        Err(e) => bail!("{e:#}; the screen:\n{screen}"),
+        Err(e) => bail!(
+            "{}{e:#}; the screen:\n{screen}",
+            trust_unasked(&prof, &checkout)
+        ),
     }
     Ok(Done {
         pane: made.pane.clone().unwrap_or_default(),
@@ -2416,7 +2446,10 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
         Ok(p) => p,
         Err(missing) => {
             if over {
-                let why = unproven(missing);
+                let mut why = unproven(missing);
+                if start.is_some() && trust_missing(host, r).is_some() {
+                    why = format!("{CLAUDE_TRUST_CAUSE}. {why}");
+                }
                 eprintln!("agent-fleet host: spawn {id}: {why}");
                 reject(host, id, sp, &why, state).await;
             }
@@ -2815,19 +2848,25 @@ const OPEN_LOOK_CAP: Duration = Duration::from_secs(10);
 
 async fn end_open(host: &Host, id: &str, o: OpenStart, end: pane::LeftOpen, state: &State) {
     use pane::LeftOpen;
+    let trust = match o.proving.asked {
+        true => format!("{CLAUDE_TRUST_CAUSE}. "),
+        false => String::new(),
+    };
     let why = match end {
         LeftOpen::Taken => return answer_up(host, id, &o.sp, &o.done, &o.made, state).await,
-        LeftOpen::Ended(None) => format!("{NO_TURN_SEEN}. {LOOK}"),
+        LeftOpen::Ended(None) => format!("{trust}{NO_TURN_SEEN}. {LOOK}"),
         LeftOpen::Ended(Some(cause)) => format!("{cause}. {LOOK}"),
         LeftOpen::GivenUp => format!(
-            "no turn of it was seen in {} minutes and its pane was closed. {LOOK}",
+            "{trust}no turn of it was seen in {} minutes and its pane was closed. {LOOK}",
             pane::GIVE_UP_AFTER.num_minutes()
         ),
         // Nothing is closed or undone for a pane nobody could look at.
         LeftOpen::Unseen => {
-            let why = "no turn of it was seen and its pane could not be looked at, so nothing was \
-                       closed. Look at the pane, and close it, before you give the task out again.";
-            return reject(host, id, &o.sp, why, state).await;
+            let why = format!(
+                "{trust}no turn of it was seen and its pane could not be looked at, so nothing \
+                 was closed. Look at the pane, and close it, before you give the task out again."
+            );
+            return reject(host, id, &o.sp, &why, state).await;
         }
         LeftOpen::Quiet | LeftOpen::Said => return,
     };
@@ -2840,19 +2879,45 @@ async fn end_open(host: &Host, id: &str, o: OpenStart, end: pane::LeftOpen, stat
 
 async fn say_not_known(host: &Host, id: &str, o: &OpenStart) {
     let r = &o.sp.request;
+    let trust = trust_missing(host, r);
     let to = match (is_agent_id(&o.sp.by), &r.lead) {
-        (true, _) => o.sp.by.clone(),
-        (false, Some(lead)) => lead.clone(),
-        (false, None) => return,
+        (true, _) => Some(o.sp.by.clone()),
+        (false, lead) => lead.clone(),
     };
+    // A person is needed: then somebody hears it in any case.
+    let to = to.or_else(|| {
+        let root = || Some(host.view().ok()?.state.coordinator()?.to_string());
+        trust.as_ref().and_then(|_| root())
+    });
+    let Some(to) = to else { return };
     let by = (o.proving.since + pane::GIVE_UP_AFTER).format("%H:%MZ");
-    let text = format!(
-        "not known yet whether {} began: no turn of it has been seen. Its pane stays open. Do \
-         not start this task again, under this name or another, until the answer comes: by {by} \
-         at the latest.",
-        r.agent
+    let wait = format!(
+        "Do not start this task again, under this name or another, until the answer comes: by {by} \
+         at the latest."
     );
-    if !host.tell_ref(to, "INFO", id, text).await {
+    // `BLOCKED` rings; an `INFO` of a host is kept off the doorbell (`Msg::silent`).
+    let (kind, text) = match trust {
+        Some((checkout, command)) => {
+            let missing = crate::lean::trust_sentence(&r.repo, &checkout, &command);
+            let text = format!(
+                "not known yet whether {} began: most likely it stands at Claude Code's first \
+                 screens and \
+                 its pane stays open. {missing} Only the person can do that: pass it on to them \
+                 and wait for the start's answer. {wait}",
+                r.agent
+            );
+            ("BLOCKED", text)
+        }
+        None => {
+            let text = format!(
+                "not known yet whether {} began: no turn of it has been seen. Its pane stays \
+                 open. {wait}",
+                r.agent
+            );
+            ("INFO", text)
+        }
+    };
+    if !host.tell_ref(to, kind, id, text).await {
         eprintln!("agent-fleet host: spawn {id}: nobody was told that its start is not known");
     }
 }
@@ -4651,6 +4716,22 @@ prefix = "s-"
 [[rules]]
 profile = "devin"
 "#;
+
+    /// #3346: a start that showed no turn names the trust too, where the config still asks.
+    #[test]
+    fn a_failed_start_names_the_trust_only_where_claude_would_still_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let prof = |kind: &str| -> Profile {
+            toml::from_str(&format!(
+                "kind = \"{kind}\"\nenv = {{ CLAUDE_CONFIG_DIR = \"{}\" }}",
+                dir.path().join("none").display()
+            ))
+            .unwrap()
+        };
+        let said = trust_unasked(&prof("claude"), dir.path());
+        assert!(said.starts_with(CLAUDE_TRUST_CAUSE), "{said}");
+        assert_eq!(trust_unasked(&prof("codex"), dir.path()), "");
+    }
 
     pub(crate) fn fleet_toml(dir: &Path) {
         let d = dir.join(".agent-fleet");
@@ -7942,7 +8023,7 @@ profile = "devin"
     #[tokio::test]
     async fn a_spawn_stops_at_claudes_renderer_offer_without_a_key() {
         let offer = "  Try the new fullscreen renderer?\n\n  ❯ 1. Yes, try it\n    2. Not now\n\n  enter to confirm · esc to cancel\n";
-        let (calls, r) = program_spawn(
+        let (calls, r) = trusted_spawn(
             "claude",
             &[
                 ("agent.wait", vec![err("timeout")]),
@@ -7968,7 +8049,7 @@ profile = "devin"
     async fn claude_gets_no_key_until_its_input_box_shows() {
         let _typed = crate::program::start::TypedOnly::here();
         let login = "  Select login method:\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account\n";
-        let (calls, r) = program_spawn("claude", &[("pane.read", vec![pane_read(login)])]).await;
+        let (calls, r) = trusted_spawn("claude", &[("pane.read", vec![pane_read(login)])]).await;
         let e = r.error.unwrap();
         assert!(e.starts_with("claude never showed its input prompt"), "{e}");
         assert!(
@@ -8437,12 +8518,63 @@ profile = "devin"
         (calls, result(&host).unwrap())
     }
 
+    /// Which config folder a claude profile of a test reads. `Home` is the test home, where no
+    /// `.claude.json` lies: claude would ask about the folder there.
+    enum ClaudeConfig<'a> {
+        Home,
+        Trusted,
+        At(&'a Path),
+    }
+
+    /// `program_spawn` with a made-up config that trusts the checkout.
+    async fn trusted_spawn(
+        kind: &str,
+        script: &[(&str, Vec<Value>)],
+    ) -> (Vec<(String, Value)>, SpawnResult) {
+        let (_dir, host, stub, r) = program_setup_with(kind, script, ClaudeConfig::Trusted).await;
+        let open = &mut Default::default();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            open,
+        )
+        .await;
+        let calls = stub.calls.lock().unwrap().clone();
+        (calls, result(&host).unwrap())
+    }
+
     async fn program_setup(
         kind: &str,
         script: &[(&str, Vec<Value>)],
     ) -> (tempfile::TempDir, Arc<Host>, Arc<Stub>, SpawnRequested) {
+        program_setup_with(kind, script, ClaudeConfig::Home).await
+    }
+
+    async fn program_setup_with(
+        kind: &str,
+        script: &[(&str, Vec<Value>)],
+        config: ClaudeConfig<'_>,
+    ) -> (tempfile::TempDir, Arc<Host>, Arc<Stub>, SpawnRequested) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
+        let config = match config {
+            ClaudeConfig::Home => None,
+            ClaudeConfig::At(folder) => Some(folder.to_path_buf()),
+            ClaudeConfig::Trusted => {
+                let folder = dir.path().join("claude-config");
+                std::fs::create_dir_all(&folder).unwrap();
+                let key = co.to_string_lossy().into_owned();
+                let said = json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+                std::fs::write(folder.join(".claude.json"), said.to_string()).unwrap();
+                Some(folder)
+            }
+        };
+        let env = config.map_or_else(String::new, |folder| {
+            format!("env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n", folder.display())
+        });
         // agy's spawn asks its version: this stand-in answers, never the machine's program.
         if kind == "agy" {
             let bin = crate::tmpdir::base().unwrap().join("bin");
@@ -8463,7 +8595,9 @@ profile = "devin"
         };
         std::fs::write(
             &toml_path,
-            format!("{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\n{browser}"),
+            format!(
+                "{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\n{browser}{env}"
+            ),
         )
         .unwrap();
         let wt = co.join("wt");
@@ -8554,8 +8688,12 @@ profile = "devin"
     /// A start of `kind` that showed no turn: `done` and `idle` are also what a program shows
     /// that never started one.
     async fn left_open(kind: &str) -> Left {
-        let (_dir, host, stub, r) =
-            program_setup(kind, &[("agent.wait", vec![err("timeout")])]).await;
+        left_open_with(kind, ClaudeConfig::Home).await
+    }
+
+    async fn left_open_with(kind: &str, config: ClaudeConfig<'_>) -> Left {
+        let script = [("agent.wait", vec![err("timeout")])];
+        let (_dir, host, stub, r) = program_setup_with(kind, &script, config).await;
         let sp = spawn_of(r);
         let mut state = State::default();
         state.spawns.insert("req1".into(), sp.clone());
@@ -8582,14 +8720,69 @@ profile = "devin"
         }
     }
 
+    fn tells_of(host: &Host, kind: &str) -> Vec<crate::event::MsgSent> {
+        let events = host.replica.lock().unwrap().all().unwrap();
+        let of = |e: Event| match e.body {
+            Body::Known(Known::MsgSent(m)) if m.kind == kind && m.reference == "req1" => Some(m),
+            _ => None,
+        };
+        events.into_iter().filter_map(of).collect()
+    }
+
+    /// #3346: a start at claude's first screens needs a person: its word rings, says the
+    /// command and who runs it, once; and its end names the trust, also where it was given
+    /// meanwhile.
+    #[tokio::test]
+    async fn an_open_start_that_needs_the_trust_says_so_once_and_at_its_end() {
+        let config = tempfile::tempdir().unwrap();
+        let folder = config.path().join("claude");
+        let mut left = left_open_with("claude", ClaudeConfig::At(&folder)).await;
+        left.look(pane::SAY_AFTER).await;
+        left.look(pane::SAY_AFTER).await;
+        let got = tells_of(&left.host, "BLOCKED");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(tells_of(&left.host, "INFO").is_empty());
+        assert_eq!(got[0].to, "agent:h/s/me");
+        for part in [
+            "not known yet whether",
+            "does not trust",
+            "CLAUDE_CONFIG_DIR=",
+            "Only the person can do that",
+            "Do not start this task again",
+        ] {
+            assert!(got[0].text.contains(part), "{part}: {}", got[0].text);
+        }
+
+        let co = left._dir.path().join("co").to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {co: {"hasTrustDialogAccepted": true}}});
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(".claude.json"), said.to_string()).unwrap();
+        left.look(pane::GIVE_UP_AFTER).await;
+        let error = result(&left.host).unwrap().error.unwrap();
+        assert!(error.starts_with(CLAUDE_TRUST_CAUSE), "{error}");
+    }
+
+    /// Where the trust is not in question, the word stays an `INFO` and the end names none.
+    #[tokio::test]
+    async fn an_open_start_of_a_program_with_no_trust_to_give_stays_as_it_was() {
+        let mut left = left_open("codex").await;
+        left.look(pane::SAY_AFTER).await;
+        assert_eq!(tells_of(&left.host, "INFO").len(), 1);
+        assert!(tells_of(&left.host, "BLOCKED").is_empty());
+        left.look(pane::GIVE_UP_AFTER).await;
+        let error = result(&left.host).unwrap().error.unwrap();
+        assert!(!error.contains(CLAUDE_TRUST_CAUSE), "{error}");
+    }
+
     #[tokio::test]
     async fn an_open_start_is_said_once_and_given_up_at_the_end() {
-        let mut left = left_open("claude").await;
+        let mut left = left_open_with("claude", ClaudeConfig::Trusted).await;
         left.look(chrono::Duration::seconds(30)).await;
         assert_eq!(left.said(), 0);
         left.look(pane::SAY_AFTER).await;
         left.look(pane::SAY_AFTER).await;
         assert_eq!(left.said(), 1);
+        assert_eq!(tells_of(&left.host, "INFO").len(), 1);
         assert!(result(&left.host).is_none());
         left.look(pane::GIVE_UP_AFTER).await;
         let error = result(&left.host).unwrap().error.unwrap();
@@ -8683,6 +8876,7 @@ profile = "devin"
                     since: Utc::now(),
                     session: None,
                     brief: String::new(),
+                    asked: false,
                 },
             };
             seen.open.insert(id, start);

@@ -3846,6 +3846,47 @@ mod tests {
         assert_eq!(SAW_WORKING, Duration::from_secs(20));
     }
 
+    /// #3346: what a host says of a refused or an unproven start reaches a coordinator at rest:
+    /// `BLOCKED` rings at once, `UNBLOCKED` in the digest.
+    #[tokio::test]
+    async fn a_hosts_word_about_a_start_rings_a_lead_at_rest() {
+        for kind in ["BLOCKED", "UNBLOCKED"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("config");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(config.join("fleet.toml"), "[tells]\ndigest_sec = 1\n").unwrap();
+            let (host, fake, _) =
+                fake_host_cfg(dir.path(), "idle", "claude", ("> ", true), Some(config)).await;
+            append(&host, &coordinator_role("agent:h/s/a").into_event());
+            let mut news = tell(kind);
+            news.actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let mut news = news.into_event();
+            // Sent before the window: the first pass finds it over.
+            let at = chrono::Utc::now() - chrono::Duration::seconds(5);
+            news.ts = at;
+            append(&host, &news);
+            // A lone tell rings as itself, so a second one makes the digest.
+            append(&host, &relay_to_coordinator("INFO", "went too", at));
+            tokio::spawn(host.clone().delivery_loop());
+            host.wake.notify_one();
+            let rings = if kind == "BLOCKED" {
+                kind
+            } else {
+                "TELL-DIGEST"
+            };
+            let rung = || {
+                let prompts = fake.prompts.lock().unwrap();
+                prompts.iter().any(|p| p.contains(rings))
+            };
+            assert!(until(rung).await, "{kind}: the coordinator was not rung");
+            let held = digests(&host).iter().any(|d| d.closes.contains(&news.id));
+            assert_eq!(held, kind == "UNBLOCKED", "{kind}: {:?}", digests(&host));
+        }
+    }
+
     #[tokio::test]
     async fn a_busy_agent_is_not_rung() {
         let dir = tempfile::tempdir().unwrap();

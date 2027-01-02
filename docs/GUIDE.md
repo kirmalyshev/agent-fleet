@@ -397,6 +397,8 @@ still serves it; run it as the coordinator so its identity may end every one of 
 Where Claude Code does not trust the checkout for any claude profile of the fleet, `repo add`
 says so with the command to type; no claude agent starts there until you answer its question
 yourself. A chat's `hand-in` and `follow` say the same of the profile its task would start with.
+Where a start was refused for it, that machine's host tells the coordinator once the folder is
+trusted, so that it can start the work again.
 
 `agent-fleet host --repo owner/repo=<checkout>` flags still work and merge with this list.
 `spawn` and `handoff` route by the target repository's fleet.toml, the file the host reads: its

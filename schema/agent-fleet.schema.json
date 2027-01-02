@@ -16551,6 +16551,10 @@
               "description": "The request's `ts`.",
               "format": "date-time",
               "type": "string"
+            },
+            "trust_told": {
+              "description": "The coordinator was told that the folder this spawn was refused for is trusted now\n(#3346). On the record, as the tell itself can leave the state first.",
+              "type": "boolean"
             }
           },
           "required": [
