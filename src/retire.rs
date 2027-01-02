@@ -15097,6 +15097,31 @@ profile = "p"
         );
         sh(&f.wt, &["commit", "-qm", "sub"]);
     }
+    /// #2567: a submodule that only moved to another pushed commit is in the patch as its pointer.
+    #[tokio::test]
+    async fn a_moved_submodule_goes_into_the_patch_as_its_pointer() {
+        let f = fx();
+        with_submodule(&f);
+        let up = f.co.parent().unwrap().join("up");
+        sh(&up, &["commit", "-q", "--allow-empty", "-m", "next"]);
+        let sub = f.wt.join("s");
+        sh(&sub, &["fetch", "-q"]);
+        sh(&sub, &["checkout", "-q", "origin/main"]);
+        let head = git(&sub, &["rev-parse", "HEAD"]).unwrap();
+        f.dirty();
+        let (got, _) = guarded(&f.plan(), f.wt(), Some(Decide::Save), WAIT)
+            .await
+            .unwrap();
+        let Outcome::Stashed(saved) = got else {
+            panic!("{got:?}");
+        };
+        let patch = std::fs::read_to_string(saved.file).unwrap();
+        assert!(
+            patch.contains(&format!("+Subproject commit {head}")),
+            "{patch}"
+        );
+    }
+
     /// A second clone of `f.co` (its `origin`) beside it, as a gate host's own clone is.
     fn second_clone(f: &Fx) -> PathBuf {
         let root = f.co.parent().unwrap();
