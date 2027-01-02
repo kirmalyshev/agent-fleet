@@ -3041,6 +3041,10 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   config still asks is said as `BLOCKED` with the command, not as `INFO`, and its failure names
   the trust. The fleet starts nothing by itself and never answers the question. A reviewer refused up
   front (no spawn yet) still ends when its host's health stops listing the repository.
+  A refused spawn whose own task ended (done, failed or cancelled) after the start was asked for
+  holds nothing and is told of to nobody; a task the state does not know has not ended (#3359). An
+  answered or withdrawn `claude-trust` card covers the repositories it was raised for: one whose
+  first hold began after it was raised has a card of its own once that one is closed.
 - **Too wide to converge** (`NOTE`, `ref`: `<owner/repo>#<pr>`; #454, #1326). A PR on its 4th review
   round or later whose CHANGES has stood for `escalate_min`: the implementer's host tells its lead,
   who splits the PR or respawns the implementer. With no lead of the worker up and able to read, a
@@ -3752,7 +3756,7 @@ Nor is one that ended while the server lived: `mux-up.json` keeps the log's sess
 in the log or it is up anew, so a hub that was away does not bring it back. When another server answers, it makes the list of those to come back, `<data dir>/return.json`, one state per agent
 (wanted, starting, held, unlisted, back, left, given up; one table of moves, each naming its attempt), and
 90 s later its log says in one block who of them would come back, in which order (coordinator, leads,
-those with open work, the rest), how (runs already, same pane, new pane) or why not. Whether one
+implementation leads, those with open work they can go on with, those whose work all waits on a question or a blocker, the rest), how (runs already, same pane, new pane) or why not. Whether one
 runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
 shell is marked: a person may have ended it. Blockers are named by id in the log; their text stays in
 the file. Whether a session also runs outside its pane is not
@@ -3769,9 +3773,13 @@ listing of that server does not name it. One merely not named yet stays `unliste
 (`LOST_KEPT`) and not known to have ended is not brought back: it is said and held.
 
 With `[comeback] start = true` in the machine's fleet.toml (off without it) the host also starts
-them, after the list is logged: one per look, in the list's order, and the next one only after
-the machine's load and memory have had their gap and hold room (the `[heavy]` rule; what it waits
-for is in the host log and `doctor`). A `[heavy]` section without a load ceiling
+them, after the list is logged: one per look, in the list's order, and the next one only while the
+machine has room (the `[heavy]` rule; what it waits for is in the host log and `doctor`). A look comes
+every 10 s, and the next start 3 s after the last one ended at the earliest. It waits 60 s with less than half of the
+memory available, and 20 s while one of the last two starts, or any of the last minute, came to nothing or an agent this return
+started stands stopped on its account or a limit; the log says why each time that begins. Each start of the last minute
+counts as a load of 1 and 1 GiB, as the machine does not show it yet. `return.json` keeps the starts (`starts`) and
+the reason for going slowly (`braked`), so a host that restarts goes on with both. A `[heavy]` section without a load ceiling
 (`max_load_per_core` 0, the default) sets the return none. Before a start, and again right before each time its line is typed,
 it searches every process of this user for the session's id and the agent's own
 `fleet-settings.json` path, each as a word of its own or after `=`, and for the program its last
@@ -3793,6 +3801,8 @@ refuses is said once and not sent again), and one `BACK` if it has a task it can
 go on with, whatever unread tells it has; the others stand quietly. A `BACK` is a tell of the host
 that rings at once, unlike its `INFO`, and only once (#2548). Of each agent not brought back one that is up hears, with why
 and once: its lead, else the coordinator, in one message a pass; one that is itself held or given up does not count as up.
+Of one that is held it hears 4 minutes after the list, of a coordinator or a wait for room after 15; the card, too, names a held one only after 15.
+Where a process that may be its session holds it, it hears too that the host starts the agent by itself once that has ended, as nobody hears that it is back. Who heard that it is held hears once more if its start is then given up.
 Where nobody is, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and makes it anew when
 one more agent belongs on it. A coordinator that is not back while its program is there, at a dialog say, goes on that card
 whoever is up, and no lead is told; one that is gone has the card `comeback:coordinator@<host>`, and no coordinator

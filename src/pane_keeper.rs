@@ -1555,20 +1555,28 @@ mod tests {
     #[tokio::test]
     async fn what_was_held_asks_for_a_pane_without_a_question() {
         let (look, free) = (Some(Duration::ZERO), Some(TIMES.free));
+        // Every press is far from every limit, so a pause of the machine changes no answer.
+        let times = Times {
+            holds: Duration::from_secs(3_600),
+            long: Duration::from_secs(30),
+            proof: Duration::from_secs(3_600),
+            slept: Duration::from_secs(3_600),
+            ..TIMES
+        };
         // Live, kept for a moment, kept for long, and what came in behind that.
-        let mut rig1 = rig(&[]);
+        let mut rig1 = rig_with(&[], times);
         rig1.say(1, "\r").await;
         assert_eq!(rig1.next().await, "typed 1");
         rig1.pressed(2, "\r", rig1.pane.now(), true).await;
         assert_eq!(rig1.next().await, "typed 2");
-        let old = rig1.pane.now() - 200;
+        let old = rig1.pane.now() - 90_000;
         rig1.pressed(3, "\r", old, true).await;
         rig1.pressed(4, "\r", old, true).await;
         while rig1.next().await != "typed 4" {}
         assert_eq!(*rig1.pane.free.lock().unwrap(), [None, look, free, look]);
 
         // The answer to a question known at the press, and one that came up later.
-        let mut rig2 = rig(&[]);
+        let mut rig2 = rig_with(&[], times);
         rig2.say(1, "\r").await;
         assert_eq!(rig2.next().await, "typed 1");
         let now = rig2.pane.now();

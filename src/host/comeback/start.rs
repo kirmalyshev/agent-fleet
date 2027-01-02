@@ -4,14 +4,14 @@
 //! never made again. The verdict, the order and the list are the
 //! parent's; nothing here closes a pane that has a program in it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 
-use super::{LIST, List, load, rank, save};
+use super::{LIST, List, can_go_on, load, rank, save};
 use crate::comeback::{Verdict, Way};
 use crate::context_snapshot::SessionSeen;
 use crate::event::{
@@ -23,9 +23,9 @@ use crate::host::restart::right::Outcome;
 use crate::host::{Host, PublishOutcome};
 use crate::mux::herdr_call;
 use crate::platform::Proc;
-use crate::returns::{Entry, STARTING_AT_MOST, State as Return};
+use crate::returns::{Entry, Holds, STARTING_AT_MOST, State as Return};
 use crate::starts::{Read, Record, Source};
-use crate::state::{AskState, State};
+use crate::state::{AskState, EpisodeCause, State};
 
 /// How long a start that typed nothing waits for its next try.
 const AGAIN_AFTER: TimeDelta = TimeDelta::minutes(5);
@@ -34,8 +34,35 @@ const AGAIN_AFTER: TimeDelta = TimeDelta::minutes(5);
 /// another is up. Then it starts: a fleet with none is the worse case.
 const ROOT_UNKNOWN_FOR: TimeDelta = TimeDelta::minutes(10);
 
-/// How long the return waits for room, or an agent stays held, before somebody is told.
+/// How long the return waits for room, or an agent stays held, before the person is told, and
+/// before anybody is told of a coordinator.
 const TELL_AFTER: TimeDelta = TimeDelta::minutes(15);
+
+/// How long after the list one that is up hears of an agent that is held. The pass that tells
+/// comes every 5 minutes, so it is under 10 in all.
+const HELD_TELL_AFTER: TimeDelta = TimeDelta::minutes(4);
+
+/// The least between the end of one start and the next while nothing speaks for going slowly: the
+/// host looks every 10 s, so one start every 10 s. The queue's own gaps stay as they are.
+const START_GAP: TimeDelta = TimeDelta::seconds(3);
+
+/// How long an agent just started has not shown in the machine's load and memory, and what it
+/// counts for until then. Guesses: idle Claude programs hold about a quarter of that memory, and
+/// the load of one that begins a turn was not measured.
+const FRESH_FOR: TimeDelta = TimeDelta::seconds(60);
+const START_LOAD: f64 = 1.0;
+const START_BYTES: u64 = 1 << 30;
+
+/// How many of the last starts the list keeps: more than fit in `FRESH_FOR`.
+const STARTS_KEPT: usize = 20;
+
+/// One start: whose, and when it began.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Started {
+    pub(super) agent: String,
+    pub(super) at: DateTime<Utc>,
+}
 
 /// What the return waits for, since when: in the list, for the log and `doctor`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -55,6 +82,13 @@ fn names(args: &str, mark: &str) -> bool {
         edge(args[..i].chars().next_back()) && edge(after)
     })
 }
+
+/// Behind the process that holds an agent. Nobody hears that the agent is back, so who hears that
+/// it is held must know to wait. Other holds need a person, and say what to do instead.
+const ENDS_BY_ITSELF: &str = "look at it, do not end it for this. The host looks again by itself, \
+     and starts the agent once that process has ended, usually within about 6 minutes, later while \
+     there is no room: do not start it anew or hand its task on before, unless you see that the \
+     process will not end";
 
 /// Why `record`'s session may run somewhere, by every process there is. A hit only holds: it
 /// never proves, as an editor or a search may name the session too.
@@ -81,9 +115,11 @@ fn outside(
                 .as_deref()
                 .is_some_and(|args| marks.iter().flatten().any(|m| names(args, m)))
     });
-    if let Some((pid, _)) = named {
+    if let Some((pid, p)) = named {
         return Some(format!(
-            "process {pid} names its session or its settings file, so it may run already"
+            "process {pid} ({}) names its session or its settings file, so it may run already: \
+             {ENDS_BY_ITSELF}",
+            p.name
         ));
     }
     let seen = seen?;
@@ -94,9 +130,31 @@ fn outside(
         .is_none_or(|at| at <= seen.read_at)
         .then(|| {
             format!(
-                "the program its status line named (process {}) still runs",
-                seen.program
+                "the program its status line named, process {} ({}), still runs: {ENDS_BY_ITSELF}",
+                seen.program, program.name
             )
+        })
+}
+
+/// Whether `agent` stopped on its account or a limit at `since` or after, and that still stands.
+fn stopped_since(state: &State, agent: &str, since: DateTime<Utc>) -> bool {
+    let Some(stop) = state.episodes.get(agent) else {
+        return false;
+    };
+    let worked = state.agents.get(agent).and_then(|a| a.worked);
+    let said = stop.program.as_ref().map(|p| (p.cause, p.since));
+    [Some((stop.cause, stop.since)), said]
+        .into_iter()
+        .flatten()
+        .any(|(cause, at)| {
+            let stands = match cause {
+                EpisodeCause::Account => true,
+                EpisodeCause::Quota { until } | EpisodeCause::RateLimit { until } => {
+                    until.is_none_or(|t| t > Utc::now())
+                }
+                _ => false,
+            };
+            stands && at >= since && worked.is_none_or(|w| at >= w)
         })
 }
 
@@ -253,12 +311,25 @@ impl Host {
                 e.state == Return::Wanted && !e.typed && e.not_before.is_none_or(|t| t <= now)
             })
             .collect();
-        due.sort_by_key(|(a, e)| (rank(&state, a, &e.holds.tasks), *a));
+        due.sort_by_cached_key(|(a, e)| {
+            let mut holds = e.holds.clone();
+            self.unresolved(&mut holds);
+            (rank(&state, a, &holds), *a)
+        });
         if due.is_empty() {
             self.comeback_list(|l| l.waiting = None);
             return;
         }
-        if let Err(why) = crate::heavy::room(&self.heavy_rule(), measure) {
+        // Those just started count, as the machine does not show them yet. The next one does not:
+        // on a small machine it alone would be over the line for ever.
+        let fresh = list.starts.iter().map(|s| now - s.at);
+        let fresh = fresh.filter(|t| (TimeDelta::zero()..FRESH_FOR).contains(t));
+        let fresh = u32::try_from(fresh.count()).unwrap_or(u32::MAX);
+        let counted = measure.plus(fresh, START_LOAD, START_BYTES);
+        if let Err(mut why) = crate::heavy::room(&self.heavy_rule(), &counted) {
+            if fresh > 0 {
+                why.push_str(&format!(", {fresh} just started counted in"));
+            }
             let since = list.waiting.as_ref().map_or(now, |w| w.since);
             if list.waiting.is_none() {
                 eprintln!("agent-fleet host: the return waits for {why}; nothing is started");
@@ -269,8 +340,20 @@ impl Host {
         if list.waiting.is_some() {
             self.comeback_list(|l| l.waiting = None);
         }
-        let settle = TimeDelta::seconds(crate::heavy::settle_secs(measure));
-        if list.last_start.is_some_and(|t| now - t < settle) {
+        let too_soon = |gap| list.last_start.is_some_and(|t| now - t < gap);
+        if too_soon(START_GAP) {
+            return;
+        }
+        let brake = self.comeback_brake(&state, &list, now).await;
+        if brake != list.braked {
+            if let (Some(why), None) = (&brake, &list.braked) {
+                eprintln!("agent-fleet host: the return goes on slowly: {why}");
+            }
+            self.comeback_list(|l| l.braked.clone_from(&brake));
+        }
+        // By the machine as it reads: with the fresh ones in it the gap could be longer than it was.
+        let quick = brake.is_none() && measure.roomy();
+        if !quick && too_soon(TimeDelta::seconds(crate::heavy::settle_secs(measure))) {
             return;
         }
         for (agent, e) in due {
@@ -279,6 +362,47 @@ impl Host {
                 return;
             }
         }
+    }
+
+    /// Why the next start is not to come quickly: one of the last two, or of those in `FRESH_FOR`,
+    /// came to nothing, or one this return started stands stopped on its account or a limit. What
+    /// is broken for one, a sign-in say, is broken for all, and each gets only one start.
+    async fn comeback_brake(
+        &self,
+        state: &State,
+        list: &List,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        // One that typed nothing says nothing of the programs, and hides no other.
+        let typed = list.starts.iter().rev().filter_map(|s| {
+            let e = list.agents.get(&s.agent)?;
+            e.typed.then_some((s, e))
+        });
+        // A program may end only some time after it came up, with others started since.
+        let looked_at = typed
+            .enumerate()
+            .filter(|(i, (s, _))| *i < 2 || now - s.at < FRESH_FOR);
+        for (_, (s, e)) in looked_at {
+            match &e.state {
+                Return::GivenUp(why) => {
+                    return Some(format!("{} did not come back: {why}", s.agent));
+                }
+                Return::Left(why) => return Some(format!("{} ended again: {why}", s.agent)),
+                // No answer says nothing of the program.
+                Return::Unlisted | Return::Back
+                    if matches!(self.in_pane(&e.pane).await, Ok(None)) =>
+                {
+                    return Some(format!("the program of {} ended again", s.agent));
+                }
+                _ => {}
+            }
+        }
+        let started = list.agents.iter().filter(|(_, e)| e.typed);
+        let mut names = started.map(|(a, _)| a);
+        let stopped = names.find(|a| stopped_since(state, a, list.at))?;
+        Some(format!(
+            "{stopped} stands stopped on its account or a limit"
+        ))
     }
 
     /// Starts `agent` if, looked at anew, it should be. Whether a start was made.
@@ -354,6 +478,14 @@ impl Host {
             self.comeback_close(made).await;
             return false;
         };
+        self.comeback_list(|l| {
+            l.starts.push(Started {
+                agent: agent.to_string(),
+                at: Utc::now(),
+            });
+            let over = l.starts.len().saturating_sub(STARTS_KEPT);
+            l.starts.drain(..over);
+        });
         // Why the line is not to be typed, when it is not.
         let mut stop = None;
         let mut typed = false;
@@ -563,7 +695,9 @@ impl Host {
                 all &= self.comeback_give(agent, e.attempt, id, event).await;
             }
             if all && e.typed {
-                all = self.comeback_turn(&list, agent, &holds.tasks).await;
+                // Given back above, so the log has them.
+                holds.blockers.clear();
+                all = self.comeback_turn(&list, agent, &holds).await;
             }
             if all {
                 self.comeback_entry(agent, e.attempt, None, |e| e.gave = true);
@@ -603,38 +737,11 @@ impl Host {
     /// no question or blocker, whatever unread tells it has: one rung before may be due again
     /// only in an hour, and none says that there was a crash. A kind of its own, as a host's
     /// `INFO` never rings.
-    async fn comeback_turn(&self, list: &List, agent: &str, tasks: &[String]) -> bool {
+    async fn comeback_turn(&self, list: &List, agent: &str, holds: &Holds) -> bool {
         let Ok(state) = self.view().map(|v| v.state.clone()) else {
             return false;
         };
-        let asked = |task: &String| {
-            state.asks.values().any(|a| {
-                let open = match a {
-                    AskState::Open(a) => a,
-                    AskState::Passed(p) => &p.ask,
-                    AskState::Pending(p) => &p.ask,
-                    AskState::Answered(_) | AskState::Withdrawn(_) => return false,
-                };
-                open.task.as_ref() == Some(task)
-            })
-        };
-        let blocked = |task: &String| {
-            state
-                .blockers
-                .values()
-                .any(|b| b.task.as_ref() == Some(task))
-        };
-        let free: Vec<&str> = tasks
-            .iter()
-            .filter(|t| {
-                state
-                    .tasks
-                    .get(*t)
-                    .is_some_and(|x| !x.state().is_terminal() && x.owner() == Some(agent))
-            })
-            .filter(|t| !asked(t) && !blocked(t))
-            .map(String::as_str)
-            .collect();
+        let free = can_go_on(&state, agent, holds);
         if free.is_empty() {
             return true;
         }
@@ -661,18 +768,20 @@ impl Host {
     /// The agents the return does not bring back, into what this pass tells, and who hears of
     /// each: one that is up, or nobody and it is on the card for the person. So is a coordinator
     /// that is not back though its program is there, whoever is up: it counts as up for the card
-    /// that there is none (#3163), and what it waits for, a dialog say, is a person's.
+    /// that there is none (#3163), and what it waits for, a dialog say, is a person's. Beside that
+    /// the agents whose start was given up.
     pub(in crate::host) async fn comeback_unreturned(
         &self,
         state: &State,
         cannot: &mut BTreeMap<String, String>,
-    ) -> BTreeMap<String, Vec<String>> {
+    ) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
         let mut heard = BTreeMap::new();
+        let mut given_up = BTreeSet::new();
         let on = self.comeback_switch();
         let list = load::<List>(&self.cfg.data_dir, LIST).filter(|_| on);
         let Some(list) = list else {
             self.comeback_withdraw(state, None).await;
-            return heard;
+            return (heard, given_up);
         };
         let root =
             |a: &str| (state.roles.get(a)).is_some_and(|r| r.level == Level::RootCoordinator);
@@ -707,10 +816,15 @@ impl Host {
             let hears = hearer(agent);
             let nobody = hears.as_ref().is_some_and(Vec::is_empty);
             keep |= nobody;
+            // A hold may clear itself soon, so early only one that is up hears of it.
+            let held_for = match nobody || root(agent) {
+                true => TELL_AFTER,
+                false => HELD_TELL_AFTER,
+            };
             let why = match &e.state {
                 _ if !list.said => continue,
                 Return::GivenUp(why) => format!("{why}, in pane {}", e.pane),
-                Return::Held(why) if now - list.at >= TELL_AFTER => why.clone(),
+                Return::Held(why) if now - list.at >= held_for => why.clone(),
                 Return::Wanted => match &list.waiting {
                     Some(w) if now - w.since >= TELL_AFTER => format!("waits for {}", w.why),
                     _ => continue,
@@ -725,6 +839,9 @@ impl Host {
                 format!("not brought back after a crash: {why}"),
             );
             heard.extend(hears.map(|h| (agent.clone(), h)));
+            if matches!(e.state, Return::GivenUp(_)) {
+                given_up.insert(agent.clone());
+            }
         }
         let cause = format!("comeback:{}@{}", list.at.timestamp(), self.cfg.host);
         self.comeback_withdraw(state, keep.then_some(&*cause)).await;
@@ -732,7 +849,7 @@ impl Host {
             self.comeback_card(state, cause, list.carded, for_card)
                 .await;
         }
-        heard
+        (heard, given_up)
     }
 
     /// Takes back every open card of this host's returns but `current`: the slow pass leaves

@@ -85,7 +85,9 @@ leads answer among themselves. There you also write to the goal's lead and read 
 - **Questions and the report back in your chat.** The fleet has two more commands for that,
   `hand-in` and `follow`, and a skill that tells a chat how to use them: `agent-fleet setup
   --chat-skill` writes it for the programs on that machine. It is on trial, and the text above
-  does not use it.
+  does not use it. In T3 Code, choose the access mode and the model of a chat before your first
+  message: a new chat may start with Full access, where it runs anything without asking. To be
+  asked first, pick Supervised; what your own settings allow still runs without asking.
 - Your program is not one of the fleet's agents. [Any other program](START.md#any-other-program)
   says what it does not get.
 

@@ -1809,7 +1809,12 @@ mod tests {
         let state = f.host.view().unwrap().state.clone();
         let mut cannot = Default::default();
         f.host.comeback_unreturned(&state, &mut cannot).await;
-        assert!(cannot[UNNAMED].contains(why), "{cannot:?}");
+        assert!(cannot[UNNAMED].ends_with(why), "{cannot:?}");
+        // It does not end by itself, so nobody is told to wait for the host.
+        assert!(
+            why.contains("By hand") && !why.contains("by itself"),
+            "{why}"
+        );
         // The same asked of a start itself, as of one that runs bare.
         let got = f.host.start_recorded(&record, "w:1", || true).await;
         assert!(
@@ -2069,6 +2074,197 @@ mod tests {
         };
         f.host.comeback_step(low, chrono::Utc::now()).await;
         assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
+    }
+
+    const OTHER: &str = "agent:h/s/other";
+
+    /// `AGENT` is wanted, the last start ended `last` seconds before `now`, and those of `OTHER`
+    /// began `starts` seconds before. `other`: the state of `OTHER`, started by this return.
+    fn after_starts(
+        f: &Fx,
+        now: chrono::DateTime<chrono::Utc>,
+        last: i64,
+        starts: &[i64],
+        other: Option<Value>,
+    ) {
+        let ago = |s: i64| now - chrono::Duration::seconds(s);
+        let mut list = on_list(f);
+        list["at"] = json!(ago(600));
+        list["last_start"] = json!(ago(last));
+        let starts = starts
+            .iter()
+            .map(|s| json!({ "agent": OTHER, "at": ago(*s) }));
+        list["starts"] = starts.collect();
+        if let Some(state) = other {
+            let mut e = list["agents"][AGENT].clone();
+            e["state"] = state;
+            e["typed"] = true.into();
+            e["gave"] = true.into();
+            e["pane"] = "w:9".into();
+            list["agents"][OTHER] = e;
+        }
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_return_starts_quickly_while_there_is_room_and_no_start_fails() {
+        let gone = || Some(json!({ "name": "back" }));
+        let given_up = || Some(json!({ "name": "given_up", "why": "a dialog?" }));
+        // Free memory of 64 GiB, the last start so many seconds ago, and how it went.
+        for (free, last, other, started) in [
+            (64, 2, None, 0),
+            (64, 4, None, 1),
+            (20, 4, None, 0),
+            (20, 59, None, 0),
+            (20, 61, None, 1),
+            // Given up, or its program gone from its pane again.
+            (64, 4, given_up(), 0),
+            (64, 21, given_up(), 1),
+            (64, 4, gone(), 0),
+            (64, 21, gone(), 1),
+        ] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let now = chrono::Utc::now();
+            let braked = other.is_some();
+            after_starts(&f, now, last, &[last + 5], other);
+            let measure = || crate::heavy::Measure {
+                memory_free: Some(free << 30),
+                ..roomy()
+            };
+            f.host.comeback_step(measure, now).await;
+            let list = on_list(&f);
+            let of = format!("{free} GiB, {last} s: {list}");
+            assert_eq!(f.fake.lock().unwrap().starts.len(), started, "{of}");
+            assert_eq!(list["braked"].is_string(), braked, "{of}");
+            let noted = list["starts"].as_array().unwrap();
+            let noted = noted.iter().filter(|s| s["agent"] == AGENT).count();
+            assert_eq!(noted, started, "{of}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_that_came_to_nothing_slows_the_return_for_a_while() {
+        // How long ago it began, whether the three begun since typed their line, and the starts.
+        for (began, typed, started) in [(40, true, 0), (70, true, 1), (70, false, 0)] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let now = chrono::Utc::now();
+            after_starts(&f, now, 4, &[began], Some(json!({ "name": "back" })));
+            let mut list = on_list(&f);
+            for s in [30, 20, 10] {
+                let (agent, at) = (format!("agent:h/s/{s}"), now - chrono::Duration::seconds(s));
+                let start = json!({ "agent": agent, "at": at });
+                list["starts"].as_array_mut().unwrap().push(start);
+                let mut e = list["agents"][OTHER].clone();
+                e["typed"] = typed.into();
+                e["state"] = match typed {
+                    true => json!({ "name": "starting" }),
+                    false => json!({ "name": "held", "why": "its shell" }),
+                };
+                list["agents"][&agent] = e;
+            }
+            let file = f.host.cfg.data_dir.join("return.json");
+            std::fs::write(file, list.to_string()).unwrap();
+            f.host.comeback_step(roomy, now).await;
+            let list = on_list(&f);
+            let made = f.fake.lock().unwrap().starts.len();
+            let of = format!("begun {began} s before, typed {typed}: {list}");
+            assert_eq!(made, started, "{of}");
+            assert_eq!(list["braked"].is_string(), started == 0, "{of}");
+        }
+    }
+
+    /// Half of the memory is free as the machine reads, and not with the fresh starts counted.
+    #[tokio::test]
+    async fn the_gap_is_by_the_memory_as_it_reads() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        let now = chrono::Utc::now();
+        after_starts(&f, now, 4, &[39, 29, 19, 9], None);
+        let measure = || crate::heavy::Measure {
+            memory_free: Some(33 << 30),
+            ..roomy()
+        };
+        f.host.comeback_step(measure, now).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", on_list(&f));
+    }
+
+    #[tokio::test]
+    async fn one_started_and_stopped_on_its_account_slows_the_return() {
+        use crate::event::{AgentStuck, StuckCause};
+        let hour = chrono::Duration::hours(1);
+        for (cause, until, old, started) in [
+            (StuckCause::Account, None, false, 0),
+            (StuckCause::Quota, Some(hour), false, 0),
+            (StuckCause::RateLimit, Some(hour), false, 0),
+            // Over, from before this return, or another stop.
+            (StuckCause::RateLimit, Some(-hour), false, 1),
+            (StuckCause::Account, None, true, 1),
+            (StuckCause::Question, None, false, 1),
+        ] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            comes_up(&f, OTHER, "w:9");
+            let now = chrono::Utc::now();
+            let stuck = AgentStuck {
+                agent: OTHER.into(),
+                cause: Some(cause),
+                detail: "said".into(),
+                until: until.map(|d| now + d),
+                session: None,
+            };
+            by_host(&f, Known::AgentStuck(stuck));
+            after_starts(&f, now, 4, &[], Some(json!({ "name": "back" })));
+            if old {
+                let mut list = on_list(&f);
+                list["at"] = json!(now + chrono::Duration::seconds(30));
+                let file = f.host.cfg.data_dir.join("return.json");
+                std::fs::write(file, list.to_string()).unwrap();
+            }
+            f.host.comeback_step(roomy, now).await;
+            let list = on_list(&f);
+            let of = format!("{cause:?}, until {until:?}, old {old}: {list}");
+            assert_eq!(f.fake.lock().unwrap().starts.len(), started, "{of}");
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_of_the_last_minute_count_in_memory_and_load() {
+        let floor = crate::state::Limits::default().min_memory_free;
+        let little = crate::heavy::Measure {
+            memory_free: Some(floor + (3 << 30)),
+            ..roomy()
+        };
+        let loaded = crate::heavy::Measure {
+            load_per_core: 0.3,
+            ..roomy()
+        };
+        let small = crate::heavy::Measure {
+            cores: 1,
+            ..roomy()
+        };
+        let cases = [
+            (little, vec![5, 15, 25, 35], "memory"),
+            (little, vec![65, 75, 85, 95], ""),
+            (loaded, vec![5, 15, 25, 35], "load"),
+            (loaded, vec![65, 75, 85, 95], ""),
+            // The next one itself is not counted: one core would never get one.
+            (small, vec![], ""),
+        ];
+        for (measure, starts, short) in cases {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let file = f.host.cfg.config_dir.as_ref().unwrap().join("fleet.toml");
+            let text = "[comeback]\nstart = true\n[heavy]\nmax_load_per_core = 0.5\n";
+            std::fs::write(file, text).unwrap();
+            let now = chrono::Utc::now();
+            after_starts(&f, now, 61, &starts, None);
+            f.host.comeback_step(|| measure, now).await;
+            let why = on_list(&f)["waiting"]["why"].clone();
+            let made = f.fake.lock().unwrap().starts.len();
+            assert_eq!(made, usize::from(short.is_empty()), "{starts:?}: {why}");
+            if !short.is_empty() {
+                let why = why.as_str().unwrap();
+                assert!(why.starts_with(short), "{why}");
+                assert!(why.ends_with("4 just started counted in"), "{why}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -2459,12 +2655,16 @@ mod tests {
     }
 
     fn root_up(f: &Fx) {
+        comes_up(f, ROOT, "w:2");
+    }
+
+    fn comes_up(f: &Fx, agent: &str, pane: &str) {
         let up = AgentUp {
-            agent: ROOT.into(),
+            agent: agent.into(),
             host: "h".into(),
             kind: Some("claude".into()),
             state: AgentState::Idle,
-            pane: Some("w:2".into()),
+            pane: Some(pane.into()),
         };
         by_host(f, Known::AgentUp(up));
     }
@@ -2572,6 +2772,101 @@ mod tests {
         }
     }
 
+    /// The list as made `min` minutes ago, with `agent` alone on it, held or waiting for room.
+    fn waits_since(f: &Fx, agent: &str, held: bool, min: i64) {
+        let at = chrono::Utc::now() - chrono::Duration::minutes(min);
+        let mut list = on_list(f);
+        let mut e = (list["agents"].as_object().unwrap().values().next().unwrap()).clone();
+        e["state"] = match held {
+            true => json!({ "name": "held", "why": "it may run already" }),
+            false => json!({ "name": "wanted" }),
+        };
+        list["at"] = json!(at);
+        list["waiting"] = match held {
+            true => Value::Null,
+            false => json!({ "since": at, "why": "memory" }),
+        };
+        list["agents"] = json!({ agent: e });
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn of_one_held_one_that_is_up_hears_early_and_the_person_later() {
+        // Who waits and for what, whether one is up to hear, and after how many minutes what was
+        // said: how many tells, and how many cards, each after two passes.
+        for (agent, held, up, said) in [
+            (AGENT, true, true, [(3, 0, 0), (5, 1, 0), (16, 1, 0)]),
+            (AGENT, true, false, [(3, 0, 0), (5, 0, 0), (16, 0, 1)]),
+            (AGENT, false, true, [(3, 0, 0), (5, 0, 0), (16, 1, 0)]),
+            (ROOT, true, true, [(3, 0, 0), (5, 0, 0), (16, 1, 0)]),
+        ] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            under_a_coordinator(&f);
+            if up {
+                match agent == ROOT {
+                    true => comes_up(&f, AGENT, "w:1"),
+                    false => root_up(&f),
+                }
+            }
+            let mut looked = Default::default();
+            for (min, tells, cards) in said {
+                waits_since(&f, agent, held, min);
+                passes(&f, &mut looked, 2).await;
+                let told = f.told("BLOCKED");
+                let of = format!("{agent}, held {held}, up {up}, {min} min: {told:?}");
+                assert_eq!(told.len(), tells, "{of}");
+                let raised = f.events().into_iter();
+                let raised = raised.filter(|k| matches!(k, Known::AskRaised(_)));
+                assert_eq!(raised.count(), cards, "{of}");
+            }
+        }
+    }
+
+    /// Held, started once the hold ended, and given up at a dialog: the second is news.
+    #[tokio::test]
+    async fn who_heard_of_one_held_hears_once_more_when_its_start_is_given_up() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        under_a_coordinator(&f);
+        root_up(&f);
+        // Every pass is a host just started, which knows only what is on the disk.
+        let told = async || {
+            passes(&f, &mut Default::default(), 1).await;
+            f.told("BLOCKED")
+        };
+        for min in [5, 6, 16] {
+            waits_since(&f, AGENT, true, min);
+            let told = told().await;
+            assert_eq!(told.len(), 1);
+        }
+        let mut list = on_list(&f);
+        list["agents"][AGENT]["state"] = json!({ "name": "given_up", "why": "a dialog?" });
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+        for _ in 0..3 {
+            let told = told().await;
+            assert_eq!(told.len(), 2, "{told:?}");
+            assert!(told[1].text.contains("a dialog?"), "{told:?}");
+        }
+        // An older host reads the same list of names, and finds the agent's own there.
+        let names = std::fs::read(f.host.cfg.data_dir.join("starts-told.json")).unwrap();
+        let names: Vec<String> = serde_json::from_slice(&names).unwrap();
+        assert!(names.iter().any(|n| n == AGENT), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn one_that_comes_up_later_still_hears_once_of_one_held() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        under_a_coordinator(&f);
+        let mut looked = Default::default();
+        waits_since(&f, AGENT, true, 5);
+        passes(&f, &mut looked, 1).await;
+        assert!(f.told("BLOCKED").is_empty());
+        root_up(&f);
+        passes(&f, &mut looked, 2).await;
+        let told = f.told("BLOCKED");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].to, ROOT);
+    }
+
     #[tokio::test]
     async fn a_start_lost_with_the_host_is_typed_again_only_if_its_line_never_was() {
         let before = chrono::Utc::now() - chrono::Duration::hours(1);
@@ -2598,13 +2893,14 @@ mod tests {
         child.wait().unwrap();
         let e = on_list(&f)["agents"][AGENT].clone();
         assert_eq!(e["state"]["name"], "held", "{e}");
-        assert!(
-            e["state"]["why"]
-                .as_str()
-                .unwrap()
-                .contains("may run already"),
-            "{e}"
-        );
+        let why = e["state"]["why"].as_str().unwrap();
+        for part in [
+            "may run already: look at it, do not end it",
+            "starts the agent once that process has ended",
+            "do not start it anew or hand its task on before",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
         // Nothing typed, so the one try of this crash is not used.
         assert!(e["typed"] != true);
         assert!(f.fake.lock().unwrap().starts.is_empty());

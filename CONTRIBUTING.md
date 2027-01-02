@@ -699,5 +699,7 @@ because its workflow files differ from `main`'s; a later one holds its changes.
 
 `linux-program` publishes the Linux x86_64 program as `linux-<commit>` once every Linux check is
 green, without waiting for the Mac, attested by the run of its commit; the newest 20 are kept. It
-is what a Linux host of `main` downloads instead of building
-([Self-update](docs/PROTOCOL.md#self-update)).
+is what a Linux host of `main` downloads instead of building, and the mark it goes by
+([Self-update](docs/PROTOCOL.md#self-update)). A 5xx answer or a lost connection while publishing
+is tried again for about 5 minutes. With no mark published the job ends red, which holds merges:
+run it again (`gh run rerun <run> --failed`; the built program is kept one day).

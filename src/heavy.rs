@@ -148,10 +148,13 @@ impl Measure {
         self.on_battery.filter(|&c| c < rule.min_battery)
     }
 
+    /// Whether at least half of the memory is available.
+    pub(crate) fn roomy(&self) -> bool {
+        self.memory_total > 0 && self.memory_free.is_some_and(|f| f >= self.memory_total / 2)
+    }
+
     fn gap(&self) -> i64 {
-        let roomy =
-            self.memory_total > 0 && self.memory_free.is_some_and(|f| f >= self.memory_total / 2);
-        if roomy {
+        if self.roomy() {
             ADMIT_EVERY_ROOMY_S
         } else {
             ADMIT_EVERY_S
@@ -160,12 +163,16 @@ impl Measure {
 
     /// The machine as it will read once `fresh` jobs just admitted have shown themselves.
     fn with(&self, fresh: u32) -> Self {
+        self.plus(fresh, FRESH_LOAD, FRESH_BYTES)
+    }
+
+    /// The machine with `n` more things on it, of `load` and `bytes` each.
+    pub(crate) fn plus(&self, n: u32, load: f64, bytes: u64) -> Self {
         Self {
-            load_per_core: self.load_per_core
-                + f64::from(fresh) * FRESH_LOAD / f64::from(self.cores.max(1)),
+            load_per_core: self.load_per_core + f64::from(n) * load / f64::from(self.cores.max(1)),
             memory_free: self
                 .memory_free
-                .map(|f| f.saturating_sub(u64::from(fresh) * FRESH_BYTES)),
+                .map(|f| f.saturating_sub(u64::from(n) * bytes)),
             ..*self
         }
     }
