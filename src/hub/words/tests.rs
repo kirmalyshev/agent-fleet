@@ -463,7 +463,15 @@ fn asks_first(h: &mut Hub, start: Option<&str>) {
     );
     e.re = start.map(str::to_string);
     h.append_all(vec![checked(e).unwrap()]).unwrap();
-    person_says(h, workflow(event::WorkflowMode::Interview, None));
+    // The hub's own, as a goal begins.
+    let body = workflow(event::WorkflowMode::Interview, None);
+    let hub = Actor {
+        kind: ActorKind::Hub,
+        id: "hub".into(),
+    };
+    // `checked` takes no writer's event in the hub's own name.
+    let e = Envelope::new(hub, "project:p", body).into_event();
+    h.append_all(vec![e]).unwrap();
 }
 
 fn workflow(mode: event::WorkflowMode, words: Option<&str>) -> Known {
@@ -678,4 +686,63 @@ fn a_line_recorded_late_is_judged_by_when_it_was_typed() {
     // The goal is older than the line, or the line would end nothing.
     h.state.goals.get_mut("goal:a").unwrap().made = typed - chrono::Duration::minutes(1);
     end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap();
+}
+
+/// #3306: after "Ask me first" only words written later skip, not the goal's own either.
+#[test]
+fn after_the_person_asks_to_be_asked_first_only_later_words_skip() {
+    let mut h = hub(false);
+    let start = start_new(&mut h, "Open the shop. Start without questions.");
+    asks_first(&mut h, Some(&start));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let press = workflow(event::WorkflowMode::Interview, None);
+    // From the work it was skipped into, back to the questions.
+    skip(&mut h, SKIP).unwrap();
+    person_says(&mut h, press);
+    assert!(h.state.goals["goal:s"].asked_first.is_some());
+    assert!(skip(&mut h, SKIP).is_err());
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    // Other words: the skip above stands in the log as the coordinator's text.
+    let later = "Just start this one now.";
+    pane(&mut h, ROOT, Speaker::Person, later);
+    skip(&mut h, later).unwrap();
+}
+
+/// #3306: "change it to: ...", written down as a proposal and accepted on that line.
+#[test]
+fn a_line_that_dictated_the_new_words_accepts_them_though_it_is_older() {
+    let dictated = "Change the goal.\nOpen two shops.";
+    let proposes = |h: &mut Hub| {
+        let body = Known::GoalChangeProposed(event::GoalChangeProposed {
+            goal: "goal:a".into(),
+            on: 1,
+            text: Some("Open two shops.".into()),
+            known: None,
+            again: None,
+            why: "they said so".into(),
+        });
+        agent_says(h, ROOT, body).unwrap();
+        match h.state.goals["goal:a"].asked() {
+            Asked::Waiting(p) => p.id.clone(),
+            Asked::None => panic!("no new words wait"),
+        }
+    };
+    let mut h = hub(false);
+    pane(&mut h, ROOT, Speaker::Person, dictated);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let p = proposes(&mut h);
+    answers(&mut h, ROOT, &p, acceptance(Some("Open two shops."))).unwrap();
+    // An older line without all of the new words, or with them inside another sentence.
+    for line in [
+        "Change the goal.\nOpen more shops.",
+        "Do not ever Open two shops.",
+    ] {
+        let mut h = hub(false);
+        pane(&mut h, ROOT, Speaker::Person, line);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let p = proposes(&mut h);
+        let said = line.lines().last().unwrap();
+        let why = answers(&mut h, ROOT, &p, acceptance(Some(said))).unwrap_err();
+        assert!(why.contains("were proposed"), "{line}: {why}");
+    }
 }

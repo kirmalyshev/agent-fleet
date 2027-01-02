@@ -307,14 +307,23 @@ impl Hub {
             .ok()
             .and_then(|id| chrono::DateTime::from_timestamp_millis(id.timestamp_ms() as i64))
             .ok_or_else(|| Reject::Internal(format!("no date in the proposal's id {}", p.id)))?;
+        // A line older than the proposal is one they dictated the new words in: all of them
+        // stand in it.
+        let mut dictated = vec![p.text.as_str()];
+        dictated.extend(p.known.as_deref());
+        let theirs = |r: &event::Event, text: Option<&str>| {
+            let said = persons_words(r, text, by)?;
+            let dictates = !refused && dictated.iter().all(|new| whole_in(&said, new));
+            (r.ts > proposed || dictates).then_some(said)
+        };
         self.quoted(
             by,
             goal,
             words,
-            proposed,
-            &format!("the new words of {goal} were proposed"),
+            chrono::DateTime::<chrono::Utc>::MIN_UTC,
+            &format!("the new words of {goal} were proposed, or with those words in them"),
             "quote the sentence they wrote, or ask with a card",
-            |r, text| persons_words(r, text, by),
+            theirs,
         )
     }
 
@@ -333,7 +342,10 @@ impl Hub {
             return Ok(()); // The stages' table refuses both.
         };
         let by = e.actor.id.as_str();
-        let from = g.reopened.map_or(g.made, |at| at.max(g.made));
+        let from = [g.reopened, g.asked_first]
+            .into_iter()
+            .flatten()
+            .fold(g.made, std::cmp::Ord::max);
         let theirs = |r: &event::Event, text: Option<&str>| {
             let mut said = persons_words(r, text, by)?;
             if let event::Body::Known(Known::AskAnswered(_)) = r.body {
@@ -344,8 +356,10 @@ impl Hub {
                 };
                 said = typed_answer(&ask.options, &said)?;
             }
-            // Words from before a reopen count for nothing, wherever they stand.
+            // Words from before a reopen, or before they asked for the questions, count for
+            // nothing, wherever they stand.
             let beside = g.reopened.is_none()
+                && g.asked_first.is_none()
                 && (g.start.as_deref() == Some(r.id.as_str()) || whole_in(&said, &g.words.text));
             (r.ts > from || beside).then_some(said)
         };

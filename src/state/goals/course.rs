@@ -659,6 +659,12 @@ impl State {
             if matches!(k, Known::GoalResumed(_)) {
                 g.resumed = Some(e.ts);
             }
+            // The hub's own, as the goal begins, is no press of theirs.
+            if matches!(k, Known::GoalWorkflow(d) if d.mode == WorkflowMode::Interview)
+                && e.actor.kind == ActorKind::Human
+            {
+                g.asked_first = Some(e.ts);
+            }
             g.course = next;
             g.moved = e.ts;
             // The yes ends the summary's wait by itself too: a hub with the switch off writes no
