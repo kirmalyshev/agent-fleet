@@ -944,6 +944,32 @@ mod tests {
         let (_, next) = may(&s, "agent:h/s/root", None, true).unwrap_err();
         assert!(next.contains("ask retire"), "{next}");
         assert!(!next.contains("the cleanup takes"), "{next}");
+        // #1390: a replaced agent is the host's to close: nobody is sent to the person for it.
+        let mut replaced = s.clone();
+        let old = replaced
+            .spawns
+            .values_mut()
+            .find(|sp| sp.request.agent == A);
+        old.unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/a-2".into(),
+            old_closed: false,
+            name: Default::default(),
+        };
+        let next = replaced.agents.get(A).unwrap().clone();
+        replaced.agents.insert("agent:h/s/a-2".into(), next);
+        replaced.agents.get_mut(A).unwrap().state = crate::event::AgentState::Working;
+        for by in ["agent:h/s/root", "agent:h/s/lead", "agent:h/s/other"] {
+            let (why, next) = may(&replaced, by, None, true).unwrap_err();
+            let said = format!("{why} {next}");
+            assert!(said.contains("a-2 replaced it"), "{by}: {said}");
+            assert!(
+                said.contains("its host closes it by itself"),
+                "{by}: {said}"
+            );
+            assert!(said.contains("it is working"), "{by}: {said}");
+            assert!(!said.contains("ask retire"), "{by}: {said}");
+            assert!(!said.contains("the person's yes"), "{by}: {said}");
+        }
         // #3010: it gave its task up and nobody holds it: only a lead above it ends it.
         let mut gave = s.clone();
         let nobodys = crate::state::task_for_test("p", "t", done, None, now);

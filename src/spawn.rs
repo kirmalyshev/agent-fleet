@@ -10407,6 +10407,8 @@ profile = "devin"
             ("seen working 20 s after", true),
             ("seen working 150 s after", false),
             ("told", false),
+            ("told, and the tell is unread", true),
+            ("told, and it read the tell", false),
             ("a role set on the successor", true),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -10451,7 +10453,35 @@ profile = "devin"
                 write_replayed(&host, &role).await;
                 host.replica.lock().unwrap().append(&role).unwrap();
             }
+            if since.starts_with("told, ") {
+                let tell = crate::event::MsgSent {
+                    to: old.into(),
+                    kind: "ASK".into(),
+                    reference: "r".into(),
+                    text: "question".into(),
+                    closes: Vec::new(),
+                    group: None,
+                    answer_by: None,
+                };
+                let tell = Envelope::new(actor(), "p", Known::MsgSent(tell)).into_event();
+                write_replayed(&host, &tell).await;
+                if since.ends_with("it read the tell") {
+                    let by = Actor {
+                        kind: ActorKind::Agent,
+                        id: old.into(),
+                    };
+                    let read: Known =
+                        serde_json::from_value(json!({ "type": "msg.read", "data": {} })).unwrap();
+                    let read = Envelope::new(by, "p", read).re(&tell.id).into_event();
+                    write_replayed(&host, &read).await;
+                }
+            }
             let mut state = host.client.state().await.unwrap();
+            if since.starts_with("told, ") {
+                assert!(state.told.contains_key(old), "{since}");
+                let unread = state.unread_for(old, Utc::now()).len();
+                assert_eq!(unread, usize::from(finished), "{since}");
+            }
             let ok = chrono::Utc::now() - chrono::Duration::minutes(3);
             let seen = |secs| Some(ok + chrono::Duration::seconds(secs));
             match since {
@@ -10470,6 +10500,67 @@ profile = "devin"
                 assert_eq!(now.roles[&r.agent].domain.as_deref(), Some("set-since"));
             }
         }
+    }
+
+    /// #1390: no close cuts a turn: an old session that works is left, by the record or by its
+    /// screen alone, and closed by a later pass once it rests.
+    #[tokio::test]
+    async fn a_replaced_session_that_works_is_closed_only_once_it_rests() {
+        let rule = "─".repeat(20);
+        let empty = format!("{rule}\n❯ \n{rule}\n");
+        let busy = format!("✻ Thinking… (3s · esc to interrupt)\n\n{empty}");
+        for (state_now, screen) in [(AgentState::Working, &empty), (AgentState::Idle, &busy)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, stub, _) = replaced_up(dir.path(), state_now, pane_read(screen)).await;
+            let state = host.client.state().await.unwrap();
+            host.handoffs_left(&state).await;
+            let closed = || stub.calls().contains(&"pane.close".to_string());
+            assert!(!closed(), "{state_now:?}: {:?}", stub.calls());
+            assert_eq!(host.kept_panes.lock().unwrap().len(), 1, "{state_now:?}");
+        }
+    }
+
+    /// A host whose handoff of `dv-7` to `dv-7-2` was answered ok minutes ago and not finished:
+    /// both are up, `dv-7` in `old_state` with `screen` in its pane.
+    async fn replaced_up(
+        dir: &Path,
+        old_state: AgentState,
+        screen: Value,
+    ) -> (Arc<Host>, Arc<Stub>, SpawnRequested) {
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let script = [("agent.get", vec![got]), ("agent.read", vec![screen])];
+        let (host, stub) = run_hubbed(dir, &script).await;
+        let old = "agent:h/s/dv-7";
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.lead = Some("agent:h/s/me".into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        let up = |agent: &str, pane: &str, state| {
+            let up = Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state,
+                pane: Some(pane.into()),
+            });
+            Envelope::new(host_actor(), "p", up).into_event()
+        };
+        let lead = up("agent:h/s/me", "w9:p9", AgentState::Idle);
+        let [spawned, spawn_ok] = spawned_old(old);
+        let old_up = up(old, "w9:p1", old_state);
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let mut answered = replacement_answered(&asked, &r);
+        // Long enough ago that a later pass takes the handoff up.
+        answered.ts = Utc::now() - chrono::Duration::minutes(3);
+        let new_up = up(&r.agent, "w9:p2", AgentState::Idle);
+        for e in [lead, spawned, spawn_ok, old_up, asked, answered, new_up] {
+            write_replayed(&host, &e).await;
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        (host, stub, r)
     }
 
     /// #1390: a replaced pane that did not close at the handoff is closed by a later pass.

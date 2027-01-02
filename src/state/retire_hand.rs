@@ -223,7 +223,18 @@ mod tests {
             old_closed: false,
             name: Default::default(),
         };
-        says(&s, Some(true), "a-2 replaced it; the cleanup takes it");
+        // #1390: whatever its repository says, and whoever started it: no card.
+        for (on, adopted) in [
+            (Some(true), false),
+            (Some(false), false),
+            (None, false),
+            (Some(false), true),
+        ] {
+            s.spawns.get_mut("sp").unwrap().adopted = adopted;
+            let got = s.how_it_closes(A, on);
+            assert!(got.contains("a-2 replaced it"), "{on:?} {adopted}: {got}");
+            assert!(!got.contains("ask retire"), "{on:?} {adopted}: {got}");
+        }
     }
 
     use super::*;
