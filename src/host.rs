@@ -365,6 +365,10 @@ pub(crate) struct Host {
     /// A test keeps a new coordinator from having been up long enough: how many looks saw it.
     #[cfg(test)]
     pub(crate) stay_held: Mutex<Option<usize>>,
+    /// The time of a try to start a coordinator does not run: how many looks at the record it saw.
+    /// `None` lets it run, which only a test about the limit does.
+    #[cfg(test)]
+    pub(crate) try_held: Mutex<Option<usize>>,
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
@@ -843,6 +847,8 @@ impl Host {
             slow_reread: Mutex::default(),
             #[cfg(test)]
             stay_held: Mutex::default(),
+            #[cfg(test)]
+            try_held: Mutex::new(Some(0)),
             folded: Default::default(),
             start: crate::host_start::Start::default(),
             versions: Default::default(),
@@ -4812,6 +4818,8 @@ pub(crate) mod tests {
         pub(super) made: Mutex<usize>,
         /// What an `agent.start` does.
         pub(super) start: Mutex<FakeStart>,
+        /// How long the answer to an `agent.start` takes.
+        pub(super) start_takes: Mutex<Duration>,
         /// A call that is carried out and never answered.
         pub(super) unanswered: Mutex<Option<&'static str>>,
         /// The next call of this method is carried out, and hung up on without an answer.
@@ -4983,6 +4991,10 @@ pub(crate) mod tests {
                             || unanswered.is_some_and(|m| req["method"] == m)
                         {
                             std::future::pending::<()>().await;
+                        }
+                        if req["method"] == "agent.start" {
+                            let takes = *fake.start_takes.lock().unwrap();
+                            tokio::time::sleep(takes).await;
                         }
                         let dropped = fake
                             .dropped
