@@ -1915,7 +1915,7 @@ impl Hub {
 
     /// The board shows the held presses, and no event says when they change.
     fn holds_changed(&mut self) {
-        self.board_cache = [None, None];
+        self.board_cache = [None, None, None];
         self.waiters.changed();
     }
 

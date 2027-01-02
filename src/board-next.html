@@ -26,7 +26,7 @@
         }
         if (token) {
           const early = {token, askedAt: Date.now(), answeredAt: 0};
-          early.reply = fetch('/board?since=', {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(30000)});
+          early.reply = fetch('/board?ended=1d&since=', {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(30000)});
           early.reply.then(() => (early.answeredAt = Date.now()), () => {});
           window.early = early;
         }

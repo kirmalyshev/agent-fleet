@@ -1,5 +1,5 @@
 import {AgentLinks} from './agentLink.tsx';
-import {useEffect, useState, type ComponentType, type ReactNode} from 'react';
+import {useEffect, useState, type ComponentType, type ReactNode, useCallback, useMemo} from 'react';
 import {load, MENU, save} from './storage.ts';
 import {AppShell, useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Badge} from '@astryxdesign/core/Badge';
@@ -59,7 +59,8 @@ import {ConnectPhone} from './ConnectPhone.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
 import type {TabProps} from './tabs/tab.ts';
 import {tabAddress} from './taskView.ts';
-import {useBoard, type Live} from './useBoard.ts';
+import {OlderContext} from './older.tsx';
+import {askBoard, useBoard, type Live} from './useBoard.ts';
 import {VersionInMenu, VersionLine, VersionSaid, useNewVersion, useOnceCalm, type NewVersion} from './newVersion.tsx';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
@@ -344,7 +345,9 @@ export function Frame({
   const {tab} = address;
   // "Show all" tasks, kept while the page lives: it changes what every tab is sent.
   const [isAllAsked, setAllAsked] = useState(false);
-  const path = isAllAsked ? '/board?all=1' : '/board';
+  // Finished tasks older than a day are sent once something that shows them is opened (#2405).
+  const [isWeekAsked, setWeekAsked] = useState(false);
+  const path = isAllAsked ? '/board?all=1' : isWeekAsked ? '/board' : '/board?ended=1d';
   const live = useUnsentKept(useBoard(token, path, onRefused));
   // The other tabs' file: asked for once the board is drawn, so that a tab pressed later is there;
   // at once on such a tab's own address.
@@ -354,6 +357,10 @@ export function Frame({
   const version = useNewVersion(live.page);
   const calm = useOnceCalm(version.state !== null) ? version : null;
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
+  // A hub from before names no `ended_days`: it sends the 7 days.
+  const isOlderHere = !live.data?.task_window?.ended_days;
+  const wantOlder = useCallback(() => setWeekAsked(true), []);
+  const older = useMemo(() => ({isHere: isOlderHere, error: live.error, want: wantOlder, retry: askBoard}), [isOlderHere, live.error, wantOlder]);
   const mine = useAnswers();
   useTaskTruth(live.data, live.askedAt);
   let count = live.data ? inboxCount(live.data) : undefined;
@@ -401,6 +408,7 @@ export function Frame({
   useEffect(() => (waiting ? marked() : undefined), [waiting > 0]);
 
   return (
+    <OlderContext.Provider value={older}>
     <AppShell
       contentPadding={0}
       // No drawer and no menu button: a phone has the bar at the bottom.
@@ -505,5 +513,6 @@ export function Frame({
       </HasStart.Provider>
       </AgentLinks>
     </AppShell>
+    </OlderContext.Provider>
   );
 }

@@ -1652,20 +1652,45 @@ fn reset_ring(idle: &mut BTreeMap<String, Episode>, agent: &str) {
     }
 }
 
+/// Which finished tasks a board carries, beside every task that is not finished.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ended {
+    /// Finished in the last 24 hours, failed in the last 7 days, and the ones the board names
+    /// (#2405); the others of the 7 days are fetched when a person opens what shows them.
+    Day,
+    /// Finished in the last 7 days.
+    Week,
+    All,
+}
+
 impl State {
     /// The state's board view: everything the browser renders, none of the log's proof and
     /// lifecycle history it never reads. `all_tasks` is the tasks tab's Show-all fold.
+    #[cfg(test)]
     pub fn board_projection(&self, now: DateTime<Utc>, all_tasks: bool) -> State {
+        let ended = if all_tasks { Ended::All } else { Ended::Week };
+        self.board_window(now, ended, &BTreeSet::new())
+    }
+
+    /// `board_projection` with the window of finished tasks; `named` are shown whatever their age
+    /// in the 7 days.
+    pub fn board_window(&self, now: DateTime<Utc>, ended: Ended, named: &BTreeSet<&str>) -> State {
         let mut agents = self.agents.clone();
         agents.retain_up();
         let up: BTreeSet<String> = agents.keys().cloned().collect();
 
-        let window = chrono::Duration::days(7);
-        let tasks = if all_tasks {
+        let week = chrono::Duration::days(7);
+        let tasks = if ended == Ended::All {
             self.tasks.clone()
         } else {
-            cloned_entries(&self.tasks, |_, t| {
-                !t.state().is_terminal() || now - t.since < window
+            cloned_entries(&self.tasks, |id, t| {
+                let (state, age) = (t.state(), now - t.since);
+                !state.is_terminal()
+                    || age < week
+                        && (ended == Ended::Week
+                            || age < chrono::Duration::hours(24)
+                            || state == TaskState::Failed
+                            || named.contains(id.as_str()))
             })
         };
         let mut visible_roles = up.clone();

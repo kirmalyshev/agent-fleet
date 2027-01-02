@@ -25,6 +25,7 @@ import {useGrowing} from '../useGrowing.ts';
 import {Members} from './marks.tsx';
 import type {TabProps} from './tab.ts';
 import {TaskPage} from './TaskPage.tsx';
+import {OlderWait, useOlder} from '../older.tsx';
 
 type Row = TaskRow & Record<string, unknown>;
 type Run = GateRow & Record<string, unknown>;
@@ -252,6 +253,10 @@ function TaskList({title, board, filter, onFilter, all, card}: TabProps) {
   const [isPressed, setPressed] = useState(() => opened.get('tasks:ended') ?? false);
   const isAskedFor = all.isAsked || view.state.some(state => TERMINAL.includes(state));
   const hasEnded = isPressed || isAskedFor;
+  // The choices of the filters come from the tasks sent: a filter that is reached for wants them all.
+  const [isFiltering, setFiltering] = useState(false);
+  const older = useOlder(hasEnded || isFiltering);
+  const isWaiting = hasEnded && !older.isHere;
   const {rows, matched, unfiltered} = useMemo(() => taskRows(board, filter, all.isShown, Date.now(), view, hasEnded), [board, filter, all.isShown, view, hasEnded]);
   // The column is there only when a task shown has a number to put in it.
   const sums = rows.some(r => board.tokens?.tasks[r.id]) ? board.tokens?.tasks : undefined;
@@ -286,7 +291,9 @@ function TaskList({title, board, filter, onFilter, all, card}: TabProps) {
       )}
       {total > 0 && (
         <HStack gap={2} vAlign="center" wrap="wrap">
-          <Facets view={view} choices={choices} />
+          <div style={{display: 'contents'}} onPointerDownCapture={() => setFiltering(true)} onFocusCapture={() => setFiltering(true)}>
+            <Facets view={view} choices={choices} />
+          </div>
           {isFiltered && (
             <Text type="supporting" color="secondary" hasTabularNumbers role="status">
               {`${rows.length} of ${unfiltered} shown`}
@@ -307,6 +314,7 @@ function TaskList({title, board, filter, onFilter, all, card}: TabProps) {
           {(isFiltered || view.sort) && <Button size="sm" variant="ghost" label="Clear" tooltip="Clear the filters and the order" onClick={clear} />}
         </HStack>
       )}
+      {!older.isHere && (hasEnded || (isFiltering && older.error)) && <OlderWait older={older} />}
       {rows.length > 0 ? (
         <VStack gap={2} paddingBlockStart={gates.length > 0 ? 4 : 0}>
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
@@ -316,7 +324,7 @@ function TaskList({title, board, filter, onFilter, all, card}: TabProps) {
           {why && <Text type="supporting" color="secondary">{why}</Text>}
           {sums && board.tokens?.priced && <Text type="supporting" color="secondary">{priceNote(board.tokens.priced)}</Text>}
         </VStack>
-      ) : total === 0 ? (
+      ) : isWaiting ? null : total === 0 ? (
         <EmptyState headingLevel={2} title="No tasks yet" actions={<Button label="Start with a goal" variant="secondary" href="#goals" />} />
       ) : (
         <EmptyState
@@ -325,7 +333,7 @@ function TaskList({title, board, filter, onFilter, all, card}: TabProps) {
           description={isEndedHidden ? 'Ended ones are behind Show ended.' : 'Older tasks sit behind the show-all button below.'}
         />
       )}
-      {hasMore && (
+      {hasMore && !isWaiting && (
         <HStack gap={2} vAlign="center" wrap="wrap">
           <Text type="supporting" color="secondary">
             {all.isShown ? `Showing all ${total} tasks.` : 'Open, plus ended in the last 7 days.'}

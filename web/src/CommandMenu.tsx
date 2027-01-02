@@ -9,6 +9,7 @@ import {Bot, ListChecks, LogOut, MessageCircleQuestion, Moon, type LucideIcon} f
 import type {Tab} from './address.ts';
 import {first, search, type Command} from './commands.ts';
 import {Caps, Keys, Quiet} from './KeyHint.tsx';
+import {OlderWait, useOlder} from './older.tsx';
 
 type Item = {id: string; label: string; auxiliaryData: {group: string; command: Command}};
 
@@ -69,6 +70,9 @@ export function CommandMenu({
   onRun: (command: Command) => void;
 }) {
   const {isMobile} = useAppShellMobile();
+  // The older finished tasks join what it finds once they are here.
+  const older = useOlder(isOpen);
+  const isFailed = isOpen && !older.isHere && !!older.error;
   const source = useMemo(() => ({search: (query: string) => search(all, query).map(item), bootstrap: () => first(all).map(item)}), [all]);
   const iconOf = ({go}: Command) =>
     go.kind === 'tab' ? icons[go.tab].icon : go.kind === 'agent' || go.kind === 'talk' ? Bot : go.kind === 'task' ? ListChecks : go.kind === 'question' ? MessageCircleQuestion : go.kind === 'theme' ? Moon : LogOut;
@@ -116,9 +120,10 @@ export function CommandMenu({
       }
       // Its hints are keys too: none on a phone, none left in a closed menu.
       footer={
-        isOpen && !isMobile ? (
+        isOpen && (!isMobile || isFailed) ? (
           <CommandPaletteFooter>
-            {HINTS.map(([keys, said]) => (
+            {isFailed && <OlderWait older={older} />}
+            {!isMobile && HINTS.map(([keys, said]) => (
               <HStack key={said} gap={2} vAlign="center">
                 {keys.map(key => (
                   <Caps key={key} keys={key} />

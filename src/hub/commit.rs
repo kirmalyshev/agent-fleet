@@ -248,7 +248,7 @@ impl Hub {
         self.goal_presses.forget_taken();
         let read_the_book = !self.book.being_read();
         self.book.step(book::Step::Again);
-        self.board_cache = [None, None];
+        self.board_cache = [None, None, None];
         let last = committer.waiting.last();
         self.progress.send_modify(|p| {
             p.done = last;

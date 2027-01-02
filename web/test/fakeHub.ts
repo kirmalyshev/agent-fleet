@@ -146,7 +146,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       if (isDown) return request.socket.destroy();
       const {search, searchParams} = new URL(request.url!, 'http://hub');
       const since = searchParams.get('since');
-      asked.push(search.replace(/([?&])since=[^&]*(&|$)/, (_, before, after) => (after ? before : '')));
+      // Which finished tasks are asked for (`ended`) is no part of how a request waits.
+      asked.push(search.replace(/([?&])ended=1d(&|$)/, (_, before, after) => (after ? before : '')).replace(/([?&])since=[^&]*(&|$)/, (_, before, after) => (after ? before : '')));
       sinces.push(since);
       const waits: Record<string, string> = {...(keeps && {'board-wait': '20'}), ...(serves && {'board-page': serves})};
       const held = request.headers['if-none-match'];

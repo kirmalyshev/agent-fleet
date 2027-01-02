@@ -25,7 +25,7 @@ declare global {
 function takeEarly(token: string, path: string): Early | undefined {
   const early = window.early;
   delete window.early;
-  return early && early.token === token && path === '/board' ? early : undefined;
+  return early && early.token === token && path === '/board?ended=1d' ? early : undefined;
 }
 
 /** The least time between the answers of a hub that keeps requests. */
@@ -47,7 +47,7 @@ const isVisible = () => document.visibilityState === 'visible';
  * asked again 1 second after each answer, or 4 times what a new board took to arrive and draw;
  * any other hub, and a hidden page, 3 seconds after. An unchanged board is a 304, or the same
  * text, and redraws nothing but its age. `onRefused` runs when the hub refuses the token.
- * `path` is `/board` or `/board?all=1`; one answer's text and ETag belong to one of them.
+ * `path` is `/board`, `/board?ended=1d` or `/board?all=1`; one answer's text and ETag belong to one of them.
  * The hub answers with what changed since the board held here, where it can (`delta.ts`).
  */
 export function useBoard(token: string, path: string, onRefused: () => void): Live {
