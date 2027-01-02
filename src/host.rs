@@ -744,6 +744,9 @@ fn locked_trees(
 /// the board within this.
 const CLEANUP_EVERY: Duration = Duration::from_secs(5 * 60);
 
+/// The most bytes of one `why` of `host.health`'s `rotate_refused` (#2791).
+const REFUSED_WHY_KEPT: usize = 500;
+
 impl Host {
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
@@ -1515,6 +1518,33 @@ impl Host {
         *self.health_at.lock().unwrap() = Some(tokio::time::Instant::now());
     }
 
+    /// #2791: the leads here that are due and are not asked, for the full `host.health`. None:
+    /// not looked, as this machine's state, fleet.toml or checkouts cannot be read.
+    async fn rotate_refused(self: &Arc<Self>) -> Option<Vec<RotateRefused>> {
+        let host = self.clone();
+        // Off the runtime: it reads the checkout of every lead that is due.
+        let look = tokio::task::spawn_blocking(move || {
+            let machine = host.cfg.config_dir.as_deref()?;
+            let view = host.view().ok()?;
+            let refused = crate::rotate::refused_rotations(
+                &view.state,
+                &host.cfg.host,
+                &host.cfg.data_dir,
+                machine,
+                Utc::now(),
+            )?;
+            let cut = |(agent, mut why): (String, String)| {
+                if why.len() > REFUSED_WHY_KEPT {
+                    why.truncate(why.floor_char_boundary(REFUSED_WHY_KEPT));
+                    why.push('…');
+                }
+                RotateRefused { agent, why }
+            };
+            Some(refused.into_iter().map(cut).collect())
+        });
+        look.await.ok().flatten()
+    }
+
     async fn health_loop(self: Arc<Self>) {
         // `first_health` reported at start; the full report once the inventory has had a
         // moment, then every minute.
@@ -1637,6 +1667,8 @@ impl Host {
                 at: Instant::now(),
             };
             let leaves_out = report.leaves_out(listed);
+            // Here and not in the report below: a lock read there is held across an await.
+            let rotate_refused = self.rotate_refused().await;
             let health = self.presence(Known::HostHealth(Box::new(HostHealth {
                 host: self.cfg.host.clone(),
                 disk_free,
@@ -1670,8 +1702,7 @@ impl Host {
                 heavy: heavy_queue(self.cfg.heavy_root.clone()).await,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
-                // Read first, written once every hub and host reads it (#2791).
-                rotate_refused: None,
+                rotate_refused,
                 programs: Some(programs()),
             })));
             let accepted = matches!(
@@ -4496,6 +4527,91 @@ pub(crate) mod tests {
             why.contains("no progress for 300 s, at event 5000"),
             "{why}"
         );
+    }
+
+    /// #2791: the full report lists the leads that are due and would be refused, not one that can
+    /// be handed over, each `why` cut; empty when none is; absent when this machine's files
+    /// cannot be read. The method alone: the health loop measures the machine's real worktrees.
+    #[tokio::test]
+    async fn the_report_lists_the_leads_whose_handover_would_be_refused() {
+        use crate::spawn::tests::{actor, checkout, req};
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        // The brief a handover's request is built from.
+        std::fs::write(co.join(".agent-fleet/b.md"), "go").unwrap();
+        let machine = dir.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        let repos = format!("[repos]\n\"o/r\" = {:?}\n", co.display().to_string());
+        std::fs::write(machine.join("fleet.toml"), &repos).unwrap();
+        let config = Some(machine.clone());
+        let (host, _fake, _) =
+            fake_host_cfg(dir.path(), "idle", "claude", ("> ", true), config).await;
+        assert_eq!(host.rotate_refused().await, Some(Vec::new()));
+
+        // Two bytes each, so that a cut by bytes alone would split one.
+        let long = "é".repeat(REFUSED_WHY_KEPT);
+        let tree = co.display().to_string();
+        for (name, profile, tree) in [
+            ("a", "gone", None),
+            ("b", "sonnet", Some(tree)),
+            ("c", long.as_str(), None),
+        ] {
+            let agent = format!("agent:h/s/{name}");
+            let mut spawn = req(tree);
+            spawn.agent = agent.clone();
+            spawn.name = name.into();
+            spawn.profile = profile.into();
+            spawn.issue = None;
+            for body in [
+                Known::SpawnRequested(Box::new(spawn)),
+                Known::AgentUp(AgentUp {
+                    agent: agent.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some(format!("w:{name}")),
+                }),
+                Known::AgentRole(AgentRole {
+                    agent: agent.clone(),
+                    level: Some(Level::DomainLead),
+                    lead: None,
+                    domain: None,
+                }),
+                Known::AgentUsage(AgentUsage {
+                    agent: agent.clone(),
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: None,
+                    session: None,
+                    context_tokens: Some(600_000),
+                    context_session: Some("cs".into()),
+                    behind: None,
+                }),
+            ] {
+                // Only a host writes what is up on it, and how large it is.
+                let event = match body {
+                    Known::AgentUp(_) | Known::AgentUsage(_) => host.presence(body),
+                    _ => Envelope::new(actor(), "p", body),
+                };
+                assert!(host.publish(event).await, "written");
+            }
+        }
+        let said = host.rotate_refused().await.expect("the files can be read");
+        let [a, c] = said.as_slice() else {
+            panic!("the two refused leads, not the other: {said:?}");
+        };
+        assert_eq!(a.agent, "agent:h/s/a");
+        assert!(a.why.contains("no profile \"gone\""), "{}", a.why);
+        assert_eq!(c.agent, "agent:h/s/c");
+        let kept = c.why.strip_suffix('…').expect("cut");
+        assert!(kept.len() <= REFUSED_WHY_KEPT && kept.len() > REFUSED_WHY_KEPT - 2);
+
+        std::fs::write(machine.join("fleet.toml"), "not toml [").unwrap();
+        assert_eq!(host.rotate_refused().await, None, "fleet.toml");
+        std::fs::write(machine.join("fleet.toml"), repos).unwrap();
+        std::fs::write(dir.path().join("served-repos.json"), "not json").unwrap();
+        assert_eq!(host.rotate_refused().await, None, "the checkouts");
     }
 
     /// #1245: the first `host.health` needs none of the health loop's sampling, carries the

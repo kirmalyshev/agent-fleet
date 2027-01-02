@@ -3085,7 +3085,8 @@ pub(crate) mod tests {
             .map(|m| m.to)
             .collect();
         assert_eq!(rung, ["agent:h/s/b"]);
-        let said = crate::rotate::refused_rotations(&s, "h", dir.path(), &machine, Utc::now());
+        let said = crate::rotate::refused_rotations(&s, "h", dir.path(), &machine, Utc::now())
+            .expect("the files can be read");
         let [(unspawned, no_record), (lead, why)] = said.as_slice() else {
             panic!("one line for each refused lead, none for the rung one: {said:?}");
         };
@@ -3168,7 +3169,7 @@ pub(crate) mod tests {
                 msgs.filter(|m| m.kind == "ROTATE").collect()
             };
             let refused = |s: &State| {
-                crate::rotate::refused_rotations(s, "h", dir.path(), &machine, Utc::now())
+                crate::rotate::refused_rotations(s, "h", dir.path(), &machine, Utc::now()).unwrap()
             };
 
             stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;

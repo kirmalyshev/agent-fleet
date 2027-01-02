@@ -1961,7 +1961,7 @@ pub struct HostHealth {
     pub programs: Option<Vec<HostProgram>>,
     /// The leads on this host that are due to hand themselves over and are not asked, as the
     /// handover would be refused (#2791); empty: none. Absent from an older host, and from a
-    /// report that did not look. Nothing writes it yet.
+    /// report that did not look.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotate_refused: Option<Vec<RotateRefused>>,
 }
