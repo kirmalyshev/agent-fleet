@@ -1032,6 +1032,9 @@ something does. On the card stands which files the default branch lacks. One fro
 card of its own. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
 locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
+A tree an agent claimed on another host (`agent-fleet claim-tree`) is not removed at once: that
+host's cleanup takes it after 3 idle days when it is clean and pushed, or when the default branch
+has its changed files.
 
 A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
 can be given up like a clean one ([what that takes](PROTOCOL.md)). A gate script's temporary
