@@ -3546,6 +3546,11 @@ days, since the goal was made or last reopened; one word, such as "yes", is no o
 count only when they are all you wrote at once. A question keeps its question mark. The goal's page and
 the list of ended goals say who closed it and on which words; only you open it again, with **Reopen**.
 
+The same for new words the coordinator proposed itself: tell it clearly to keep the words, after it
+proposed the new ones, and it writes that with `agent-fleet goal answer <goal> --refused --said
+"<your words>"`. It takes its own proposal back with `goal return <goal>`. Accepting new words, and
+answering what a lead proposed, are still your press.
+
 ### The order of projects
 
 Projects have an order too; the coordinator writes it with `agent-fleet priority before <project>

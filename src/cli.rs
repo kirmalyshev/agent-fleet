@@ -1844,7 +1844,18 @@ pub(crate) enum GoalCmd {
         #[arg(long)]
         said: String,
     },
-    /// Take back your proposal to close: the goal is open again.
+    /// Answer new words you proposed, on the person's word, quoted as they wrote it after
+    /// you proposed them: the coordinator.
+    Answer {
+        goal: String,
+        /// The person keeps the words as they are.
+        #[arg(long, required = true)]
+        refused: bool,
+        /// Their words; `-` reads them from the standard input.
+        #[arg(long)]
+        said: String,
+    },
+    /// Take back your proposal to close, or the new words you proposed.
     Return {
         goal: String,
         /// At most 500 characters.

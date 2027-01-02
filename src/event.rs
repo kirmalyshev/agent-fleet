@@ -822,11 +822,15 @@ pub struct GoalChangeProposed {
     pub why: String,
 }
 
-/// The person takes the change `re` names: its words are the next version.
+/// The change `re` names is taken: its words are the next version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GoalChangeAccepted {
     pub goal: String,
+    /// The person's words the coordinator quoted, for its own proposal (#3306). Read only:
+    /// no command writes it yet (the wire rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// The change `re` names is not taken: the person keeps the words, or its writer takes it back.
@@ -4419,7 +4423,9 @@ impl Known {
             | Self::GoalChecked(_)
             | Self::ProposalMade(_)
             | Self::ProposalEnded(_) => &[Agent],
-            Self::GoalChangeAccepted(_) | Self::GoalAccepted(_) | Self::GoalReopened(_) => &[Human],
+            Self::GoalAccepted(_) | Self::GoalReopened(_) => &[Human],
+            // An agent: the coordinator on the person's quoted words, which the hub checks.
+            Self::GoalChangeAccepted(_) => &[Agent, Human],
             Self::GoalWaitEnded(_) => &[Agent, Human, Hub],
             Self::TaskDue(_) | Self::JournalNoted(_) => &[Agent, Human],
             // What the forge says: only the host asks it.

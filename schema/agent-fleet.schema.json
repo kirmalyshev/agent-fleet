@@ -1570,10 +1570,17 @@
         },
         "GoalChangeAccepted": {
           "additionalProperties": false,
-          "description": "The person takes the change `re` names: its words are the next version.",
+          "description": "The change `re` names is taken: its words are the next version.",
           "properties": {
             "goal": {
               "type": "string"
+            },
+            "said": {
+              "description": "The person's words the coordinator quoted, for its own proposal (#3306). Read only:\nno command writes it yet (the wire rule).",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
