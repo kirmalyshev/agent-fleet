@@ -1,5 +1,5 @@
 // The page declares no field of the board that the hub does not send (#2405): what goes out of the
-// state, a task, an agent, … stands in `src/hub/board_fields.txt`, which the hub's own test holds.
+// state, a task, an agent, … stands in `boardFields.txt` beside this, which the hub's own test holds.
 import assert from 'node:assert/strict';
 import {readFileSync, readdirSync} from 'node:fs';
 import {test} from 'node:test';
@@ -11,7 +11,7 @@ type Node = {type: string; start: number; end: number; [key: string]: unknown};
 type Written = {node: Node; file: string};
 
 const source = fileURLToPath(new URL('../src/', import.meta.url));
-const list = readFileSync(new URL('../../src/hub/board_fields.txt', import.meta.url), 'utf8');
+const list = readFileSync(new URL('boardFields.txt', import.meta.url), 'utf8');
 const sent = new Map(list.split('\n').filter(l => l && !l.startsWith('#')).map(l => [l.slice(0, l.indexOf(':')), new Set(l.slice(l.indexOf(':') + 2).split(' '))]));
 
 /** The maps of the state whose entries the list has. */
@@ -114,12 +114,13 @@ test('the page declares no field of a board entry that the hub leaves out', () =
   const names = (readdirSync(source, {recursive: true}) as string[]).map(f => f.replaceAll('\\', '/')).filter(f => /\.tsx?$/.test(f));
   const all = declared(new Map(names.map(f => [f, readFileSync(source + f, 'utf8')])), STATES);
   for (const entry of sent.keys()) assert.ok(all.some(d => d.includes(`: ${entry}.`)), `no type of the page's found for ${entry}: does this test still look in the right place?`);
-  assert.deepEqual(off(all), [], 'the hub does not send these on /board: add each to src/hub/board_fields.txt and take it off the list in src/hub/board_fields.rs, or do not read it');
+  assert.deepEqual(off(all), [], 'the hub does not send these on /board: add each to web/test/boardFields.txt and take it off the list in src/hub/board_fields.rs, or do not read it');
 });
 
 test('a field off the list is found in a type, a phase, a cast and a question', () => {
   const files = new Map([
-    ['board.ts', "import type {Hand} from './hand.ts'; export type Task = {title: string; phase?: {kind: string; assignment?: string}}; export type Board = {state: {tasks: Record<string, Task & Hand>; signals?: object}};"],
+    // In double quotes: shards.test.ts looks for a test's own imports by the single ones.
+    ['board.ts', `import type {Hand} from "./hand.ts"; export type Task = {title: string; phase?: {kind: string; assignment?: string}}; export type Board = {state: {tasks: Record<string, Task & Hand>; signals?: object}};`],
     ['hand.ts', 'export type Hand = {handoffs: string[]};'],
     ['inbox.ts', 'export type Ask = {passes?: string[]};'],
     ['tabs/a.ts', 'const a = (board.state.agents[id] as {worked?: string} | undefined)?.worked; const h = s.hosts as Record<string, {succeeds?: boolean}>;'],

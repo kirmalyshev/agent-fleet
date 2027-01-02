@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
-const LIST: &str = include_str!("../board_fields.txt");
+const LIST: &str = include_str!("../../../web/test/boardFields.txt");
 
 type Keys = BTreeSet<String>;
 
-/// `board_fields.txt`: the keys that go out, by entry.
+/// `web/test/boardFields.txt`: the keys that go out, by entry.
 fn listed() -> BTreeMap<&'static str, Keys> {
     let lines = LIST
         .lines()
@@ -59,8 +59,8 @@ fn what_goes_out_of_each_board_entry_is_listed() {
             new.is_empty() && gone.is_empty(),
             "`/board` is what a phone waits for. New on its `{entry}`: {new:?}: name the reader or \
              leave the field out. With a reader in web/src, add the key to \
-             src/hub/board_fields.txt; with none, to the list in src/hub/board_fields.rs. Listed \
-             and not sent any more: {gone:?}: take it off src/hub/board_fields.txt"
+             web/test/boardFields.txt; with none, to the list in src/hub/board_fields.rs. Listed \
+             and not sent any more: {gone:?}: take it off web/test/boardFields.txt"
         );
     }
 }

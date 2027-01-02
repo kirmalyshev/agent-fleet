@@ -1,8 +1,8 @@
 //! What `/board` leaves out of the state it sends (#2405): fields no page reads, which a phone on
 //! a slow line waits for. `/state` and the events keep them all.
 //!
-//! What goes out is in `board_fields.txt`, held against the types by the tests here and against
-//! the page's own types by `web/test/boardFields.test.ts`.
+//! What goes out is in `web/test/boardFields.txt`, held against the types by the tests here and
+//! against the page's own types by `web/test/boardFields.test.ts`.
 
 use serde_json::{Map, Value};
 
