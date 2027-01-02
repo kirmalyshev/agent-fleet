@@ -300,6 +300,42 @@ pub fn chat_may_close(rule: &str) -> bool {
         .any(|r| r.chat && r.name.eq_ignore_ascii_case(rule))
 }
 
+/// What of a card decides whether the person's words, quoted, may answer it without a press.
+#[derive(Debug, Default)]
+pub struct Wordable<'a> {
+    pub rule: &'a str,
+    /// The rules of the questions passed on to this card; one with none is not listed.
+    pub passed: Vec<&'a str>,
+    pub from_host: bool,
+    pub command: bool,
+    pub note_choice: bool,
+    pub of_pr: bool,
+    pub merges: bool,
+    pub builds: bool,
+}
+
+/// Why words do not answer `card`, whoever quotes them: a chat (#2192) or the coordinator
+/// (#3306). A list of what is allowed, field by field: whatever it does not name waits for a
+/// press. It reads fields only: what a question's text asks for is not seen.
+pub fn words_refuse(card: &Wordable) -> Option<&'static str> {
+    let bad = |rule: &&str| !rule.is_empty() && !chat_may_close(rule);
+    if card.from_host {
+        Some("it comes from a host")
+    } else if card.command {
+        Some("it has a command to run")
+    } else if card.note_choice {
+        Some("it has a choice that needs a note on the board")
+    } else if card.of_pr || card.merges {
+        Some("it is about a pull request")
+    } else if card.builds {
+        Some("its yes starts work to be built")
+    } else if !chat_may_close(card.rule) || card.passed.iter().any(bad) {
+        Some("its rule is not one a chat may answer under")
+    } else {
+        None
+    }
+}
+
 /// Whether `rule` says what its card is about: a listed name but [`OTHER`], or the program's own.
 pub fn says_what(rule: &str) -> bool {
     let rule = rule.trim();
@@ -735,6 +771,31 @@ mod tests {
 
     /// #2725: a new name here is a decision about who may close a card, so the names stand
     /// written out.
+    #[test]
+    fn words_answer_a_card_only_where_nothing_of_it_needs_a_press() {
+        let plain = || Wordable {
+            rule: "product choice",
+            ..Default::default()
+        };
+        assert_eq!(words_refuse(&plain()), None);
+        type Change = fn(&mut Wordable);
+        let changes: [Change; 8] = [
+            |c| c.rule = "money",
+            |c| c.passed = vec!["", "money"],
+            |c| c.from_host = true,
+            |c| c.command = true,
+            |c| c.note_choice = true,
+            |c| c.of_pr = true,
+            |c| c.merges = true,
+            |c| c.builds = true,
+        ];
+        for (at, change) in changes.iter().enumerate() {
+            let mut card = plain();
+            change(&mut card);
+            assert!(words_refuse(&card).is_some(), "{at}");
+        }
+    }
+
     #[test]
     fn a_chat_closes_a_card_under_these_names_alone() {
         let chat: Vec<&str> = (RULES.iter().map(|r| r.name))
