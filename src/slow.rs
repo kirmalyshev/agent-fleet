@@ -8,12 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 
-use crate::event::{Event, Known, MsgSent};
+use crate::event::{Event, Known, MsgSent, TellKind};
 use crate::fleet_config::{SlowConfig, load_in};
 use crate::host::Host;
 use crate::hub::{FNV_START, fnv1a};
 use crate::state::{Spawn, State, task_project};
-use crate::tell::TellKind;
 
 /// A tell due now: `SLOW` (ref: the task), `CHAIN` (the blocker), `DECISION` (the ask) or
 /// `DIGEST` (`digest:<date>`).

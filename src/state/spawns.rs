@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::agent_id::short;
+use crate::event::TellKind;
 use crate::event::{AgentAdopted, is_agent_id};
-use crate::tell::TellKind;
 
 /// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
 /// an `--in-place` spawn made that checkout the agent's own home.
