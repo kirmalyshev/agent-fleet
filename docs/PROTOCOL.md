@@ -3041,6 +3041,10 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   config still asks is said as `BLOCKED` with the command, not as `INFO`, and its failure names
   the trust. The fleet starts nothing by itself and never answers the question. A reviewer refused up
   front (no spawn yet) still ends when its host's health stops listing the repository.
+  A refused spawn whose own task ended (done, failed or cancelled) after the start was asked for
+  holds nothing and is told of to nobody; a task the state does not know has not ended (#3359). An
+  answered or withdrawn `claude-trust` card covers the repositories it was raised for: one whose
+  first hold began after it was raised has a card of its own once that one is closed.
 - **Too wide to converge** (`NOTE`, `ref`: `<owner/repo>#<pr>`; #454, #1326). A PR on its 4th review
   round or later whose CHANGES has stood for `escalate_min`: the implementer's host tells its lead,
   who splits the PR or respawns the implementer. With no lead of the worker up and able to read, a

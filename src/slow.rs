@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 
+use crate::brief::spawn_task;
 use crate::event::{Event, Known, MsgSent, TellKind};
 use crate::fleet_config::{SlowConfig, load_in};
 use crate::host::Host;
@@ -783,6 +784,8 @@ struct Card<'a> {
     action: String,
     until: Option<DateTime<Utc>>,
     held: Vec<Held<'a>>,
+    /// `claude-trust` alone: when the hold of each repository began.
+    began: BTreeMap<Option<&'a str>, DateTime<Utc>>,
 }
 
 /// The dialogs the fleet never answers, by the cause text the spawn or stuck check gives them.
@@ -823,12 +826,7 @@ fn prs_of(s: &State, agent: &str, why: Option<&str>) -> Vec<String> {
 fn untrusted_spawns(s: &State) -> BTreeMap<(&str, &str, &str), (&str, &Spawn)> {
     let mut out: BTreeMap<_, (&str, &Spawn)> = BTreeMap::new();
     for (id, sp) in &s.spawns {
-        let refused = sp
-            .result()
-            .filter(|x| !x.ok)
-            .and_then(|x| x.error.as_deref())
-            .and_then(dialog);
-        if refused != Some("claude-trust") {
+        if !refused_for_trust(s, sp) {
             continue;
         }
         let r = &sp.request;
@@ -840,6 +838,25 @@ fn untrusted_spawns(s: &State) -> BTreeMap<(&str, &str, &str), (&str, &Spawn)> {
     }
     out.retain(|_, (_, sp)| !sp.trust_told && !cleared(s, sp));
     out
+}
+
+/// A spawn refused for an untrusted folder, unless its task ended before anybody heard of the
+/// trust. One the coordinator was told of stays, so that it goes on hiding older ones.
+fn refused_for_trust(s: &State, sp: &Spawn) -> bool {
+    let refused = sp
+        .result()
+        .filter(|x| !x.ok)
+        .and_then(|x| x.error.as_deref())
+        .and_then(dialog);
+    refused == Some("claude-trust") && (sp.trust_told || !ended(s, sp))
+}
+
+/// Whether `sp`'s own task ended after the start was asked for: nobody waits for that start
+/// (#3359). A task the state does not know is not an ended one.
+fn ended(s: &State, sp: &Spawn) -> bool {
+    spawn_task(&sp.request)
+        .and_then(|t| s.tasks.get(&t))
+        .is_some_and(|t| t.state().is_terminal() && t.since > sp.since)
 }
 
 /// Whether what a failed spawn met is over: its agent is up, or a later spawn started in the
@@ -1022,6 +1039,25 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
                 repo: None,
                 prs: Vec::new(),
             });
+    }
+    // Of each repository the first hold still standing. Only its newest refusal holds, so the
+    // older ones count here, or a second one would pass for a repository new to the card.
+    for (key, card) in &mut out {
+        let Some(host) = key.strip_prefix("claude-trust@") else {
+            continue;
+        };
+        let older = s.spawns.values().filter(|sp| {
+            sp.request.host == host && refused_for_trust(s, sp) && !sp.trust_told && !cleared(s, sp)
+        });
+        for (repo, since) in card.held.iter().map(|h| (h.repo, h.since)) {
+            let first = card.began.entry(repo).or_insert(since);
+            *first = (*first).min(since);
+        }
+        for sp in older {
+            if let Some(first) = card.began.get_mut(&Some(sp.request.repo.as_str())) {
+                *first = (*first).min(sp.answered().unwrap_or(sp.since));
+            }
+        }
     }
     for (key, card) in &mut out {
         let (kind, host) = key.rsplit_once('@').unwrap_or((key, ""));
@@ -1221,13 +1257,30 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
         let mine = |a: &crate::state::Ask| {
             a.by.starts_with("host:") && a.cause.as_deref() == Some(key.as_str())
         };
-        let settled = s.asks.values().any(|x| match x {
+        let open = s.asks.values().any(|x| match x {
             crate::state::AskState::Open(a) => mine(a),
             crate::state::AskState::Passed(p) => mine(&p.ask),
             crate::state::AskState::Pending(p) => mine(&p.ask),
-            crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
-            crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
+            _ => false,
         });
+        // A settled card covers what held when it was closed. A trust card covers only the
+        // repositories it was raised for: one refused while it stood open is not in its text,
+        // so one whose hold began after the raise is news (#3359).
+        let trust = !card.began.is_empty();
+        let covers = |raised: DateTime<Utc>, closed| if trust { raised } else { closed };
+        let closed = s.asks.values().filter_map(|x| match x {
+            crate::state::AskState::Answered(x) if mine(&x.ask) => Some(covers(x.ask.since, x.at)),
+            crate::state::AskState::Withdrawn(x) if mine(&x.ask) => Some(covers(x.ask.since, x.at)),
+            _ => None,
+        });
+        let closed = closed.max();
+        let unseen = |t: &DateTime<Utc>| closed.is_none_or(|c| c < *t);
+        let news = if trust {
+            card.began.values().copied().filter(unseen).min()
+        } else {
+            Some(since).filter(unseen)
+        };
+        let Some(since) = news else { continue };
         let root_idle = key.starts_with("root-idle@");
         // Tasks already put before the operator, or fewer of them, are no news (#1779).
         let carded = root_idle && s.coordinator_work_ids(now).is_subset(&s.carded_for);
@@ -1237,7 +1290,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
         } else {
             min
         };
-        if now - since < wait || settled || carded || resets_soon {
+        if now - since < wait || open || carded || resets_soon {
             continue;
         }
         out.push(Step::Raise {
@@ -2972,6 +3025,178 @@ mod tests {
         s.mail.clear();
         assert!(escalations(&s, "h", at(60), &cfg).is_empty());
         assert!(untrusted_spawns(&s).is_empty());
+    }
+
+    /// A start of `agent` for issue `issue` of `repo`, refused for the trust at `mins`.
+    fn refused_start(id: &str, mins: i64, agent: &str, repo: &str, issue: u64) -> [Event; 2] {
+        let mut asked = reviewer_spawn(id, mins, agent, issue);
+        if let Body::Known(Known::SpawnRequested(r)) = &mut asked.body {
+            r.repo = repo.into();
+            r.issue = Some(issue);
+        }
+        [asked, spawn_failed(id, mins, agent, &trust_error())]
+    }
+
+    /// Task `t` opened and cancelled at `mins`.
+    fn cancelled(id: &str, mins: i64, t: &str) -> [Event; 2] {
+        let created = Known::TaskCreated(TaskCreated {
+            title: t.into(),
+            url: None,
+        });
+        let ended = Known::TaskState(TaskStateChanged {
+            state: TaskState::Canceled,
+            reason: None,
+        });
+        [
+            other_task(&format!("{id}-c"), mins, t, created),
+            other_task(&format!("{id}-e"), mins, t, ended),
+        ]
+    }
+
+    fn withdrawn(id: &str, mins: i64, ask: &str) -> Event {
+        let mut w = event(
+            id,
+            mins,
+            "s",
+            Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
+                reason: "cleared".into(),
+                standing: None,
+                quoted: None,
+            }),
+        );
+        w.re = Some(ask.into());
+        w
+    }
+
+    /// #3359: a refusal whose task ended since holds no card; an end from before the start was
+    /// asked for, and a task the state does not know, change nothing.
+    #[test]
+    fn a_refused_start_whose_task_ended_holds_no_trust_card() {
+        let cfg = SlowConfig::default();
+        let task = crate::state::task_id("o/r", 7);
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        let got = escalations(&fold(&log), "h", at(16), &cfg);
+        assert_eq!(got.len(), 1, "{got:?}");
+        log.push(raised("esc1", 16, &got[0]));
+        log.extend(cancelled("x", 20, &task));
+        let got = escalations(&fold(&log), "h", at(21), &cfg);
+        assert!(
+            matches!(&got[..], [Step::Withdraw { ask, .. }] if ask == "esc1"),
+            "{got:?}"
+        );
+
+        let mut log = fixture();
+        log.extend(cancelled("x", 0, &task));
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        assert_eq!(
+            causes(&log, 16),
+            ["claude-trust@h"],
+            "ended before the start"
+        );
+    }
+
+    /// #3359: once the trust is given, a cancelled start is not to be made again.
+    #[tokio::test]
+    async fn nobody_is_told_to_spawn_a_cancelled_start_again() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let config = dir.path().join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        let toml = format!(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n\
+             env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n[[rules]]\nprofile = \"p\"\n",
+            config.display()
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        let key = co.to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+        std::fs::write(config.join(".claude.json"), said.to_string()).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        log.extend(cancelled("x", 20, &crate::state::task_id("o/r", 7)));
+        tell_trusted(&host, &fold(&log)).await;
+        assert!(msgs(&host).is_empty(), "{:?}", msgs(&host));
+    }
+
+    /// #3359: the cancelled start on record hides no later refusal of another repository.
+    #[test]
+    fn a_cancelled_start_hides_no_other_repositorys_refusal() {
+        let cfg = SlowConfig::default();
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        let got = escalations(&fold(&log), "h", at(16), &cfg);
+        log.push(raised("esc1", 16, &got[0]));
+        log.extend(cancelled("x", 20, &crate::state::task_id("o/r", 7)));
+        log.push(withdrawn("w1", 21, "esc1"));
+        log.extend(refused_start("sp8", 30, "agent:h/s/rv8", "o/other", 8));
+        let got = escalations(&fold(&log), "h", at(45), &cfg);
+        let [Step::Raise { question, .. }] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert!(question.contains("o/other"), "{question}");
+        assert!(question.contains("1 agent blocked"), "{question}");
+    }
+
+    /// #3359: nor does a start still wanted, once its card was withdrawn; a second refusal of
+    /// its own repository adds nothing.
+    #[test]
+    fn a_withdrawn_trust_card_covers_only_the_repositories_it_held() {
+        let cfg = SlowConfig::default();
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        let got = escalations(&fold(&log), "h", at(16), &cfg);
+        log.push(raised("esc1", 16, &got[0]));
+        log.push(withdrawn("w1", 21, "esc1"));
+        let mut other = log.clone();
+        other.extend(refused_start("sp9", 30, "agent:h/s/rv9", "o/other", 9));
+        assert_eq!(causes(&other, 45), ["claude-trust@h"], "another repository");
+        log.extend(refused_start("sp8", 30, "agent:h/s/rv8", "o/r", 8));
+        assert!(causes(&log, 60).is_empty(), "the same repository");
+        log.extend(refused_start("sp9", 70, "agent:h/s/rv9", "o/other", 9));
+        assert!(causes(&log, 84).is_empty(), "held 14 min");
+        assert_eq!(causes(&log, 85), ["claude-trust@h"]);
+    }
+
+    /// #3359: a repository refused while the card stood open is not in it, so it has a card of
+    /// its own once that one is answered.
+    #[test]
+    fn a_repository_refused_while_the_card_was_open_raises_its_own_after_the_answer() {
+        let cfg = SlowConfig::default();
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        let got = escalations(&fold(&log), "h", at(16), &cfg);
+        log.push(raised("esc1", 16, &got[0]));
+        let mut answer = event(
+            "ans1",
+            30,
+            "s",
+            Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
+                avoidable: None,
+                answer: "done".into(),
+                approve: false,
+                approves: None,
+                msg: "m".into(),
+            }),
+        );
+        answer.re = Some("esc1".into());
+        let mut alone = log.clone();
+        alone.push(answer.clone());
+        assert!(causes(&alone, 45).is_empty(), "the card named it");
+        log.extend(refused_start("sp8", 20, "agent:h/s/rv8", "o/other", 8));
+        assert!(causes(&log, 40).is_empty(), "one open card");
+        log.push(answer);
+        let got = escalations(&fold(&log), "h", at(45), &cfg);
+        let [Step::Raise { question, .. }] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert!(question.contains("o/other"), "{question}");
     }
 
     /// #3346: a snapshot from before the mark still loads, and an unmarked record writes none.
