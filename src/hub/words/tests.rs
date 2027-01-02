@@ -43,7 +43,7 @@ fn agent_says(h: &mut Hub, by: &str, body: Known) -> Result<Accepted, Reject> {
 fn person_says(h: &mut Hub, body: Known) {
     let mut e = Envelope::new(board_operator(), "project:p", body);
     if matches!(e.body, Known::AskAnswered(_)) {
-        e.re = Some(e.id.clone());
+        e.re = Some(raised(h, &[]));
     }
     h.append_all(vec![checked(e).unwrap()]).unwrap();
 }
@@ -500,13 +500,19 @@ fn start_new(h: &mut Hub, text: &str) -> String {
 }
 
 /// A card with `options`, answered by the person with `answer`.
-fn card(h: &mut Hub, options: &[&str], answer: &str) {
+/// A card the coordinator raised: its id.
+fn raised(h: &mut Hub, options: &[&str]) -> String {
     let raw = serde_json::json!({"type": "ask.raised", "data": {
         "question": "How shall the shop begin?", "options": options}});
     let body: Known = serde_json::from_value(raw).unwrap();
     let raised = Envelope::new(agent(ROOT), "project:p", body).task("task:p/1");
     let id = raised.id.clone();
     h.append_all(vec![checked(raised).unwrap()]).unwrap();
+    id
+}
+
+fn card(h: &mut Hub, options: &[&str], answer: &str) {
+    let id = raised(h, options);
     let mut e = Envelope::new(board_operator(), "project:p", answered(answer));
     e.re = Some(id);
     h.append_all(vec![checked(e).unwrap()]).unwrap();
@@ -745,4 +751,59 @@ fn a_line_that_dictated_the_new_words_accepts_them_though_it_is_older() {
         let why = answers(&mut h, ROOT, &p, acceptance(Some(said))).unwrap_err();
         assert!(why.contains("were proposed"), "{line}: {why}");
     }
+}
+
+/// Who wrote a sentence first decides: what the person wrote before any agent, agents quote.
+#[test]
+fn what_the_person_wrote_first_stays_theirs_when_an_agent_repeats_it() {
+    let words = "Close the goal now.";
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(2));
+    // The first line is older than the goal, and still says who wrote it first.
+    let mut h = hub(false);
+    pane(&mut h, ROOT, Speaker::Person, words);
+    tick();
+    noted(&mut h, LEAD, words);
+    tick();
+    h.state.goals.get_mut("goal:a").unwrap().made = chrono::Utc::now();
+    tick();
+    pane(&mut h, ROOT, Speaker::Person, words);
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap();
+    // The agent first: typed twice, it is refused all the same.
+    let mut h = hub(false);
+    noted(&mut h, LEAD, words);
+    tick();
+    pane(&mut h, ROOT, Speaker::Person, words);
+    pane(&mut h, ROOT, Speaker::Person, words);
+    let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap_err();
+    assert!(why.contains("an agent wrote"), "{why}");
+}
+
+/// A pressed option is the asker's wording: it ends no goal.
+#[test]
+fn a_pressed_option_ends_no_goal_and_the_note_under_it_does() {
+    let option = "Close the goal now.";
+    let mut h = hub(false);
+    card(&mut h, &[option], option);
+    assert!(end(&mut h, ROOT, GoalOutcome::Dropped, Some(option)).is_err());
+    let note = "And tell the lead why.";
+    card(&mut h, &[option], &format!("{option} — {note}"));
+    assert!(end(&mut h, ROOT, GoalOutcome::Dropped, Some(option)).is_err());
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(note)).unwrap();
+}
+
+/// The person, an agent's tell with their sentence, the proposal, the person again.
+#[test]
+fn an_agents_tell_between_two_of_the_persons_lines_takes_nothing_from_the_second() {
+    let said = "Keep the old words.";
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(2));
+    let mut h = hub(false);
+    pane(&mut h, ROOT, Speaker::Person, said);
+    tick();
+    let e = Envelope::new(agent(LEAD), "project:p", tell(ROOT, "INFO", said));
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    tick();
+    let p = new_words(&mut h, ROOT);
+    tick();
+    pane(&mut h, ROOT, Speaker::Person, said);
+    answers(&mut h, ROOT, &p, refusal(Some(said))).unwrap();
 }

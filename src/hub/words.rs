@@ -202,6 +202,21 @@ fn typed_answer(options: &[String], answer: &str) -> Option<String> {
 }
 
 impl Hub {
+    /// [`persons_words`], with an answer on a card cut to what they typed: a pressed option is
+    /// the asker's wording and proves nothing for another card or goal.
+    fn persons_said(&self, r: &event::Event, text: Option<&str>, pane: &str) -> Option<String> {
+        let said = persons_words(r, text, pane)?;
+        if !matches!(r.body, event::Body::Known(Known::AskAnswered(_))) {
+            return Some(said);
+        }
+        // An ask that cannot be read leaves no telling whose the wording is.
+        let asked = self.store.event(r.re.as_deref()?).ok()??;
+        let event::Body::Known(Known::AskRaised(ask)) = asked.body else {
+            return None;
+        };
+        typed_answer(&ask.options, &said)
+    }
+
     /// A goal an agent ends: the coordinator alone, on words the person wrote. A proposed goal
     /// may be dropped without any, as before.
     pub(super) fn refuses_close(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
@@ -256,7 +271,7 @@ impl Hub {
             &format!("{goal} was made or reopened"),
             "its lead asks the person with a card (`agent-fleet goal close`), or quote the \
              sentence they wrote",
-            |r, text| persons_words(r, text, by),
+            |r, text| self.persons_said(r, text, by),
         )
     }
 
@@ -311,9 +326,14 @@ impl Hub {
         // stand in it.
         let mut dictated = vec![p.text.as_str()];
         dictated.extend(p.known.as_deref());
+        // Not one from before the words that stand: they may have moved on since.
+        let stands_since = (self.state.goals.get(goal))
+            .and_then(|g| g.versions.last())
+            .map_or(chrono::DateTime::<chrono::Utc>::MIN_UTC, |v| v.at);
         let theirs = |r: &event::Event, text: Option<&str>| {
-            let said = persons_words(r, text, by)?;
-            let dictates = !refused && dictated.iter().all(|new| whole_in(&said, new));
+            let said = self.persons_said(r, text, by)?;
+            let dictates =
+                !refused && r.ts > stands_since && dictated.iter().all(|new| whole_in(&said, new));
             (r.ts > proposed || dictates).then_some(said)
         };
         self.quoted(
@@ -347,15 +367,7 @@ impl Hub {
             .flatten()
             .fold(g.made, std::cmp::Ord::max);
         let theirs = |r: &event::Event, text: Option<&str>| {
-            let mut said = persons_words(r, text, by)?;
-            if let event::Body::Known(Known::AskAnswered(_)) = r.body {
-                // An ask that cannot be read leaves no telling whose the wording is.
-                let asked = self.store.event(r.re.as_deref()?).ok()??;
-                let event::Body::Known(Known::AskRaised(ask)) = asked.body else {
-                    return None;
-                };
-                said = typed_answer(&ask.options, &said)?;
-            }
+            let said = self.persons_said(r, text, by)?;
             // Words from before a reopen, or before they asked for the questions, count for
             // nothing, wherever they stand.
             let beside = g.reopened.is_none()
@@ -401,7 +413,7 @@ impl Hub {
                 "one word is no order, so {goal} stays as it is: {instead}"
             )));
         }
-        let since = from.max(chrono::Utc::now() - chrono::Duration::days(DAYS));
+        let since = chrono::Utc::now() - chrono::Duration::days(DAYS);
         let records = self
             .store
             .persons_records(by, since, LOOKED)
@@ -409,7 +421,7 @@ impl Hub {
         let short = count < FEW;
         // The records that say it, the newest first.
         let mut found = (records.iter()).filter(|(r, text)| {
-            r.ts > since
+            r.ts > since.max(from)
                 && theirs(r, text.as_deref()).is_some_and(|said| match short {
                     true => is_all_of(&said, words),
                     false => whole_in(&said, words),
@@ -432,22 +444,32 @@ impl Hub {
                 ),
             }));
         };
-        // The board and a card are theirs. A pane also takes what somebody pasted, so of its
-        // lines the oldest is asked about: what was written before it was before the others too.
+        // The board and a card are theirs. A pane also takes what somebody pasted, so for a
+        // quote found in pane lines alone, who wrote each sentence first is asked.
         let pane = |r: &event::Event| matches!(&r.body, event::Body::Known(Known::SaidKept(_)));
-        let mut oldest = &newest.0;
-        for (r, _) in std::iter::once(newest).chain(found) {
-            if !pane(r) {
-                return Ok(());
-            }
-            oldest = r;
+        if !std::iter::once(newest).chain(found).all(|(r, _)| pane(r)) {
+            return Ok(());
         }
-        let since = chrono::Utc::now() - chrono::Duration::days(AGENTS_DAYS);
-        for sentence in sentences(words) {
-            if self.agent_wrote(&sentence, since, &oldest.id)? {
+        let agents = chrono::Utc::now() - chrono::Duration::days(AGENTS_DAYS);
+        for (at, sentence) in sentences(words).iter().enumerate() {
+            // Of all they wrote, whatever its date against the goal: what they said before any
+            // agent did, the agents quote.
+            let first = (records.iter().rev()).find(|(r, text)| {
+                r.ts > since
+                    && (self.persons_said(r, text.as_deref(), by)).is_some_and(|said| {
+                        match at == 0 && short {
+                            true => is_all_of(&said, sentence),
+                            false => whole_in(&said, sentence),
+                        }
+                    })
+            });
+            let Some((first, _)) = first else {
+                continue; // The whole quote, over lines that are each their own.
+            };
+            if self.agent_wrote(sentence, agents, &first.id)? {
                 return Err(Reject::Conflict(format!(
-                    "an agent wrote \"{sentence}\" before the line in your pane that says it, and \
-                     a short text somebody pasted there looks like one they typed, so {goal} stays \
+                    "an agent wrote \"{sentence}\" before any line of theirs said it, and a short \
+                     text somebody pasted in your pane looks like one they typed, so {goal} stays \
                      as it is: ask with a card, or they press on the board"
                 )));
             }
