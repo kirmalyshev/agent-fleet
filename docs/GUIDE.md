@@ -787,7 +787,11 @@ same proofs of its work. All of these must hold, and one that fails or cannot be
 The whole directory goes, ignored files such as `.env` included; the branch stays (`dev clean`
 deletes it when it is finished). That holds for a tree with changed files the default branch has too,
 and for it no card asks first: what its last commit's own `.gitignore` files ignore (an `.env`,
-caches) goes with it. `dev ls` says `keep: goes in <time>` for a tree only the idle time
+caches) goes with it. The host's log and the sweep's report name the ignored files with a secret's
+name (`.env`, `*.pem`, `*.key` and the like), the notes (`*.md`) and the pictures and recordings
+(`*.png`, `*.pdf`, `*.mp4` and the like) that were only in the tree, differed from the checkout's or
+could not be compared: 20 at most, and never what is in them. Notes and pictures in caches and built
+folders are left out. `dev ls` says `keep: goes in <time>` for a tree only the idle time
 keeps. A tree with any other uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
 with its size and the reason. So is one with a change `git status` does not show, as git was told
 not to look at the file (`git update-index --assume-unchanged` or `--skip-worktree`); a file a

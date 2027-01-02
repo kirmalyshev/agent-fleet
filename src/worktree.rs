@@ -1465,6 +1465,13 @@ pub(crate) async fn reap_by(
             )))
         })?;
     }
+    // Before the last look at the tree: reading the files may take a while.
+    let (tree, checkout) = (PathBuf::from(path), repo.to_path_buf());
+    let going =
+        tokio::task::spawn_blocking(move || crate::sweep::proof::ignored_going(&tree, &checkout));
+    let going = going
+        .await
+        .unwrap_or_else(|_| Some("the ignored files that went with it are not known".into()));
     if let Some(proof) = &landed {
         put_back(Path::new(path), proof, probe).await?;
     }
@@ -1480,16 +1487,16 @@ pub(crate) async fn reap_by(
             .map(|()| left)
             .map_err(|e| Idle::Keep(e.remove_failed())),
     };
-    let Some(proof) = landed else {
-        return gone.map(|note| (unseen, note));
-    };
     match gone {
         Ok(note) => {
-            let notes: Vec<String> = [Some(proof.said()), note].into_iter().flatten().collect();
-            Ok((unseen, Some(notes.join("; "))))
+            let notes = [landed.map(|proof| proof.said()), note, going];
+            let notes: Vec<String> = notes.into_iter().flatten().collect();
+            Ok((unseen, (!notes.is_empty()).then(|| notes.join("; "))))
         }
         Err(why) => {
-            if let Some(said) = crate::sweep::deletions::PutBack::said(path) {
+            if landed.is_some()
+                && let Some(said) = crate::sweep::deletions::PutBack::said(path)
+            {
                 eprintln!("agent-fleet: {path} stays: {said}");
             }
             Err(why)
@@ -3851,6 +3858,82 @@ mod tests {
         ] {
             assert!(note.contains(part), "{note}");
         }
+    }
+
+    /// #3100: a tree goes with what it ignores, clean or not; the note names the secret files,
+    /// the notes and the pictures the checkout does not have so, and nothing of what is in them.
+    #[tokio::test]
+    async fn the_note_of_a_removal_names_the_ignored_files_that_went_with_the_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        for files in [0, 3] {
+            let (_dir, repo, tree) = landed_tree(files);
+            let put = |at: &Path, f: &str, text: &str| {
+                let f = at.join(f);
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, text).unwrap();
+            };
+            let at = Path::new(&tree);
+            for (f, here, there) in [
+                (".env", "KEY=same", "KEY=same"),
+                ("app/.env", "KEY=hers", "KEY=mine"),
+                ("shut/.env", "KEY=shut", "KEY=shut"),
+                ("gen/out", "one", "two"),
+            ] {
+                put(&repo, f, here);
+                put(at, f, there);
+            }
+            put(at, "src/.env", "KEY=alone");
+            put(at, "gen/login.md", "KEY of the test login");
+            put(at, "gen/.pytest_cache/README.md", "made");
+            put(at, "gen/dist/README.md", "made");
+            put(at, "gen/dialog.PNG", "a picture");
+            put(at, "gen/dist/logo.png", "made");
+            let shut = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(at.join("shut/.env"), shut).unwrap();
+            // Root reads it all the same.
+            let is_shut = std::fs::read(at.join("shut/.env")).is_err();
+
+            let (_, note) = reaped(&repo, &tree).await.unwrap();
+            assert!(!at.exists(), "it keeps nothing");
+            let note = note.unwrap();
+            for part in [
+                r#""app/.env" differs"#,
+                r#""src/.env" only there"#,
+                r#""gen/login.md" only there"#,
+                r#""gen/dialog.PNG" only there"#,
+            ] {
+                assert!(note.contains(part), "{files}: {part}: {note}");
+            }
+            let unread = note.contains(r#""shut/.env" cannot be read"#);
+            assert_eq!(unread, is_shut, "{files}: {note}");
+            assert!(!note.contains(r#"".env""#), "the same there: {note}");
+            assert!(!note.contains("gen/out") && !note.contains("KEY"), "{note}");
+            for made in ["README", "logo"] {
+                assert!(!note.contains(made), "nobody made it by hand: {note}");
+            }
+            assert_eq!(note.contains("already on the default branch"), files > 0);
+        }
+        // However many pictures there are, the secret and the note come first.
+        let (_dir, repo, tree) = landed_tree(0);
+        let shots = Path::new(&tree).join("gen");
+        std::fs::create_dir_all(shots.join("z")).unwrap();
+        for n in 0..25 {
+            std::fs::write(shots.join(format!("{n:02}.png")), "a picture").unwrap();
+        }
+        std::fs::write(shots.join("z/.env"), "KEY").unwrap();
+        std::fs::write(shots.join("z/told.md"), "a note").unwrap();
+        let note = reaped(&repo, &tree).await.unwrap().1.unwrap();
+        let first =
+            r#"went with it: "gen/z/.env" only there, "gen/z/told.md" only there, "gen/00.png""#;
+        assert!(note.contains(first), "{note}");
+        assert!(note.ends_with(" and 7 more"), "{note}");
+
+        let (_dir, repo, tree) = landed_tree(0);
+        assert_eq!(
+            reaped(&repo, &tree).await.unwrap().1,
+            None,
+            "nothing to say"
+        );
     }
 
     /// #3100: each of these keeps the tree, and every file in it as it was.
