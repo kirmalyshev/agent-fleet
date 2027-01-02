@@ -24,7 +24,8 @@ const WORDS = {happened: 'It has happened: go on.', without: 'Go on without it.'
 type Sent = {token: string; skew: number; now: number};
 const Grey = ({children}: {children: ReactNode}) => <Text type="supporting" color="secondary" wordBreak="break-word">{children}</Text>;
 
-/** A whole line that opens what is under it. */
+/** A whole line that opens what is under it. Our own button: the library's holds a short label, not a
+ *  goal's name that wraps with its number. */
 export function Folder({isOpen, onToggle, isEnd, children}: {isOpen: boolean; onToggle: () => void; /** The arrow is at the line's end. */ isEnd?: boolean; children: ReactNode}) {
   const {isMobile} = useAppShellMobile();
   const arrow = <span style={{flexShrink: 0, paddingBlockStart: 2}}><Icon icon={isOpen ? ChevronDown : ChevronRight} size="sm" color="secondary" /></span>;
