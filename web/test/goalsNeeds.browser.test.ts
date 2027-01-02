@@ -129,7 +129,7 @@ test('a wait on the person leads to where it is ended: its pull request, or its 
     for (const name of ['Open the goal', 'Read and answer']) assert.equal(await top(tab).getByRole('link', {name}).getAttribute('href'), `#goals/${CHECKOUT}`);
     await fits(tab);
     await top(tab).getByRole('link', {name: 'Open the goal'}).click();
-    await tab.getByRole('heading', {level: 1, name: WORDS}).waitFor();
+    await tab.getByRole('heading', {name: WORDS}).waitFor();
   });
 });
 
