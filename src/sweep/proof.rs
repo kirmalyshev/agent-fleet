@@ -98,6 +98,111 @@ pub(crate) fn is_secret_name(path: &str) -> bool {
         || [".env", ".pem", ".key"].iter().any(|e| name.ends_with(e))
 }
 
+/// What a file git ignores is to the person whose tree goes, in the order they are told of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Going {
+    Secret,
+    Note,
+    /// Or a recording.
+    Picture,
+}
+
+const PICTURES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "webm", "mp4", "pdf"];
+
+/// By name alone. A note or a picture counts only outside caches and built folders:
+/// `.pytest_cache` has a `README.md` of its own.
+fn going(path: &str) -> Option<Going> {
+    if is_secret_name(path) {
+        return Some(Going::Secret);
+    }
+    let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let made =
+        |d: &str| d.ends_with("cache") || ["build", "dist", "coverage", "vendor"].contains(&d);
+    if dirs.split('/').any(made) {
+        return None;
+    }
+    match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "md" => Some(Going::Note),
+        end => PICTURES.contains(&end).then_some(Going::Picture),
+    }
+}
+
+/// An ignored file of a worktree that its checkout does not have as it is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unlike {
+    path: String,
+    what: Going,
+    cmp: Cmp,
+}
+
+impl Unlike {
+    pub(crate) fn is_picture(&self) -> bool {
+        self.what == Going::Picture
+    }
+}
+
+/// How many ignored files one line names.
+const GOING_NAMED: usize = 20;
+/// How long git may take to list the ignored files.
+const LIST_LIMIT: Duration = Duration::from_secs(60);
+
+/// The secret files, notes and pictures git ignores in the worktree `tree` that `checkout` does
+/// not have as they are there, or that could not be compared; the secrets first. Blocking.
+pub(crate) fn unlike_ignored(tree: &Path, checkout: &Path) -> Result<Vec<Unlike>, String> {
+    let tree = real(tree);
+    let list = crate::git::untrusted(&tree, &IGNORED);
+    let list = crate::kill::limited_sync(list, LIST_LIMIT)
+        .ok()
+        .filter(|o| o.status.success())
+        .ok_or("git could not list them")?;
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    // In this order they are compared too: the bound on that is spent on the secrets first.
+    let mut told: Vec<(Going, &str)> = (list.split('\0'))
+        .filter(|rel| super::copies::regenerable_dir(rel).is_none())
+        .filter_map(|rel| Some((going(rel)?, rel)))
+        .collect();
+    told.sort();
+    let mut left = Budget::new();
+    Ok((told.into_iter())
+        .map(|(what, rel)| Unlike {
+            path: rel.to_string(),
+            what,
+            cmp: compare_at(&tree, checkout, rel, &mut left),
+        })
+        .filter(|u| u.cmp != Cmp::Equal)
+        .collect())
+}
+
+/// `"app/.env" differs, "shot.png" only there`: names alone, `GOING_NAMED` of them.
+pub(crate) fn name_unlike(files: &[Unlike]) -> String {
+    let named: Vec<String> = (files.iter().take(GOING_NAMED))
+        .map(|u| match u.cmp {
+            Cmp::OnlyInCopy => format!("{:?} only there", u.path),
+            cmp => format!("{:?} {cmp}", u.path),
+        })
+        .collect();
+    let more = match files.len().saturating_sub(GOING_NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!("{}{more}", named.join(", "))
+}
+
+/// The line on the ignored files that go with the worktree `tree`. Asked before a removal and said
+/// after it; it keeps nothing. `None`: there is none. Blocking.
+pub(crate) fn ignored_going(tree: &Path, checkout: &Path) -> Option<String> {
+    match unlike_ignored(tree, checkout) {
+        Ok(files) if files.is_empty() => None,
+        Ok(files) => Some(format!(
+            "ignored files unlike the checkout's went with it: {}",
+            name_unlike(&files)
+        )),
+        Err(why) => Some(format!(
+            "the ignored files that went with it are not known: {why}"
+        )),
+    }
+}
+
 /// Git's answer, or words with nothing of its output: a remote's URL can hold a token.
 async fn say(dir: &Path, args: &[&str]) -> Result<String, String> {
     ask(dir, args)
@@ -636,20 +741,31 @@ fn compare(ours: &Path, theirs: &Path, left: &mut Budget) -> Cmp {
     }
 }
 
+const IGNORED: [&str; 5] = [
+    "ls-files",
+    "-z",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+];
+
+/// The file `rel` of `dir` against the checkout's.
+fn compare_at(dir: &Path, checkout: &Path, rel: &str, left: &mut Budget) -> Cmp {
+    let theirs = checkout.join(rel);
+    // A file of the checkout that lies in the copy is no second one.
+    match theirs.parent().is_some_and(|p| real(p).starts_with(dir)) {
+        true => Cmp::OnlyInCopy,
+        false => compare(&dir.join(rel), &theirs, left),
+    }
+}
+
 /// The ignored files of `dir`, outside build output, against `checkout`: how its secret files
 /// compare, and the failing proof.
 pub(super) async fn compare_ignored(
     dir: &Path,
     checkout: &Path,
 ) -> (Vec<(String, Cmp)>, Option<String>) {
-    let args = [
-        "ls-files",
-        "-z",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-    ];
-    let list = match say(dir, &args).await {
+    let list = match say(dir, &IGNORED).await {
         Ok(list) => list,
         Err(why) => return (Vec::new(), Some(why)),
     };
@@ -665,13 +781,7 @@ pub(super) async fn compare_ignored(
                 nested.get_or_insert_with(|| format!("holds another repository: {rel}"));
                 continue;
             }
-            let theirs = checkout.join(rel);
-            // A file of the checkout that lies in the copy is no second one.
-            let inside = theirs.parent().is_some_and(|p| real(p).starts_with(&dir));
-            let cmp = match inside {
-                true => Cmp::OnlyInCopy,
-                false => compare(&dir.join(rel), &theirs, &mut left),
-            };
+            let cmp = compare_at(&dir, &checkout, rel, &mut left);
             if is_secret_name(rel) {
                 env.push((rel.to_string(), cmp));
             }

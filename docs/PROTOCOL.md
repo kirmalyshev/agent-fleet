@@ -2878,7 +2878,8 @@ in the 30 s that all trees of a pass share, refuses for that pass. Nothing found
 deleted, and the answer says that a database on a shared server, or a volume, may remain.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
-does (#913) — the same locked retire, which stops on uncommitted work and rings the lead. A retire
+does (#913) — the same locked retire, which saves uncommitted work as a patch and, where it cannot
+(Unsaved work at a retire, below), stays and rings the lead. A retire
 a rule asked also stops, before any pane closes, on a HEAD with commits on no remote that no merged
 PR holds, a local branch or not (#2215; a reviewer's HEAD its remote advertises counts as on it);
 a push or the merge ends that, and a `retire` by name is judged as before. In a repository that names
@@ -2953,6 +2954,25 @@ machine fleet.toml that cannot be read or parsed turns the `task.ended` retire o
 repository of that host, and `doctor` names the key (`watch`). Lead rings and the
 `review.recorded` retire are unaffected. `[idle.repos]` in a repository's own file is ignored,
 though a bad one there keeps that file from loading.
+
+**Unsaved work at a retire** (#2567). A `retire.requested` with no `decide`, and a `retire --worktree`
+with none, save what is uncommitted as a patch and remove the tree: `retire.result` `stashed`, as
+after `decide` `stash`; no event or field is new. Every patch is written with mode 0600 under no name,
+synced, read back, applied to HEAD in an index and a folder of its own (0700), and each changed path
+compared with the disk (bytes, executable bit, link target, absence) before the file gets its name; a
+version staged and changed again is a second patch (`-staged`), proved against the index. Any failure
+leaves no patch and keeps the tree. Work in a submodule, an untracked repository, a conflict and a file
+staged though git ignores it keep it too, whoever asks. With no `decide` so do, in a tree with changes,
+an ignored secret or note (`*.md`) the main checkout does not have as it is there or that could not be
+compared, and a secret that is new or changed against HEAD, on disk or in the index alone, tracked or
+not; a deleted one does not. All of it is asked before the pane closes and again
+after the last process left. The refusal names files, never what is in them, and goes to the lead as
+`BLOCKED`; `retire --worktree` writes that tell itself, as whoever ran it, unless that is the lead. The
+answer names up to 20 ignored secrets, notes and pictures that went and are not as in the main checkout;
+the sweep's does not yet. A give-up, a closed pane's own retire, a tree with no owner, a lost agent's
+and `trees.requested` save nothing and keep a dirty tree, as before. The agent's second trees on the
+host are each judged alone, and once more right before each goes; the lead gets a `BLOCKED` for one that
+unsaved work keeps, also when the retire itself is answered ok.
 
 ## Marks of CI time
 
@@ -6891,7 +6911,7 @@ from the checkout, in the caller's process group (it holds the lock's file descr
 the script removes the tree. One that exits non-zero, runs too long, may not run or leaves the tree
 keeps it and its branch; after one that ran too long the repository's other trees wait for the next
 pass. No `--decide` is ever passed. Before any of them the removal takes the retire locks and
-refuses a tree with real uncommitted changes, as `agent-fleet retire` does; the pre-spawn stale
+refuses a tree with real uncommitted changes; the pre-spawn stale
 sweep does the same and runs no script.
 
 **Cleaning worktrees.** `agent-fleet dev ls|clean [--repo owner/repo]` reads the

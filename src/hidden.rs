@@ -76,6 +76,16 @@ fn words(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
+/// A folder of its owner's alone that goes with the value; one a cut process leaves is removed as a
+/// copy's is.
+pub(crate) fn scratch() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(COPIES)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
 /// The copy of `tree`'s index with the marks off; `None` when it marks nothing that could hide
 /// a change, and git's own answers are whole.
 pub(crate) fn copy(tree: &Path) -> Result<Option<Copy>, String> {
@@ -203,17 +213,6 @@ pub(crate) fn changed(tree: &Path) -> Result<Vec<String>, String> {
         Some(copy) => differing(tree, &copy.index(), &copy.marked),
         None => Ok(Vec::new()),
     }
-}
-
-/// Those of `tree`'s hidden changes that `index`, a scratch one a patch was applied to, does not
-/// hold as they are on disk.
-pub(crate) fn missing_in(tree: &Path, index: &Path) -> Result<Vec<String>, String> {
-    let Some(copy) = copy(tree)? else {
-        return Ok(Vec::new());
-    };
-    let hidden = differing(tree, &copy.index(), &copy.marked)?;
-    let missing = differing(tree, index, &copy.marked)?;
-    Ok(missing.into_iter().filter(|p| hidden.contains(p)).collect())
 }
 
 fn named(files: &[String]) -> String {
