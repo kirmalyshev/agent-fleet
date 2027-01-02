@@ -31,22 +31,13 @@ pub struct LeftOut {
     pub setting: Option<String>,
 }
 
-impl State {
-    /// Only the host the agent runs on says it, and only of the session that is up: what an
-    /// earlier start had changes nothing.
-    pub(super) fn fold_tools(&mut self, e: &Event, k: &Known) {
-        let Known::AgentTools(d) = k else { return };
-        let now = self.agents.get(&d.agent);
-        if e.actor.id != format!("host:{}", d.host)
-            || now.is_none_or(|a| a.host != d.host || a.session != d.session)
-        {
-            return;
-        }
+impl Tools {
+    fn of(d: &crate::event::AgentTools, at: DateTime<Utc>) -> Self {
         let left = |w: &crate::event::Without| LeftOut {
             name: w.name.clone(),
             setting: w.setting.clone(),
         };
-        let tools = Tools {
+        Self {
             profile: d.profile.clone(),
             model: d.model.clone(),
             permissions: d.permissions.clone(),
@@ -54,9 +45,29 @@ impl State {
             servers: d.servers.clone(),
             folders: d.folders.clone(),
             without: d.without.iter().map(left).collect(),
-            at: e.ts,
-        };
-        self.tools.insert(d.agent.clone(), tools);
+            at,
+        }
+    }
+}
+
+impl State {
+    /// Only the host the agent runs on says it, and only of the session that is up: what an
+    /// earlier start had changes nothing.
+    // A `match`, as the test that compares a fold's arms with its dispatch reads arms.
+    #[allow(clippy::single_match)]
+    pub(super) fn fold_tools(&mut self, e: &Event, k: &Known) {
+        match k {
+            Known::AgentTools(d) => {
+                let now = self.agents.get(&d.agent);
+                if e.actor.id != format!("host:{}", d.host)
+                    || now.is_none_or(|a| a.host != d.host || a.session != d.session)
+                {
+                    return;
+                }
+                self.tools.insert(d.agent.clone(), Tools::of(d, e.ts));
+            }
+            _ => {}
+        }
     }
 }
 
