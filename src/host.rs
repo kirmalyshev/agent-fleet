@@ -1541,6 +1541,8 @@ impl Host {
                 _ = self.moving.report_now.notified() => {}
             }
             self.files_tick(&mut files_pruned).await;
+            // What a full disk kept from the notes of what this host typed.
+            crate::typed::flush(&self.cfg.data_dir);
             *self.health_step.lock().unwrap() = "sampling the disk";
             match rustix::fs::statvfs(&worktree_volume) {
                 Ok(s) => {
