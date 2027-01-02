@@ -655,6 +655,10 @@ async fn run_spawn(
             r.session
         );
     }
+    // Started without the check, it would lack what its work needs and nobody would know (#3377).
+    if r.needs.is_some() {
+        bail!("this host cannot check what the work needs (`needs`); nothing was made");
+    }
     let Some(checkout) = host.cfg.checkouts_now()?.remove(&r.repo) else {
         return Err(no_checkout(&r.repo));
     };
@@ -4525,6 +4529,7 @@ pub(crate) mod tests {
             held: None,
             renames: false,
             succeeds: false,
+            gives: false,
             scanned_at: None,
             heavy_running: None,
             heavy: None,
@@ -4600,6 +4605,7 @@ pub(crate) mod tests {
             takes_name: None,
             in_place: false,
             mcp: Vec::new(),
+            needs: None,
             why: String::new(),
         };
         let actor = || Actor {
@@ -4962,6 +4968,7 @@ profile = "devin"
             takes_name: None,
             in_place: false,
             mcp: Vec::new(),
+            needs: None,
             why: "t".into(),
         }
     }
@@ -9807,6 +9814,35 @@ profile = "devin"
         // The CLI asks the same before it writes the request.
         assert!(check_mcp_kind("sonnet", "claude", &["db".into()]).is_ok());
         assert!(check_mcp_kind("devin", "devin", &[]).is_ok());
+    }
+
+    /// #3377: a host that cannot check what the work needs starts nothing for it.
+    #[tokio::test]
+    async fn a_spawn_with_needs_is_refused_before_anything_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, stub) = run(dir.path(), &[]).await;
+        let mut r = req(None);
+        r.needs = Some(crate::event::Needs {
+            browser: true,
+            folders: Vec::new(),
+        });
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            &mut Default::default(),
+        )
+        .await;
+        let res = result(&host).unwrap();
+        let why = res.error.unwrap();
+        assert!(
+            !res.ok && why.contains("cannot check what the work needs"),
+            "{why}"
+        );
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
     }
 
     #[tokio::test]

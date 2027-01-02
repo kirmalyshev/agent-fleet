@@ -1615,6 +1615,7 @@ mod tests {
                     source: ExpectSource::Flag,
                 }),
                 mcp: Vec::new(),
+                needs: None,
                 why: "w".into(),
             })),
         )

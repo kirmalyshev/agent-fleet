@@ -3517,6 +3517,7 @@ profile = "work"
                     takes_name: None,
                     expect: None,
                     mcp: Vec::new(),
+                    needs: None,
                     why: String::new(),
                 },
                 "agent:h/s/lead".into(),
@@ -3617,6 +3618,7 @@ profile = "work"
                     takes_name: None,
                     in_place: false,
                     mcp: Vec::new(),
+                    needs: None,
                     why: "t".into(),
                 })),
             )

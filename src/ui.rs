@@ -2367,6 +2367,7 @@ mod tests {
                 held: None,
                 renames: false,
                 succeeds: false,
+                gives: false,
                 scanned_at: None,
                 heavy_running: None,
                 heavy: None,

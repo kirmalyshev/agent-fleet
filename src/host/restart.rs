@@ -603,18 +603,21 @@ impl Host {
         if right == Some(true) {
             return self.right_steps(id, agent, pane).await;
         }
-        let (mcp, widen) = match self.view() {
-            Ok(v) => v
-                .state
-                .restarts
-                .get(id)
-                .map(|r| (r.request.mcp.clone(), r.request.widen.clone())),
+        let (mcp, widen, more) = match self.view() {
+            Ok(v) => v.state.restarts.get(id).map(|r| {
+                let r = &r.request;
+                (r.mcp.clone(), r.widen.clone(), r.more.clone())
+            }),
             Err(e) => return refuse(format!("the request cannot be read: {e:#}")),
         }
         .unwrap_or_default();
         // A plain restart would answer a request to widen with a success it is not (#2894).
         if widen.is_some() {
             return refuse("this host does not widen a permission level; nothing was done");
+        }
+        // Nor one to give or take back what it cannot (#3377).
+        if more.is_some() {
+            return refuse("this host gives no folder and takes nothing back; nothing was done");
         }
         // What can never work is said at once, not after the wait.
         let plan = self.restart_plan(agent, pane, &mcp).await?;
@@ -1553,6 +1556,7 @@ mod tests {
             };
             let body = Known::RestartRequested(RestartRequested {
                 widen: None,
+                more: None,
                 agent: agent.into(),
                 host: "h".into(),
                 mcp: mcp.iter().map(|n| n.to_string()).collect(),
@@ -3398,6 +3402,7 @@ mod tests {
             host: "h".into(),
             mcp: Vec::new(),
             widen: None,
+            more: None,
         });
         let e = Envelope::new(by, "p", body).into_event();
         let id = e.id.clone();
@@ -3987,6 +3992,28 @@ mod tests {
         let got = f.answer(&id).await;
         assert_eq!(got.outcome, RestartOutcome::Refused, "{}", got.text);
         assert!(got.text.contains("does not widen"), "{}", got.text);
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+    }
+
+    /// #3377: a request to give a folder or to take a tool back is refused by a host that cannot,
+    /// before anything is typed.
+    #[tokio::test]
+    async fn a_request_for_more_is_refused_and_nothing_is_typed() {
+        let f = fx(|_| {}).await;
+        let asked: RestartRequested = serde_json::from_value(json!({ "agent": AGENT, "host": "h",
+            "more": { "folders": ["/d/pictures"], "drop": ["db"] } }))
+        .unwrap();
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let e = Envelope::new(by, "p", Known::RestartRequested(asked)).into_event();
+        let id = e.id.clone();
+        f.append(e);
+        f.host.restarts_serve().await;
+        let got = f.answer(&id).await;
+        assert_eq!(got.outcome, RestartOutcome::Refused, "{}", got.text);
+        assert!(got.text.contains("gives no folder"), "{}", got.text);
         assert!(f.fake.lock().unwrap().prompts.is_empty());
     }
 

@@ -4545,6 +4545,7 @@ esac
                 takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
+                needs: None,
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {sha8}; profile devin has review = \"sonnet\""
                 ),

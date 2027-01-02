@@ -551,6 +551,7 @@ pub fn handoff_request(
         } else {
             Vec::new()
         },
+        needs: old.needs.clone(),
         why,
     })
 }

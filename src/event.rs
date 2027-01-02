@@ -231,6 +231,8 @@ pub enum Known {
     AgentDown(AgentDown),
     #[serde(rename = "agent.cleared")]
     AgentCleared(AgentCleared),
+    #[serde(rename = "agent.tools")]
+    AgentTools(Box<AgentTools>),
     #[serde(rename = "host.health")]
     HostHealth(Box<HostHealth>),
     #[serde(rename = "agent.usage")]
@@ -1876,6 +1878,48 @@ pub struct AgentCleared {
     pub agent: String,
 }
 
+/// What an agent's program was started with, and what was left out (#3377): names only, never a
+/// variable, the value of an argument or the path of a file that holds a key. Written by its host
+/// at a start and a restart. Read now, written by nothing yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTools {
+    pub agent: String,
+    pub host: String,
+    /// The `agent.up` id it is about; the fold refuses another session's.
+    pub session: String,
+    /// Absent, as each field here: the host cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The permission level, in the words of `Asking::level`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<String>,
+    /// The browser tools it has, by name; empty: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<Vec<String>>,
+    /// The MCP servers it has, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<String>>,
+    /// The folders it was given to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<String>>,
+    /// What the machine has and the agent does not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<Without>,
+}
+
+/// One tool an agent was started without.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Without {
+    pub name: String,
+    /// The setting that took it away, e.g. `profiles.<name>.browser`; absent: nobody named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setting: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDown {
@@ -1940,6 +1984,10 @@ pub struct HostHealth {
     /// whose replica would keep two ids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub succeeds: Option<bool>,
+    /// The host does what `needs` of a spawn and `more` of a restart ask (#3377). Absent from a
+    /// host that refuses both. Read now, written by nothing yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gives: Option<bool>,
     /// When the host's last worktree scan began, sent after that scan's `worktree.state` and
     /// `worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent
     /// from an older host; no writer sends it yet (wire phase 1).
@@ -3242,6 +3290,10 @@ pub struct SpawnRequested {
     /// looks them up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    /// What the work needs besides, which the host checks before it makes anything (#3377). Read
+    /// now, written by nothing yet: a host that reads it and cannot check it refuses the spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Needs>,
     /// Every step of the routing decision, for the views.
     pub why: String,
     /// The kind of work the requester named; the profile is chosen by it (#2823). Read now,
@@ -3256,6 +3308,18 @@ pub struct SpawnRequested {
     /// analysis (#2823). Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+}
+
+/// What a spawn's work needs besides its MCP servers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Needs {
+    /// Browser tools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser: bool,
+    /// Folders on the agent's host that it may read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
 }
 
 /// Where a requested agent starts, see [`SpawnRequested::place`].
@@ -3504,6 +3568,22 @@ pub struct RestartRequested {
     /// writer writes it: a host that reads it and cannot do it refuses the restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widen: Option<Widen>,
+    /// What else changes in what the agent may use (#3377). Read now, written by nothing yet: a
+    /// host that reads it and cannot do it refuses the restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<More>,
+}
+
+/// What a restart changes besides the MCP servers it adds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct More {
+    /// Folders on the agent's host that it may read from now on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
+    /// MCP servers, by exact name, and folders that were given and are taken back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop: Vec<String>,
 }
 
 /// Two permission levels of one program, each as `Asking::level` words it.
@@ -4224,6 +4304,7 @@ impl Known {
             Self::AgentSeen(_) => "agent.seen",
             Self::AgentDown(_) => "agent.down",
             Self::AgentCleared(_) => "agent.cleared",
+            Self::AgentTools(_) => "agent.tools",
             Self::HostHealth(_) => "host.health",
             Self::AgentUsage(_) => "agent.usage",
             Self::AgentRole(_) => "agent.role",
@@ -4329,6 +4410,7 @@ impl Known {
             | Self::AgentSeen(_)
             | Self::AgentDown(_)
             | Self::AgentCleared(_)
+            | Self::AgentTools(_)
             | Self::HostHealth(_)
             | Self::AgentUsage(_)
             | Self::WorktreeState(_)
@@ -5576,6 +5658,41 @@ mod tests {
         let r: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
         assert!(r.mcp.is_empty());
         assert_eq!(serde_json::to_value(&r).unwrap(), old);
+    }
+
+    /// #3377, wire phase 1: each new field is read, and absent it is not written.
+    #[test]
+    fn what_a_spawn_a_restart_and_a_host_say_of_tools_is_read_and_the_old_shape_kept() {
+        fn reads<T>(old: serde_json::Value, key: &str, value: serde_json::Value)
+        where
+            T: Serialize + serde::de::DeserializeOwned,
+        {
+            let read: T = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&read).unwrap(), old);
+            let mut new = old;
+            new[key] = value;
+            let read: T = serde_json::from_value(new.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&read).unwrap(), new);
+        }
+        let json = |t: &str| serde_json::from_str(t).unwrap();
+        reads::<RestartRequested>(
+            json(r#"{"agent": "agent:h/s/a", "host": "h"}"#),
+            "more",
+            json(r#"{"folders": ["/d/pictures"], "drop": ["db"]}"#),
+        );
+        reads::<SpawnRequested>(
+            json(
+                r#"{"name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+                    "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "w"}"#,
+            ),
+            "needs",
+            json(r#"{"browser": true, "folders": ["/d/pictures"]}"#),
+        );
+        reads::<HostHealth>(
+            json(r#"{"host": "h", "disk_free": 1, "disk_total": 2, "agents": 0}"#),
+            "gives",
+            json("true"),
+        );
     }
 
     #[test]

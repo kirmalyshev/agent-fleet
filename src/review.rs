@@ -1384,6 +1384,7 @@ After posting the review comment and before closing the task, record its evidenc
             takes_name: None,
             expect: None,
             mcp: Vec::new(),
+            needs: None,
             why: format!(
                 "{worker} READY {slug}#{pr} at {sha}; profile {}{MADE}{rv:?}",
                 w.profile

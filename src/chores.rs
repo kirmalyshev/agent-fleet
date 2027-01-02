@@ -1893,6 +1893,7 @@ mod tests {
             takes_name: None,
             in_place: false,
             mcp: Vec::new(),
+            needs: None,
             why: String::new(),
         };
         let mut st = State::default();
@@ -1971,6 +1972,7 @@ mod tests {
                 takes_name: None,
                 in_place: false,
                 mcp: Vec::new(),
+                needs: None,
                 why: String::new(),
             };
             crate::state::Spawn::requested(req, String::new(), String::new(), t(since))
@@ -2468,6 +2470,7 @@ mod tests {
                 behind_since: None,
                 renames: None,
                 succeeds: None,
+                gives: None,
                 scanned_at: None,
                 heavy_running: None,
                 heavy: None,

@@ -302,6 +302,7 @@ impl State {
             Known::AgentState(d) => earlier(&mut d.agent, d.session.as_deref()),
             Known::AgentDown(d) => earlier(&mut d.agent, d.session.as_deref()),
             Known::AgentUsage(d) => earlier(&mut d.agent, d.session.as_deref()),
+            Known::AgentTools(d) => earlier(&mut d.agent, Some(&d.session)),
             _ => {}
         }
         match &mut e.body {
@@ -309,6 +310,7 @@ impl State {
             Known::MsgDelivered(m) => swap(&mut m.to),
             Known::DepAdded(d) | Known::DepRemoved(d) => swap(&mut d.on),
             Known::AgentCleared(d) => swap(&mut d.agent),
+            Known::AgentTools(d) => swap(&mut d.agent),
             Known::GoalGiven(d) => swap(&mut d.lead),
             Known::BlockerRaised(d) => {
                 if let Some(agent) = d.agent.as_mut() {

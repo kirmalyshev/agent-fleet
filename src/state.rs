@@ -87,6 +87,7 @@ pub use sweeps::KeptItem;
 pub use untaken::{Asked as AskedHost, MERGE_WAIT, Untaken};
 mod tasks;
 mod tokens;
+pub(crate) mod tools;
 mod untaken;
 mod windows;
 pub(crate) use asks::*;
@@ -214,6 +215,10 @@ pub struct State {
     /// `FIX`, `ASK` or `REVIEW`, read or not (#2797). Gone when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lead_work: BTreeMap<String, DateTime<Utc>>,
+    /// What each up agent was started with, as its host said it last (#3377). Gone when its life
+    /// ends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, tools::Tools>,
     /// The closing words each up agent's lead told it last (#3004). Gone when its life ends.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub closing: BTreeMap<String, closing::ClosingWords>,
@@ -592,6 +597,10 @@ pub struct Host {
     /// Its last `host.health` said it follows the rule `succeed` (#1356).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub succeeds: bool,
+    /// Its last `host.health` said it does what a spawn's `needs` and a restart's `more` ask
+    /// (#3377).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gives: bool,
     /// When its last worktree scan began, as its last `host.health` said (#801).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scanned_at: Option<DateTime<Utc>>,
@@ -1816,6 +1825,7 @@ impl State {
         self.asked.remove(agent);
         self.lead_work.remove(agent);
         self.closing.remove(agent);
+        self.tools.remove(agent);
         self.given_back.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
@@ -2640,6 +2650,7 @@ impl State {
                 self.fold_jobs(e, k)
             }
             Known::RestartRequested(_) | Known::RestartResult(_) => self.fold_restarts(e, k),
+            Known::AgentTools(_) => self.fold_tools(e, k),
             Known::GiveupRequested(_) | Known::GiveupResult(_) => self.fold_giveups(e, k),
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
@@ -2711,6 +2722,7 @@ impl State {
                         held: d.held.clone(),
                         renames: d.renames == Some(true),
                         succeeds: d.succeeds == Some(true),
+                        gives: d.gives == Some(true),
                         scanned_at: d.scanned_at,
                         heavy_running: d.heavy_running,
                         heavy: d.heavy.clone(),
@@ -7330,6 +7342,7 @@ mod tests {
                     behind_since: None,
                     renames: None,
                     succeeds: None,
+                    gives: None,
                     scanned_at: None,
                     heavy_running: None,
                     heavy: None,
@@ -7582,6 +7595,7 @@ mod tests {
                     behind_since: None,
                     renames: None,
                     succeeds: None,
+                    gives: None,
                     scanned_at: None,
                     heavy_running: None,
                     heavy: None,
@@ -7891,6 +7905,7 @@ mod tests {
                     behind_since: None,
                     renames: None,
                     succeeds: None,
+                    gives: None,
                     scanned_at: None,
                     heavy_running: None,
                     heavy: None,
@@ -7950,6 +7965,7 @@ mod tests {
                     behind_since: None,
                     renames: None,
                     succeeds: None,
+                    gives: None,
                     scanned_at: None,
                     heavy_running: None,
                     heavy: None,
@@ -8014,6 +8030,7 @@ mod tests {
                 behind_since: None,
                 renames: None,
                 succeeds: None,
+                gives: None,
                 scanned_at: None,
                 heavy_running: None,
                 heavy: None,
@@ -8045,6 +8062,7 @@ mod tests {
             held: None,
             renames: false,
             succeeds: false,
+            gives: false,
             scanned_at: None,
             heavy_running: None,
             heavy: None,
@@ -8127,6 +8145,7 @@ mod tests {
                 behind_since: None,
                 renames: None,
                 succeeds: None,
+                gives: None,
                 scanned_at: None,
                 heavy_running: None,
                 heavy: None,
@@ -8210,6 +8229,7 @@ mod tests {
             behind_since: None,
             renames: None,
             succeeds: None,
+            gives: None,
             scanned_at: None,
             heavy_running: None,
             heavy: None,
@@ -8939,6 +8959,7 @@ mod tests {
             include_str!("state/sweeps.rs"),
             include_str!("state/tasks.rs"),
             include_str!("state/tokens.rs"),
+            include_str!("state/tools.rs"),
         ];
         assert_eq!(
             sent.len(),

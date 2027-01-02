@@ -384,6 +384,7 @@ fn request(
         takes_name: None,
         expect: None,
         mcp: Vec::new(),
+        needs: None,
         why: format!(
             "standing lead of {} is missing ({why}); declared in {}'s fleet.toml [leads]",
             slot.repo, me.host

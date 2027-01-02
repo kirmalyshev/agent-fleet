@@ -102,6 +102,7 @@ mod tests {
                     host: "h".into(),
                     mcp: Vec::new(),
                     widen: None,
+                    more: None,
                 }),
             )
         };
