@@ -2948,9 +2948,28 @@ pub fn hub_finding(h: &crate::state::HubRuns, now: DateTime<Utc>) -> Option<Find
     ))
 }
 
+/// The merges whose host says nothing of them (#1388), as the hub counted them.
+pub fn untaken_findings(
+    s: &State,
+    untaken: &BTreeMap<String, crate::state::Untaken>,
+) -> Vec<Finding> {
+    (untaken.iter())
+        .filter_map(|(id, u)| {
+            let m = s.merges.get(id)?;
+            let by = crate::agent_id::short(&m.by);
+            Some(finding(
+                "untaken-merge",
+                format!("{}#{}", m.request.repo, m.request.pr),
+                format!("its merge, asked by {by}, has not begun: {}", u.says(m)),
+            ))
+        })
+        .collect()
+}
+
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
     out.extend(s.hub.as_ref().and_then(|h| hub_finding(h, now)));
+    out.extend(untaken_findings(s, &s.untaken));
     for (name, h) in &s.hosts {
         if !host_live(h.ts, now) {
             continue;
