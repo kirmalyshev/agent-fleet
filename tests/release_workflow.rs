@@ -487,11 +487,12 @@ fn a_release_reads_start_md_of_main_against_its_program() {
 }
 
 /// A commit that `main`'s Mac jobs never reached is tested by the release, in one job what they
-/// run in two (#2916).
+/// run in three (#2916).
 #[test]
 fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
     let (rust, mac) = (workflow("rust"), workflow("mac-test"));
     let (unit, rest) = (job(&rust, "mac-unit"), job(&rust, "mac-rest"));
+    let more = job(&rust, "mac-unit-2");
     let ours = job(&mac, "test");
     let step = |text: &str, name: &str| {
         let (_, step) = text.split_once(&format!("- name: {name}\n")).expect(name);
@@ -503,7 +504,11 @@ fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
             .to_string()
     };
     for (text, run) in [
-        (unit, "run: cargo test --verbose --bins"),
+        (unit, "run: cargo test --verbose --bins -- $MAC_UNIT_FIRST"),
+        (
+            more,
+            "run: cargo test --verbose --bins -- $(printf -- '--skip %s ' $MAC_UNIT_FIRST)",
+        ),
         (rest, "run: cargo test --verbose --test '*'"),
         (ours, "run: cargo test --verbose"),
     ] {
@@ -511,7 +516,7 @@ fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
     }
     let install = "Host install refuses off Linux";
     assert_eq!(step(rest, install), step(ours, install));
-    for part in [unit, rest, ours] {
+    for part in [unit, more, rest, ours] {
         assert!(part.contains("runs-on: macos-26-intel\n"));
     }
     // The cache that `mac-rest` saves.

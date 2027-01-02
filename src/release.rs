@@ -26,7 +26,7 @@ const LINUX: [&str; 8] = [
 ];
 pub(crate) const MAC: [&str; 1] = ["build-macos"];
 /// The jobs `build-macos` sums (#2916): judged through it.
-pub(crate) const MAC_PARTS: [&str; 2] = ["mac-unit", "mac-rest"];
+pub(crate) const MAC_PARTS: [&str; 3] = ["mac-unit", "mac-unit-2", "mac-rest"];
 
 #[derive(Debug)]
 pub(crate) struct Release {

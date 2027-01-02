@@ -8,8 +8,8 @@ fn workflow() -> String {
     .unwrap()
 }
 
-/// The two parts of the Mac job (#2916).
-const MAC_PARTS: [&str; 2] = ["mac-unit", "mac-rest"];
+/// The parts of the Mac job (#2916).
+const MAC_PARTS: [&str; 3] = ["mac-unit", "mac-unit-2", "mac-rest"];
 
 fn job<'a>(text: &'a str, name: &str) -> &'a str {
     let at = text
@@ -61,7 +61,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
         .join(" || ");
     // Each below GitHub's 51 min, so that a slow part ends red with a log. The steps are about
     // 1.15x and 1.2x the build and the tests before the split.
-    for (part, step_limit) in MAC_PARTS.into_iter().zip([45, 35]) {
+    for (part, step_limit) in MAC_PARTS.into_iter().zip([45, 45, 35]) {
         let macos = job(&text, part);
         let group = format!(
             "    concurrency:\n      group: {part}-${{{{ github.event.pull_request.number || github.ref }}}}${{{{ github.event_name == 'push' && ({odd}) && '-second' || '' }}}}\n      cancel-in-progress: false\n"
@@ -107,10 +107,10 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
 /// #2916: what a run of the workflow says as `build-macos`: the job's own condition and script,
 /// for the parts' results `parts`.
 #[cfg(unix)]
-fn mac_sum(event: &str, label: bool, parts: [&str; 2], run_cancelled: bool) -> &'static str {
+fn mac_sum(event: &str, label: bool, parts: [&str; 3], run_cancelled: bool) -> &'static str {
     let text = workflow();
     let sum = job(&text, "build-macos");
-    assert!(sum.contains("\n    needs: [mac-unit, mac-rest]\n"));
+    assert!(sum.contains("\n    needs: [mac-unit, mac-unit-2, mac-rest]\n"));
     let (_, condition) = sum.split_once("\n    if: ${{ ").expect("a condition");
     let mut condition = condition
         .split_once(" }}\n")
@@ -160,37 +160,41 @@ fn mac_sum(event: &str, label: bool, parts: [&str; 2], run_cancelled: bool) -> &
 }
 
 /// #2916: `release`, `publish` and the label `mac` ask `build-macos`, so it succeeds only when
-/// both parts did.
+/// every part did.
 #[cfg(unix)]
 #[test]
-fn build_macos_succeeds_only_when_both_mac_parts_did() {
+fn build_macos_succeeds_only_when_every_mac_part_did() {
     let ok = "success";
     for (event, label) in [("push", false), ("pull_request", true)] {
-        assert_eq!(mac_sum(event, label, [ok, ok], false), "success");
+        assert_eq!(mac_sum(event, label, [ok; 3], false), "success");
         // A job over its limit reads `failure` or `cancelled`; one no machine took, `cancelled`.
         for bad in ["failure", "skipped"] {
-            for parts in [[bad, ok], [ok, bad], [bad, bad]] {
+            for parts in [[bad, ok, ok], [ok, bad, ok], [ok, ok, bad], [bad; 3]] {
                 assert_eq!(mac_sum(event, label, parts, false), "failure", "{parts:?}");
             }
         }
-        for parts in [["failure", "cancelled"], ["cancelled", "failure"]] {
+        for parts in [["failure", "cancelled", ok], ["cancelled", ok, "failure"]] {
             assert_eq!(mac_sum(event, label, parts, false), "failure", "{parts:?}");
         }
-        assert_eq!(mac_sum(event, label, [ok, ok], true), "skipped");
+        assert_eq!(mac_sum(event, label, [ok; 3], true), "skipped");
     }
-    for parts in [["cancelled", ok], [ok, "cancelled"], ["cancelled"; 2]] {
+    for parts in [
+        ["cancelled", ok, ok],
+        [ok, "cancelled", ok],
+        ["cancelled"; 3],
+    ] {
         assert_eq!(mac_sum("pull_request", true, parts, false), "failure");
         // On main a part thrown out of its slot says nothing about the commit.
         assert_eq!(mac_sum("push", false, parts, false), "skipped");
     }
     // A pull request without the label: the parts are skipped, and so is this.
     assert_eq!(
-        mac_sum("pull_request", false, ["skipped"; 2], false),
+        mac_sum("pull_request", false, ["skipped"; 3], false),
         "skipped"
     );
 }
 
-/// #2916: every test target cargo lists is run by one of the two parts, so a new one falls into
+/// #2916: every test target cargo lists is run by one of the parts, so a new one falls into
 /// a part with nobody editing a list. Cargo lists no doc test here: the crate has no library.
 #[test]
 fn every_test_binary_cargo_lists_runs_in_one_mac_part() {
@@ -218,7 +222,14 @@ fn every_test_binary_cargo_lists_runs_in_one_mac_part() {
         })
         .collect();
     // What each choice of targets takes.
-    assert_eq!(commands, ["--bins", "--test '*'"]);
+    assert_eq!(
+        commands,
+        [
+            "--bins -- $MAC_UNIT_FIRST",
+            "--bins -- $(printf -- '--skip %s ' $MAC_UNIT_FIRST)",
+            "--test '*'"
+        ]
+    );
     let (mut bins, mut tests) = (0, 0);
     for target in said["packages"]
         .as_array()
@@ -237,6 +248,40 @@ fn every_test_binary_cargo_lists_runs_in_one_mac_part() {
         }
     }
     assert!(bins == 1 && tests > 30, "{bins} and {tests}");
+}
+
+/// Each unit test runs in one of the two parts and none in both, a new or a renamed one too: the
+/// second skips the very words the first asks for. Each word is a module of the program that is
+/// there, so that neither part runs dry unseen.
+#[cfg(unix)]
+#[test]
+fn the_second_part_of_the_mac_unit_tests_skips_what_the_first_runs() {
+    let text = workflow();
+    let (_, words) = text.split_once("\n  MAC_UNIT_FIRST: \"").expect("the list");
+    let words = words.split_once("\"\n").unwrap().0;
+    assert_eq!(text.matches("MAC_UNIT_FIRST:").count(), 1, "written once");
+    for word in words.split(' ') {
+        let module = word.strip_suffix("::").expect(word);
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert!(src.join(format!("{module}.rs")).is_file(), "{word}");
+    }
+    let args = |part: &str| {
+        let run = step(job(&text, part), "Run tests");
+        let (_, args) = run.split_once("cargo test --verbose --bins -- ").unwrap();
+        let line = args.lines().next().unwrap();
+        let out = Command::new("bash")
+            .args(["-ec", &format!("printf '%s\\n' {line}")])
+            .env("MAC_UNIT_FIRST", words)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let out = String::from_utf8(out.stdout).unwrap();
+        out.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    let (first, second) = (args("mac-unit"), args("mac-unit-2"));
+    assert_eq!(first, words.split(' ').collect::<Vec<_>>());
+    let skips = first.iter().flat_map(|w| ["--skip", w.as_str()]);
+    assert_eq!(second, skips.collect::<Vec<_>>());
 }
 
 #[test]
@@ -593,7 +638,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 6, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 7, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
@@ -628,8 +673,8 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    // The two parts of the tests; the lint has no machine of its own.
-    assert_eq!(text.matches("runs-on: macos").count(), 2);
+    // The parts of the tests; the lint has no machine of its own.
+    assert_eq!(text.matches("runs-on: macos").count(), MAC_PARTS.len());
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
     // The web tests' two machines are Linux.
@@ -901,14 +946,15 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
     assert!(run_with("pull_request", "exit 101", fine, None, "elsewhere").0);
 }
 
-/// #2916: one part writes the Mac cache, the other only reads it.
+/// #2916: one part writes the Mac cache, the others only read it.
 #[test]
-fn one_mac_part_writes_the_cache_and_the_other_restores_it() {
+fn one_mac_part_writes_the_cache_and_the_others_restore_it() {
     let text = workflow();
     let cache = "uses: ./.github/actions/rust-cache\n";
-    assert!(
-        job(&text, "mac-unit").contains(&format!("{cache}      with:\n        of: mac-rest\n"))
-    );
+    for part in ["mac-unit", "mac-unit-2"] {
+        let restores = format!("{cache}      with:\n        of: mac-rest\n");
+        assert!(job(&text, part).contains(&restores), "{part}");
+    }
     assert!(job(&text, "mac-rest").contains(&format!("{cache}      timeout-minutes: 5\n")));
 }
 
