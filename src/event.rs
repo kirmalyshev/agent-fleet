@@ -1396,6 +1396,8 @@ pub enum TellKind {
     Card,
     /// #2367: a machine that stays overloaded while a heavy job runs (`load_watch`).
     HighLoad,
+    /// #2548: the host's word to an agent it brought back after a crash: its turn to go on.
+    Back,
     Other,
 }
 
@@ -1468,12 +1470,13 @@ impl TellKind {
             | Self::Checks
             | Self::Card
             | Self::HighLoad
+            | Self::Back
             | Self::Other => TellRing::AsToday,
         }
     }
 
     /// Every named kind and its wire spelling.
-    pub const NAMED: [(TellKind, &'static str); 56] = [
+    pub const NAMED: [(TellKind, &'static str); 57] = [
         (Self::Ready, "READY"),
         (Self::Done, "DONE"),
         (Self::Merged, "MERGED"),
@@ -1530,6 +1533,7 @@ impl TellKind {
         (Self::Checks, "CHECKS"),
         (Self::Card, "CARD"),
         (Self::HighLoad, "HIGH-LOAD"),
+        (Self::Back, "BACK"),
     ];
 
     /// A kind that asks for an answer: it waits for one until the reader reports.
@@ -4928,6 +4932,7 @@ mod tests {
             "IDLE",
             "HELD",
             "HANDOFF?",
+            "BACK",
             "orphan-pr",
             "CHECKS",
         ] {

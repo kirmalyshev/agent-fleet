@@ -2120,8 +2120,14 @@ mod tests {
         assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", held(&f));
     }
 
-    #[tokio::test]
-    async fn an_agent_that_is_back_gets_its_work_and_is_told_once() {
+    /// `AGENT` back after a crash that took its task, with `blockers` held: the log of the hub
+    /// once the return has given back what it held, and the id of the first `task.assigned`.
+    /// `unread`: a tell of that sender and kind to it, sent before and rung so many times. A
+    /// `TICK` is the coordinator's, so `AGENT` is the coordinator then.
+    async fn given_back(
+        blockers: Value,
+        unread: Option<(ActorKind, &str, &str, u32)>,
+    ) -> (Value, Vec<crate::event::Event>, String) {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2129,20 +2135,22 @@ mod tests {
         let app = crate::hub::router(crate::hub::Hub::new(store).unwrap(), "t".into());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let task = "task:r/1";
         let entry = json!({ "state": { "name": "back" }, "typed": true,
-            "holds": { "tasks": [task], "blockers": {
-                "gone": { "task": task, "what": "the build machine" } } } });
+            "holds": { "tasks": [TASK], "blockers": blockers } });
         let (f, _repo, _) = listed(|f| f.hub = Some(base), entry).await;
         // In both, as the sync would: the hub orders it, the host folds it.
-        let put = async |body: Value| {
-            let by = Actor {
-                kind: ActorKind::Host,
-                id: "host:h".into(),
-            };
+        let put = async |kind: ActorKind, id: &str, body: Value, re: Option<String>| {
             let body: Known = serde_json::from_value(body).unwrap();
-            let mut e = Envelope::new(by, "p", body);
-            e.task = e.body.type_name().starts_with("task.").then(|| task.into());
+            let mut e = Envelope::new(
+                Actor {
+                    kind,
+                    id: id.into(),
+                },
+                "p",
+                body,
+            );
+            e.re = re;
+            e.task = e.body.type_name().starts_with("task.").then(|| TASK.into());
             if e.body.type_name() == "task.assigned" {
                 f.host.client.write_exclusive(&e).await.unwrap();
             } else {
@@ -2153,32 +2161,87 @@ mod tests {
             f.append(event);
             id
         };
+        let by_host = async |body: Value| put(ActorKind::Host, "host:h", body, None).await;
         let up = json!({ "type": "agent.up", "data": {
             "agent": AGENT, "host": "h", "kind": "claude", "pane": "w:1", "state": "idle" } });
-        put(up.clone()).await;
-        put(json!({ "type": "task.created", "data": { "title": "t" } })).await;
+        by_host(up.clone()).await;
+        by_host(json!({ "type": "task.created", "data": { "title": "t" } })).await;
         let given = json!({ "type": "task.assigned", "data": { "agent": AGENT } });
-        let first = put(given).await;
+        let first = by_host(given).await;
         let down = json!({ "type": "agent.down", "data": {
             "agent": AGENT, "reason": "gone from herdr" } });
-        put(down).await;
-        put(up).await;
-        let settled = |f: &Fx| on_list(f)["agents"][AGENT]["settled"].clone();
-
-        step(&f).await;
-        step(&f).await;
-        assert_eq!(on_list(&f)["agents"][AGENT]["gave"], true);
-        assert_eq!(settled(&f), json!([task, "gone"]));
+        by_host(down).await;
+        by_host(up).await;
+        if let Some((by, id, kind, rings)) = unread {
+            if kind == "TICK" {
+                let role = json!({ "type": "agent.role", "data": {
+                    "agent": AGENT, "level": "root-coordinator" } });
+                by_host(role).await;
+            }
+            let tell = json!({ "type": "msg.sent", "data": {
+                "to": AGENT, "kind": kind, "ref": "x", "text": "before" } });
+            let sent = put(by, id, tell, None).await;
+            for n in 1..=rings {
+                let rung = json!({ "type": "msg.delivered", "data": {
+                    "to": AGENT, "observed": "working", "attempts": n, "ack": true } });
+                put(ActorKind::Host, "host:h", rung, Some(sent.clone())).await;
+            }
+            let state = f.host.view().unwrap().state.clone();
+            let unread = state.unread().get(&sent).map(|u| u.rings);
+            assert_eq!(unread, (rings > 0).then_some(rings));
+        }
+        for _ in 0..3 {
+            step(&f).await;
+        }
         let log = f.host.client.events_after(None).await.unwrap();
-        let is =
-            |e: &crate::event::Event, kind: &str| serde_json::to_value(e).unwrap()["type"] == kind;
-        let count = |kind: &str| log.iter().filter(|e| is(e, kind)).count();
-        assert_eq!(count("task.assigned"), 2);
-        assert_eq!(count("blocker.raised"), 1);
-        let again = log.iter().rfind(|e| is(e, "task.assigned"));
-        assert_eq!(again.unwrap().re.as_deref(), Some(first.as_str()));
+        (on_list(&f)["agents"][AGENT].clone(), log, first)
+    }
+
+    const TASK: &str = "task:r/1";
+
+    /// The events of `log` of that type, as JSON.
+    fn of_type(log: &[crate::event::Event], kind: &str) -> Vec<Value> {
+        let all = log.iter().map(|e| serde_json::to_value(e).unwrap());
+        all.filter(|e| e["type"] == kind).collect()
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_is_back_gets_its_work_and_is_told_once() {
+        let gone = json!({ "gone": { "task": TASK, "what": "the build machine" } });
+        let (entry, log, first) = given_back(gone, None).await;
+        assert_eq!(entry["gave"], true);
+        assert_eq!(entry["settled"], json!([TASK, "gone"]));
+        let assigned = of_type(&log, "task.assigned");
+        assert_eq!(assigned.len(), 2);
+        assert_eq!(assigned[1]["re"], json!(first));
+        assert_eq!(of_type(&log, "blocker.raised").len(), 1);
         // A blocker waits on it, so it stands quietly.
-        assert_eq!(count("msg.sent"), 0);
+        assert!(of_type(&log, "msg.sent").is_empty());
+    }
+
+    /// #2548: a host's `INFO` never rings, so the agent stood idle with its open task. What else
+    /// it has unread gives it a turn late or never, and says nothing of the crash.
+    #[tokio::test]
+    async fn an_agent_that_is_back_with_open_work_gets_one_turn_whatever_is_unread() {
+        let lead = (ActorKind::Agent, "agent:h/s/lead");
+        let host = (ActorKind::Host, "host:h");
+        for unread in [
+            None,
+            Some((lead.0, lead.1, "ASK", 0)),
+            // Rung again only 20 minutes after the third.
+            Some((lead.0, lead.1, "ASK", 3)),
+            Some((host.0, host.1, "INFO", 0)),
+            // The coordinator's, which waits for its digest.
+            Some((host.0, host.1, "TICK", 0)),
+        ] {
+            let (_, log, _) = given_back(json!({}), unread).await;
+            let sent = of_type(&log, "msg.sent");
+            let kind = |e: &&Value| e["data"]["kind"] == "BACK";
+            let back: Vec<_> = sent.iter().filter(kind).collect();
+            assert_eq!(back.len(), 1, "{unread:?}: {sent:?}");
+            let text = back[0]["data"]["text"].as_str().unwrap();
+            assert!(text.contains(TASK), "{text}");
+        }
     }
 
     #[tokio::test]
