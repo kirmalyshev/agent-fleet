@@ -157,8 +157,7 @@ export type OrderedGoal = {
   name?: string;
   /** Where it stands beside what waits for the person. */
   beside?: Holds;
-  /** What waits for the person with no card of its own, a task each. The row's `way` has them as
-   *  `held`, and its `holds` may say one of them: only "In order" says whose they are. */
+  /** What waits for the person with no card of its own. */
   steps?: string[];
   work?: Work[];
   /** What waits for our own work. */

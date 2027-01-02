@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page} from 'playwright';
 import type {Board} from '../src/board.ts';
+import type {GoalRow} from '../src/goals.ts';
 import {agent, change, CHECKOUT, closing, goalPage, withGoals, WORDS} from './goalsFixture.ts';
 import {COMPUTER, PHONE, fits, goalsHub, until, without} from './goalsHub.ts';
 
@@ -215,5 +216,62 @@ test('only a new goal waits: the page does not say that nothing needs the person
     await fits(tab);
     await line.click();
     await tab.getByRole('radio', {name: 'By project', checked: true}).waitFor();
+  });
+});
+
+const STEP = 'Turn on card payments in the bank’s own app';
+/** Two goals in order; those of `steps` have a step of the person that no card stands for. */
+const stepped = (steps: number): Board => {
+  const more = {id: 'goal:stock', project: 'storefront', text: 'The stock is right every morning.', name: 'The stock is right', begun: [], free: []};
+  const first = {...ordered().goals!.inOrder!.goals[0]!, name: 'Pay on one page'};
+  const all = [more, first].map((g, at) => (at >= 2 - steps ? {...g, steps: [STEP]} : g));
+  return {...board, inbox: [], goals: {...board.goals!, waiting: [], counts: {...board.goals!.counts, proposed: 0}, inOrder: {goals: all}}};
+};
+
+for (const options of [PHONE, COMPUTER])
+  test(`${options.viewport.width} px: a goal below with a step and no card: a quiet line in place of "Nothing needs you" leads to it`, () => {
+    board = stepped(1);
+    return at('goals/order', options, async tab => {
+      const line = top(tab).getByRole('link', {name: '1 goal below waits for you', exact: true});
+      await line.waitFor();
+      assert.equal(await top(tab).getByRole('heading').count(), 0, 'no number and no "Nothing needs you"');
+      assert.equal(await top(tab).getByRole('button').count(), 0);
+      await tab.getByText(`Needs you: ${STEP}`).waitFor();
+      await fits(tab);
+      // Also where the filter hides the goal.
+      await tab.getByPlaceholder('Filter').fill('The stock');
+      await tab.getByText(`Needs you: ${STEP}`).waitFor({state: 'detached'});
+      await line.click();
+      await tab.waitForFunction(id => document.activeElement?.closest('[data-goal]')?.getAttribute('data-goal') === id, CHECKOUT);
+      assert.equal(await tab.getByPlaceholder('Filter').inputValue(), '');
+    });
+  });
+
+test('several goals below are counted in the quiet line, and a card on top or a new goal takes its place', () => {
+  board = stepped(2);
+  return at('goals/order', COMPUTER, async tab => {
+    await top(tab).getByRole('link', {name: '2 goals below wait for you', exact: true}).waitFor();
+    board = {...stepped(2), inbox: [ordered().inbox![1]!]};
+    await tab.clock.runFor(4000);
+    await top(tab).getByRole('heading', {name: 'Needs you: 1'}).waitFor();
+    assert.equal(await top(tab).getByText('below').count(), 0);
+    const now = stepped(2);
+    board = {...now, goals: {...now.goals!, counts: {...now.goals!.counts, proposed: 1}}};
+    await tab.clock.runFor(4000);
+    await top(tab).getByRole('link', {name: '1 new goal waits for your yes'}).waitFor();
+    assert.equal(await top(tab).getByText('below').count(), 0);
+  });
+});
+
+test('a step with no card: both lists say that the goal waits for the person', () => {
+  const now = stepped(1);
+  const row: GoalRow = {...now.goals!.rows.find(r => r.id === CHECKOUT)!, holds: {line: 'operator', text: 'Waits for you', since: new Date().toISOString(), rest: STEP}};
+  board = {...now, goals: {...now.goals!, rows: now.goals!.rows.map(r => (r.id === CHECKOUT ? row : r))}};
+  return at('goals', COMPUTER, async tab => {
+    for (const name of ['By project', 'By lead']) {
+      await tab.getByText(name, {exact: true}).click();
+      await tab.getByRole('radio', {name, checked: true}).waitFor();
+      await tab.getByText(new RegExp(`^Waits for you, .*: ${STEP}`)).waitFor();
+    }
   });
 });

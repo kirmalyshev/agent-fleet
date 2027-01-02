@@ -2835,7 +2835,8 @@ in the Inbox, with Undo; a goal that asks to be changed or closed opens with the
 a wait leads to its pull request or its goal. With nothing it says "Nothing needs you". The goal's own
 row has a line that leads up to it. New goals that wait for your first yes are not counted, as in the
 Inbox's number: a quiet line says how many there are and leads to **By project**, and while there is
-one the page does not say that nothing needs you.
+one the page does not say that nothing needs you. Nor does it while a goal below has a step of yours
+with no question: "1 goal below waits for you" stands there instead, and leads to that goal.
 
 Under it, **Waits outside the fleet** says how many things outside hold how many tasks, over all goals
 and work with none. Opened, each is headed by the owner it was recorded with (`block --owner`), with
@@ -2845,7 +2846,8 @@ Below, **In order** lists the goals as the queues take them: the projects you pu
 order of goals. A goal is headed by a short name made of its id, or its first words where the id says
 nothing. Its lines say what needs you, whether it moves or stands still, and what it waits for outside.
 What an agent recorded as your step (`block --owner human:operator`) with no question stands there as
-"Needs you" too; it has no button, and the number on top does not count it.
+"Needs you" too. It has no button, and neither the number on top nor the Inbox's counts it. **By project**
+and **By lead** say it as "Waits for you", and the line over them counts its goal.
 
 A goal opens to its tasks in groups, and a group with nothing in it is absent:
 

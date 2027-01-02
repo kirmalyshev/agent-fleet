@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::agent_id::short as agent_name;
 use crate::event::{TaskState, clean_title};
-use crate::goal_stands::{TaskWhy, operator_step, task_stands};
+use crate::goal_stands::{TaskWhy, task_stands};
 use crate::short_title;
 use crate::state::{Blocker, State, Task, TaskRow, TaskWaitKind};
 
@@ -83,7 +83,7 @@ fn cut(words: &str) -> String {
 /// Of a task in work. `None`: it waits or has ended.
 pub(super) fn work(state: &State, id: &str, task: &Task, now: DateTime<Utc>) -> Option<Work> {
     let (does, agent, of) = match task_stands(state, id, now)? {
-        TaskWhy::Done | TaskWhy::Blocked => return None,
+        TaskWhy::Done | TaskWhy::OperatorStep { .. } | TaskWhy::Blocked => return None,
         TaskWhy::Operator { .. } => ("asks", task.owner().map(str::to_string), None),
         TaskWhy::Works { agent, .. } => ("works", Some(agent), None),
         TaskWhy::Shared { agent, tasks, .. } => ("shared", Some(agent), Some(tasks)),
@@ -215,9 +215,16 @@ pub(super) fn own<'a>(
 
 /// What the operator has to do for the tasks `ids`, in the words of who raised it, where no open
 /// question says it: nothing on top of the page shows these.
-pub(super) fn steps<'a>(state: &State, ids: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let step = |id: &'a str| operator_step(state, id, state.tasks.get(id)?).map(|b| cut(&b.what));
-    ids.filter_map(step).collect()
+pub(super) fn steps<'a>(
+    state: &State,
+    ids: impl Iterator<Item = &'a str>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    ids.filter_map(|id| match task_stands(state, id, now)? {
+        TaskWhy::OperatorStep { blocker } => state.blockers.get(&blocker).map(|b| cut(&b.what)),
+        _ => None,
+    })
+    .collect()
 }
 
 /// What every open task waits for outside the fleet, over all goals and work with none.

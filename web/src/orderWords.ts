@@ -1,6 +1,6 @@
 // The sentences of "In order" (#3299): where a goal stands, and what a wait ends with. No DOM
 // here. The hub says what and when; every time is said in the reader's own zone.
-import type {Holds, OrderedGoal, Wait, SameWaits, Way, Work} from './goals.ts';
+import type {Holds, OrderedGoal, Wait, SameWaits, Work} from './goals.ts';
 import {plural, short} from './goalsView.ts';
 import {sinceDay} from './needs.ts';
 
@@ -50,12 +50,6 @@ const TIME = 'days that must pass first';
 /** What is waited for outside: its owner as it was typed. */
 const thing = (w: SameWaits) => w.who || TIME;
 export const thingHead = (w: SameWaits) => upper(thing(w));
-
-/** The bar with the person's own steps as theirs: the hub counts those as held. */
-export const withSteps = (way: Way, steps: number): Way => {
-  const n = Math.min(steps, way.held);
-  return {...way, held: way.held - n, yours: way.yours + n};
-};
 
 /** What `outside` holds of one goal. */
 export const ofGoal = (outside: SameWaits[], goal: string): SameWaits[] =>
