@@ -31,7 +31,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::event::{self, ActorKind, Known, Reject};
 use crate::flow;
 use crate::follow::{Refusal, file_id, follow_binary, restart_command, version_follows};
-use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, SENT_BACK, SENT_BACK_FOR, State};
+use crate::state::{ANSWER_SHOWN, AskState, BOARD_TASK, Ended, SENT_BACK, SENT_BACK_FOR, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
@@ -102,9 +102,9 @@ pub struct Hub {
     /// Behind a lock of its own: a board is built from a hub nobody changes.
     rest_next: Mutex<crate::idle_work::page::Ranked>,
     /// The newest `/board` body of each mode: without all tasks, and with.
-    board_cache: [Option<Built>; 2],
+    board_cache: [Option<Built>; 3],
     /// What changed on the board of each mode, for those who ask with `since`.
-    board_deltas: [Arc<Mutex<delta::Deltas>>; 2],
+    board_deltas: [Arc<Mutex<delta::Deltas>>; 3],
     /// What was said of a page whose merged board was not the hub's.
     differs: differs::Said,
     /// The `/board` requests kept until the board is another one.
@@ -437,7 +437,7 @@ impl Hub {
             runs: None,
             rest_read: (0, None),
             rest_next: Default::default(),
-            board_cache: [None, None],
+            board_cache: [None, None, None],
             board_deltas: Default::default(),
             differs: Default::default(),
             committer: None,
@@ -1603,7 +1603,7 @@ impl Hub {
             .set_meta(CLEARED, &note)
             .map_err(|e| internal(e.to_string()))?;
         // No event says so: the board is built anew.
-        self.board_cache = [None, None];
+        self.board_cache = [None, None, None];
         self.waiters.changed();
         Ok(())
     }
@@ -1638,7 +1638,7 @@ impl Hub {
             .set_meta(DISMISSED, &note)
             .map_err(|e| Reject::Internal(e.to_string()))?;
         // No event says so: the board is built anew.
-        self.board_cache = [None, None];
+        self.board_cache = [None, None, None];
         Ok(())
     }
 
@@ -3509,7 +3509,7 @@ struct Board {
 /// kept requests build no more often.
 fn current_board(
     hub: &Shared,
-    all: bool,
+    ended: Ended,
     every: Option<Duration>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Board, Reject> {
@@ -3548,14 +3548,14 @@ fn current_board(
         .collect();
     let key = board_key(
         hub.events,
-        all,
+        ended,
         &hub.board_start,
         minute,
         // Both only rise, so the sum changes with either.
         hub.images_version + hub.peers.turns,
         &images,
     );
-    if let Some(built) = &hub.board_cache[usize::from(all)] {
+    if let Some(built) = &hub.board_cache[ended as usize] {
         let is_current = built.key == key;
         let due = every
             .map(|every| built.at + every)
@@ -3569,7 +3569,7 @@ fn current_board(
             });
         }
     }
-    let mut body = board_json(&hub, all, now)?;
+    let mut body = board_json(&hub, ended, now)?;
     let mut spliced = serde_json::to_vec(&images).map_err(|e| Reject::Internal(e.to_string()))?;
     spliced.extend_from_slice(b"}");
     body.pop(); // the closing brace makes room for `"images":…`
@@ -3578,7 +3578,7 @@ fn current_board(
     let etag = content_etag(&body);
     let body = Bytes::from(body);
     let at = Instant::now();
-    hub.board_cache[usize::from(all)] = Some(Built {
+    hub.board_cache[ended as usize] = Some(Built {
         key,
         etag: etag.clone(),
         body: body.clone(),
@@ -3601,7 +3601,13 @@ async fn get_board(
     Query(q): Query<BoardQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let all = q.all.as_deref() == Some("1") || q.all.as_deref() == Some("true");
+    let ended = if q.all.as_deref() == Some("1") || q.all.as_deref() == Some("true") {
+        Ended::All
+    } else if q.ended.as_deref() == Some("1d") {
+        Ended::Day
+    } else {
+        Ended::Week
+    };
     let asked = q.wait.map(|s| Duration::from_secs(s).min(wait::HOLD));
     let mut kept = asked.and_then(|_| hub.lock().unwrap().waiters.keep());
     // Told to the page unless a wait is refused: only a hub that says so is asked to wait.
@@ -3609,14 +3615,14 @@ async fn get_board(
     let until = tokio::time::Instant::now() + asked.unwrap_or_default();
     let (etag, body) = loop {
         let every = kept.is_some().then_some(wait::BUILD_EVERY);
-        let board = match current_board(&hub, all, every, chrono::Utc::now()) {
+        let board = match current_board(&hub, ended, every, chrono::Utc::now()) {
             Ok(board) => board,
             Err(r) => return reject(r),
         };
         if !if_none_match(&headers, &board.etag) {
             break match &q.since {
                 Some(since) => {
-                    let deltas = hub.lock().unwrap().board_deltas[usize::from(all)].clone();
+                    let deltas = hub.lock().unwrap().board_deltas[ended as usize].clone();
                     let newest = delta::Newest {
                         at: board.at,
                         etag: board.etag,
@@ -3709,6 +3715,8 @@ fn content_etag(body: &[u8]) -> String {
 #[derive(Deserialize)]
 struct BoardQuery {
     all: Option<String>,
+    /// `1d`: of the finished tasks only those of `Ended::Day`.
+    ended: Option<String>,
     wait: Option<u64>,
     /// The `ETag` of the board the asker holds; empty: none yet, and it will ask for changes.
     since: Option<String>,
@@ -3727,7 +3735,7 @@ pub(crate) fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
 /// Names what a build is of, so an unchanged hub builds nothing.
 fn board_key(
     events: u64,
-    all: bool,
+    ended: Ended,
     start: &str,
     minute: u64,
     images_version: u64,
@@ -3747,7 +3755,11 @@ fn board_key(
     let build = build.get(..12).unwrap_or(build);
     format!(
         "{events:x}-{}-{build}-{start}-{minute:x}-{images_version:x}-{hash:x}",
-        if all { "all" } else { "window" }
+        match ended {
+            Ended::All => "all",
+            Ended::Week => "window",
+            Ended::Day => "day",
+        }
     )
 }
 
@@ -3818,7 +3830,7 @@ fn gzip_body(body: &[u8], level: flate2::Compression) -> Result<Vec<u8>, Reject>
 /// computed from the full state; `state` itself is only what the browser's views read.
 fn board_json(
     hub: &Hub,
-    all_tasks: bool,
+    ended: Ended,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<u8>, Reject> {
     let s = &hub.state;
@@ -3829,10 +3841,9 @@ fn board_json(
         .collect();
     let mut inbox = s.inbox();
     inbox.retain(|i| !i.is_long_over(now));
+    // A card says its task's title: that task is always sent.
+    let carded: Vec<String> = inbox.iter().filter_map(|i| i.ask.task.clone()).collect();
     let inbox = hub.inbox_shown(inbox);
-    let mut projected = s.board_projection(now, all_tasks);
-    // The newest event's id is another with every event, and the page never reads it.
-    projected.last = None;
     let mut body = Vec::with_capacity(64 * 1024);
     let limits = crate::doctor::HeavyLimits {
         quiet_tells: hub.quiet_tells,
@@ -3845,6 +3856,14 @@ fn board_json(
             .and_then(|h| crate::doctor::hub_finding(h, now)),
     );
     findings.extend(crate::doctor::untaken_findings(s, &hub.untaken(now)));
+    // So do an open question and a finding.
+    let named: BTreeSet<&str> = (carded.iter().map(String::as_str))
+        .chain(s.asks.values().filter_map(|a| a.open()?.task.as_deref()))
+        .chain(findings.iter().map(|f| f.subject.as_str()))
+        .collect();
+    let mut projected = s.board_window(now, ended, &named);
+    // The newest event's id is another with every event, and the page never reads it.
+    projected.last = None;
     put(&mut body, b"{\"findings\":", &findings)?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
@@ -3868,15 +3887,16 @@ fn board_json(
     if hub.pane_message_field {
         put(&mut body, b",\"pane_message_field\":", &true)?;
     }
-    put(
-        &mut body,
-        b",\"task_window\":",
-        &json!({
-            "total": s.tasks.len(),
-            "shipped": projected.tasks.len(),
-            "all": all_tasks,
-        }),
-    )?;
+    let mut window = json!({
+        "total": s.tasks.len(),
+        "shipped": projected.tasks.len(),
+        "all": ended == Ended::All,
+    });
+    // Says the older finished tasks of the 7 days are not here; a hub from before says nothing.
+    if ended == Ended::Day {
+        window["ended_days"] = 1.into();
+    }
+    put(&mut body, b",\"task_window\":", &window)?;
     let peers = hub.peer_links();
     if !peers.is_empty() {
         put(&mut body, b",\"peers\":", &peers)?;
@@ -7918,6 +7938,12 @@ mod tests {
         write_task(&mut h, "task:p/open", None);
         write_task(&mut h, "task:p/recent", Some(chrono::Duration::days(2)));
         write_task(&mut h, "task:p/old", Some(chrono::Duration::days(8)));
+        write_task(&mut h, "task:p/today", Some(chrono::Duration::hours(23)));
+        // A card or a finding that names a task finished days ago keeps it in the one-day window.
+        let named = BTreeSet::from(["task:p/recent", "task:p/old"]);
+        let kept = h.state.board_window(chrono::Utc::now(), Ended::Day, &named);
+        assert!(kept.tasks.contains_key("task:p/recent"));
+        assert!(!kept.tasks.contains_key("task:p/old"));
         mail(&mut h, "sent", false);
         mail(&mut h, "read", true);
         h.state.spawns.insert(
@@ -7983,9 +8009,10 @@ mod tests {
         assert!(tasks.contains_key("task:p/open"), "{tasks:?}");
         assert!(tasks.contains_key("task:p/recent"), "{tasks:?}");
         assert!(!tasks.contains_key("task:p/old"), "{tasks:?}");
-        assert_eq!(board["task_window"]["total"], 3);
-        assert_eq!(board["task_window"]["shipped"], 2);
+        assert_eq!(board["task_window"]["total"], 4);
+        assert_eq!(board["task_window"]["shipped"], 3);
         assert_eq!(board["task_window"]["all"], false);
+        assert!(board["task_window"].get("ended_days").is_none());
         assert!(state["mail"].get("sent").is_some(), "{}", state["mail"]);
         assert!(state["mail"].get("read").is_none(), "{}", state["mail"]);
         assert_eq!(state["spawns"], json!({}));
@@ -8004,10 +8031,27 @@ mod tests {
             .await
             .unwrap();
         let tasks = all["state"]["tasks"].as_object().unwrap();
-        assert_eq!(tasks.len(), 3, "{tasks:?}");
+        assert_eq!(tasks.len(), 4, "{tasks:?}");
         assert!(tasks.contains_key("task:p/old"));
-        assert_eq!(all["task_window"]["shipped"], 3);
+        assert_eq!(all["task_window"]["shipped"], 4);
         assert_eq!(all["task_window"]["all"], true);
+
+        let day: Value = http
+            .get(format!("{base}/board?ended=1d"))
+            .bearer_auth("tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tasks = day["state"]["tasks"].as_object().unwrap();
+        assert_eq!(
+            tasks.keys().collect::<Vec<_>>(),
+            ["task:p/open", "task:p/today"]
+        );
+        assert_eq!(day["task_window"]["ended_days"], 1);
+        assert_eq!(day["task_window"]["total"], 4);
     }
 
     #[tokio::test]
@@ -8320,8 +8364,8 @@ mod tests {
         let one = BTreeMap::from([("ab".to_string(), vec!["c.png".to_string()])]);
         let other = BTreeMap::from([("a".to_string(), vec!["bc.png".to_string()])]);
         assert_ne!(
-            board_key(7, false, "start", 8, 9, &one),
-            board_key(7, false, "start", 8, 9, &other)
+            board_key(7, Ended::Week, "start", 8, 9, &one),
+            board_key(7, Ended::Week, "start", 8, 9, &other)
         );
     }
 
@@ -8713,7 +8757,7 @@ console.log("ok");
         assert!(p.episodes.contains_key("agent:h/s/up"));
         assert!(!p.episodes.contains_key("agent:h/s/down"));
 
-        let board = super::board_json(&h, false, now).ok().unwrap();
+        let board = super::board_json(&h, Ended::Week, now).ok().unwrap();
         let board: Value = serde_json::from_slice(&board).unwrap();
         super::board_fields::tests::all_listed(&board);
     }
@@ -9902,7 +9946,7 @@ console.log("ok");
         let shared: Shared = Arc::new(Mutex::new(h));
         let board = |later: i64| {
             let now = chrono::Utc::now() + chrono::Duration::minutes(later);
-            let built = current_board(&shared, false, None, now).ok().unwrap();
+            let built = current_board(&shared, Ended::Week, None, now).ok().unwrap();
             let body: Value = serde_json::from_slice(&built.body).unwrap();
             (built.etag, body["inbox"].clone())
         };
@@ -12109,7 +12153,7 @@ console.log("ok");
         ask["data"]["lead"] = "agent:h/s/lead".into();
         ask["data"]["reference"] = "o/r#7".into();
         h.submit(&ask).unwrap();
-        let b = super::board_json(&h, false, chrono::Utc::now());
+        let b = super::board_json(&h, Ended::Week, chrono::Utc::now());
         let b: Value = serde_json::from_slice(&b.ok().unwrap()).unwrap();
         let item = |id: &Value| {
             let all = b["inbox"].as_array().unwrap();

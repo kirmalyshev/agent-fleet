@@ -54,7 +54,7 @@ export type Board = {
   rest?: AtRest;
   tokens?: OnBoard;
   /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
-  task_window?: {total: number; shipped: number};
+  task_window?: {total: number; shipped: number; /** `1`: of the finished tasks of 7 days, only those of a day are here. */ ended_days?: number};
 };
 
 /** Whether the fleet has more than one machine, so that a line says which. */

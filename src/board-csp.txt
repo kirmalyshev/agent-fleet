@@ -1,1 +1,1 @@
-default-src 'self'; font-src 'self'; img-src 'self' blob: data:; script-src 'self' 'sha256-16Fb4zs9VXcdfJVdFhEbomzaiSYxd45abk3MV9Tkh9o='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+default-src 'self'; font-src 'self'; img-src 'self' blob: data:; script-src 'self' 'sha256-ba+lQTop6c+Lhvf9OlEdpRNHvPOueq394EqBIOsf/no='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'

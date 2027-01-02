@@ -26,6 +26,7 @@ import {askError, askStatus, isSettled} from '../useAsked.ts';
 import {taskReads, waitWords} from '../waits.ts';
 import {Crumb, Dim, Section, TALL, Words} from './goalParts.tsx';
 import {Gone} from './marks.tsx';
+import {OlderWait, useOlder} from '../older.tsx';
 
 /** One question, with its answer or where to give it. */
 function Question({of, now}: {of: Asked; now: number}) {
@@ -75,10 +76,12 @@ export function TaskPage({id, board, token, skew}: {id: string; board: Board; to
   const canSay = !!board.given?.says;
   const talk = useTalk(about, token, canSay && !!task);
   useEffect(() => void document.querySelector('[data-task]')?.scrollIntoView(), [id]);
+  const older = useOlder(!task);
   const now = Date.now() + skew;
   // A phone's corner buttons lie over the end of that line: there the id stands under the title.
   const crumb = <Crumb root={{label: 'Tasks', href: `#${tabAddress('tasks')}`}} project={isMobile ? undefined : id.replace(/^task:/, '')} />;
-  if (!task) return <VStack gap={6}>{crumb}<Gone says="This task is not on the board any more." /></VStack>;
+  // Not said to be gone before the older finished ones are here.
+  if (!task) return <VStack gap={6}>{crumb}{older.isHere ? <Gone says="This task is not on the board any more." /> : <OlderWait older={older} />}</VStack>;
   const {owner, last_owner: last} = task.phase as {owner?: string; last_owner?: string};
   const has = owner ?? task.owner ?? undefined;
   const {state, wait} = taskReads(id, task, board.waits);
