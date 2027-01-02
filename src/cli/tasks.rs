@@ -955,12 +955,85 @@ fn still_held(h: &crate::doctor::AgentHold<'_>) -> Option<String> {
     }
 }
 
+/// What the hub and its log say of the id `unblock` is given.
+enum Named {
+    Open,
+    Ended,
+    /// Nobody knows it, or its hold went without an end and may stand under another id: with
+    /// the caller's open holds.
+    Unknown(Vec<String>),
+}
+
+async fn named(ctx: &Ctx, me: &str, id: &str) -> Result<Named> {
+    let client = ctx.client()?;
+    // A raise of a moment ago may wait in the spool. A flush that fails shows in the read.
+    let _ = client.flush_spool().await;
+    let s = client.state().await?;
+    let waits = || std::fs::read_to_string(ctx.paths.spool()).is_ok_and(|all| all.contains(id));
+    if s.blockers.contains_key(id) || waits() {
+        return Ok(Named::Open);
+    }
+    let log = client
+        .events_of(&["blocker.raised", "blocker.resolved"], None)
+        .await?;
+    let ended = log.iter().any(|e| match &e.body {
+        Body::Known(Known::BlockerResolved(_)) => e.re.as_deref() == Some(id),
+        // Ended with no word of its own: a word that an agent rests goes for good, and so do
+        // the holds of a task that has ended. A hold that a restart dropped is neither.
+        Body::Known(Known::BlockerRaised(b)) => {
+            let over = |task: &String| (s.tasks.get(task)).is_none_or(|t| t.state().is_terminal());
+            e.id == id && (b.agent.is_some() || e.task.as_ref().is_some_and(over))
+        }
+        _ => false,
+    });
+    Ok(match ended {
+        true => Named::Ended,
+        false => Named::Unknown(open_holds(&s, me, Utc::now())),
+    })
+}
+
+/// What holds `me`, each with the line that ends it.
+fn open_holds(s: &State, me: &str, now: DateTime<Utc>) -> Vec<String> {
+    use crate::doctor::AgentHold;
+    // Its lead's word is asked apart, as it counts also while the caller works.
+    let kept = (s.kept(me, now)).map(|(id, b)| AgentHold::Kept { id, b });
+    let holds =
+        crate::doctor::holds_of(s, me, now).filter(|h| !matches!(h, AgentHold::Kept { .. }));
+    let line = |h: AgentHold<'_>| match h {
+        AgentHold::Wait(b) => Some(format!(
+            "still held: {}; ends with: agent-fleet wait --clear",
+            b.what
+        )),
+        h => still_held(&h),
+    };
+    holds.chain(kept).filter_map(line).collect()
+}
+
 pub(crate) async fn unblock(ctx: &Ctx) -> Result<()> {
     let Cmd::Unblock { blocker, note } = &ctx.cli.cmd else {
         unreachable!()
     };
+    let me = ctx.me().await?;
+    match named(ctx, &me.id, blocker).await {
+        Ok(Named::Open) => {}
+        Ok(Named::Ended) => {
+            println!("{blocker} has already ended: nothing was written");
+            return Ok(());
+        }
+        Ok(Named::Unknown(holds)) => {
+            let yours = match holds.is_empty() {
+                true => "nothing holds you now".to_string(),
+                false => holds.join("\n"),
+            };
+            bail!(
+                "no open hold is {blocker}, and the log does not say that it ended: nothing was \
+                 written\n{yours}"
+            );
+        }
+        Err(e) => eprintln!("agent-fleet: could not check whether {blocker} is open: {e:#}"),
+    }
     let e = Envelope::new(
-        ctx.me().await?,
+        me,
         &ctx.cli.project,
         Known::BlockerResolved(BlockerResolved { note: note.clone() }),
     );
@@ -2380,6 +2453,123 @@ mod tests {
         let card = state.inbox().into_iter().find(|i| i.id == old.id).unwrap();
         assert_eq!(card.ask.rule, rule("weakening a guard"));
         assert!(state.needs_press(ROOT, &old.id));
+        server.abort();
+    }
+
+    /// #3339: `unblock` says that it ended a hold only when it did. A hold that a restart dropped
+    /// and that came back under another id is still open; the old id is refused.
+    #[tokio::test]
+    async fn unblock_of_an_id_that_is_not_open_does_not_say_it_worked() {
+        const ME: &str = "agent:h/s/worker";
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let h = hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap();
+        let app = hub::router(h, "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let client = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        let host = |body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            Envelope::new(actor, "r", body)
+        };
+        let up = || {
+            host(Known::AgentUp(crate::event::AgentUp {
+                agent: ME.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }))
+        };
+        // A task is given to the hub or not at all; a restart gives it back on its last try.
+        let give = async || {
+            let state = client.state().await.unwrap();
+            let mut e = host(Known::TaskAssigned(TaskAssigned {
+                agent: ME.into(),
+                lead: None,
+                expect: None,
+            }))
+            .task("task:r/1");
+            let last = state.tasks.get("task:r/1").and_then(|t| t.attempt());
+            e.re = last.map(str::to_string);
+            client.write_exclusive(&e).await.unwrap();
+        };
+        let hold = || {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: ME.into(),
+            };
+            let body = Known::BlockerRaised(BlockerRaised {
+                agent: None,
+                what: "the release".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+            });
+            Envelope::new(actor, "r", body).task("task:r/1")
+        };
+        let write = async |e: Envelope<Known>| {
+            client.write_unspooled(&e).await.unwrap();
+            e.id
+        };
+        let unblock = async |hub: &str, id: &str| {
+            let mut args = vec!["agent-fleet", "--hub", hub, "--token-file"];
+            args.push(token.to_str().unwrap());
+            args.extend(["--as", ME, "--project", "r", "unblock", id]);
+            let ctx = Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths { dir: data.clone() },
+            };
+            super::unblock(&ctx).await
+        };
+        let ended = async || {
+            let events = client.all_events().await.unwrap();
+            let ended = events
+                .iter()
+                .filter(|e| matches!(e.body, Body::Known(Known::BlockerResolved(_))));
+            ended.count()
+        };
+        write(up()).await;
+        give().await;
+        let first = write(hold()).await;
+
+        // A restart: the hold goes with the agent, and comes back under another id.
+        write(host(Known::AgentDown(crate::event::AgentDown {
+            agent: ME.into(),
+            reason: Some("gone from herdr".into()),
+            session: None,
+        })))
+        .await;
+        write(up()).await;
+        give().await;
+        let again = write(hold()).await;
+        assert!(!client.state().await.unwrap().blockers.contains_key(&first));
+
+        for id in [first.as_str(), "01NOBODYKNOWSTHISONE000000"] {
+            let why = unblock(&base, id).await.expect_err(id).to_string();
+            let line = format!("agent-fleet unblock {again}");
+            assert!(why.contains(&line), "{why}");
+        }
+        assert_eq!(ended().await, 0, "a refusal writes nothing");
+
+        unblock(&base, &again).await.unwrap();
+        assert!(client.state().await.unwrap().blockers.is_empty());
+        unblock(&base, &again).await.unwrap();
+        assert_eq!(ended().await, 1, "a repeat writes nothing");
+
+        // With no hub the event waits in the spool, as ever.
+        unblock("http://127.0.0.1:1", &first).await.unwrap();
+        let spooled = std::fs::read_to_string(data.join("spool.jsonl")).unwrap();
+        assert!(spooled.contains(&first), "{spooled}");
         server.abort();
     }
 
