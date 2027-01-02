@@ -309,3 +309,61 @@ fn a_long_title_is_cut_and_a_goal_is_named_by_its_id_when_that_says_something() 
     let long = format!("goal:{}", ["bread"; 20].join("-"));
     assert!(name(&long, "w").chars().count() <= 60);
 }
+
+/// A goal before its yes whose lead was just told of it, with one thing that waits for the person.
+fn asked_before_the_yes(waits: &str, lead: AgentState) -> Log {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.given("goal:a", LEAD);
+    let interview = Known::GoalWorkflow(GoalWorkflow {
+        goal: "goal:a".into(),
+        mode: WorkflowMode::Interview,
+        words: None,
+    });
+    l.say(BOARD_ACTOR, interview, None);
+    let turn = Known::AgentState(AgentStateChanged {
+        agent: LEAD.into(),
+        state: lead,
+        session: None,
+        bg_job: None,
+    });
+    l.say("host:h", turn, None);
+    let wait = Known::GoalWaitAdded(GoalWaitAdded {
+        goal: "goal:a".into(),
+        what: waits.into(),
+        on: "operator".into(),
+        pr: None,
+        since: None,
+    });
+    l.say(LEAD, wait, None);
+    l
+}
+
+fn beside_the_wait(l: &Log) -> Value {
+    l.order()["goals"][0]["beside"]["text"].clone()
+}
+
+/// #3035: a round or a summary that waits for the person is prepared already.
+#[test]
+fn nothing_says_the_lead_prepares_what_waits_for_the_person() {
+    for waits in [
+        "Questions on the board: round 1",
+        "The summary on the board waits for your yes",
+    ] {
+        for lead in [AgentState::Working, AgentState::Idle] {
+            let l = asked_before_the_yes(waits, lead);
+            assert_eq!(beside_the_wait(&l), Value::Null, "{waits}, {lead:?}");
+        }
+        let mut l = asked_before_the_yes(waits, AgentState::Idle);
+        l.down(LEAD);
+        // Down this long is gone, not restarting.
+        l.at += Duration::hours(2);
+        assert_eq!(beside_the_wait(&l), "Its lead is gone", "{waits}");
+    }
+}
+
+#[test]
+fn a_card_beside_a_lead_that_still_prepares_keeps_its_line() {
+    let l = asked_before_the_yes("Paste one command", AgentState::Working);
+    assert_eq!(beside_the_wait(&l), "Its lead prepares the questions");
+}
