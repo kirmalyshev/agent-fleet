@@ -34,8 +34,13 @@ const AGAIN_AFTER: TimeDelta = TimeDelta::minutes(5);
 /// another is up. Then it starts: a fleet with none is the worse case.
 const ROOT_UNKNOWN_FOR: TimeDelta = TimeDelta::minutes(10);
 
-/// How long the return waits for room, or an agent stays held, before somebody is told.
+/// How long the return waits for room, or an agent stays held, before the person is told, and
+/// before anybody is told of a coordinator.
 const TELL_AFTER: TimeDelta = TimeDelta::minutes(15);
+
+/// How long after the list one that is up hears of an agent that is held. The pass that tells
+/// comes every 5 minutes, so it is under 10 in all.
+const HELD_TELL_AFTER: TimeDelta = TimeDelta::minutes(4);
 
 /// What the return waits for, since when: in the list, for the log and `doctor`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -81,9 +86,11 @@ fn outside(
                 .as_deref()
                 .is_some_and(|args| marks.iter().flatten().any(|m| names(args, m)))
     });
-    if let Some((pid, _)) = named {
+    if let Some((pid, p)) = named {
         return Some(format!(
-            "process {pid} names its session or its settings file, so it may run already"
+            "process {pid} ({}) names its session or its settings file, so it may run already: \
+             look at it, do not end it for this",
+            p.name
         ));
     }
     let seen = seen?;
@@ -94,8 +101,9 @@ fn outside(
         .is_none_or(|at| at <= seen.read_at)
         .then(|| {
             format!(
-                "the program its status line named (process {}) still runs",
-                seen.program
+                "the program its status line named, process {} ({}), still runs: look at it, do \
+                 not end it for this",
+                seen.program, program.name
             )
         })
 }
@@ -707,10 +715,15 @@ impl Host {
             let hears = hearer(agent);
             let nobody = hears.as_ref().is_some_and(Vec::is_empty);
             keep |= nobody;
+            // A hold may clear itself soon, so early only one that is up hears of it.
+            let held_for = match nobody || root(agent) {
+                true => TELL_AFTER,
+                false => HELD_TELL_AFTER,
+            };
             let why = match &e.state {
                 _ if !list.said => continue,
                 Return::GivenUp(why) => format!("{why}, in pane {}", e.pane),
-                Return::Held(why) if now - list.at >= TELL_AFTER => why.clone(),
+                Return::Held(why) if now - list.at >= held_for => why.clone(),
                 Return::Wanted => match &list.waiting {
                     Some(w) if now - w.since >= TELL_AFTER => format!("waits for {}", w.why),
                     _ => continue,
