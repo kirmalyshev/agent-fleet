@@ -325,8 +325,8 @@ impl Host {
         let fresh = list.starts.iter().map(|s| now - s.at);
         let fresh = fresh.filter(|t| (TimeDelta::zero()..FRESH_FOR).contains(t));
         let fresh = u32::try_from(fresh.count()).unwrap_or(u32::MAX);
-        let measure = &measure.plus(fresh, START_LOAD, START_BYTES);
-        if let Err(mut why) = crate::heavy::room(&self.heavy_rule(), measure) {
+        let counted = measure.plus(fresh, START_LOAD, START_BYTES);
+        if let Err(mut why) = crate::heavy::room(&self.heavy_rule(), &counted) {
             if fresh > 0 {
                 why.push_str(&format!(", {fresh} just started counted in"));
             }
@@ -351,6 +351,7 @@ impl Host {
             }
             self.comeback_list(|l| l.braked.clone_from(&brake));
         }
+        // By the machine as it reads: with the fresh ones in it the gap could be longer than it was.
         let quick = brake.is_none() && measure.roomy();
         if !quick && too_soon(TimeDelta::seconds(crate::heavy::settle_secs(measure))) {
             return;
@@ -364,21 +365,24 @@ impl Host {
     }
 
     /// Why the next start is not to come quickly: one of the last two, or of those in `FRESH_FOR`,
-    /// came to nothing, or one this return started stands stopped on its account or a limit. What is broken for one, a
-    /// sign-in say, is broken for all, and each gets only one start.
+    /// came to nothing, or one this return started stands stopped on its account or a limit. What
+    /// is broken for one, a sign-in say, is broken for all, and each gets only one start.
     async fn comeback_brake(
         &self,
         state: &State,
         list: &List,
         now: DateTime<Utc>,
     ) -> Option<String> {
-        let last = list.starts.iter().rev().enumerate();
+        // One that typed nothing says nothing of the programs, and hides no other.
+        let typed = list.starts.iter().rev().filter_map(|s| {
+            let e = list.agents.get(&s.agent)?;
+            e.typed.then_some((s, e))
+        });
         // A program may end only some time after it came up, with others started since.
-        let looked_at = last.filter(|(i, s)| *i < 2 || now - s.at < FRESH_FOR);
-        for (_, s) in looked_at {
-            let Some(e) = list.agents.get(&s.agent).filter(|e| e.typed) else {
-                continue;
-            };
+        let looked_at = typed
+            .enumerate()
+            .filter(|(i, (s, _))| *i < 2 || now - s.at < FRESH_FOR);
+        for (_, (s, e)) in looked_at {
             match &e.state {
                 Return::GivenUp(why) => {
                     return Some(format!("{} did not come back: {why}", s.agent));
