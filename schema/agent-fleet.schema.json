@@ -3383,8 +3383,15 @@
           "additionalProperties": false,
           "description": "What a restart changes besides the MCP servers it adds.",
           "properties": {
-            "drop": {
-              "description": "MCP servers, by exact name, and folders that were given and are taken back.",
+            "drop_folders": {
+              "description": "Folders that were given and are taken back.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "drop_servers": {
+              "description": "MCP servers that were given and are taken back, by exact name.",
               "items": {
                 "type": "string"
               },
@@ -13445,8 +13452,15 @@
           "additionalProperties": false,
           "description": "What a restart changes besides the MCP servers it adds.",
           "properties": {
-            "drop": {
-              "description": "MCP servers, by exact name, and folders that were given and are taken back.",
+            "drop_folders": {
+              "description": "Folders that were given and are taken back.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "drop_servers": {
+              "description": "MCP servers that were given and are taken back, by exact name.",
               "items": {
                 "type": "string"
               },

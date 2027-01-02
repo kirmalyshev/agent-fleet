@@ -3581,9 +3581,12 @@ pub struct More {
     /// Folders on the agent's host that it may read from now on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<String>,
-    /// MCP servers, by exact name, and folders that were given and are taken back.
+    /// MCP servers that were given and are taken back, by exact name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub drop: Vec<String>,
+    pub drop_servers: Vec<String>,
+    /// Folders that were given and are taken back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop_folders: Vec<String>,
 }
 
 /// Two permission levels of one program, each as `Asking::level` words it.
@@ -5678,7 +5681,9 @@ mod tests {
         reads::<RestartRequested>(
             json(r#"{"agent": "agent:h/s/a", "host": "h"}"#),
             "more",
-            json(r#"{"folders": ["/d/pictures"], "drop": ["db"]}"#),
+            json(
+                r#"{"folders": ["/d/pictures"], "drop_servers": ["db"], "drop_folders": ["/d/old"]}"#,
+            ),
         );
         reads::<SpawnRequested>(
             json(

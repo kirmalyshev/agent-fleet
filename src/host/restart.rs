@@ -4001,7 +4001,7 @@ mod tests {
     async fn a_request_for_more_is_refused_and_nothing_is_typed() {
         let f = fx(|_| {}).await;
         let asked: RestartRequested = serde_json::from_value(json!({ "agent": AGENT, "host": "h",
-            "more": { "folders": ["/d/pictures"], "drop": ["db"] } }))
+            "more": { "folders": ["/d/pictures"], "drop_servers": ["db"] } }))
         .unwrap();
         let by = Actor {
             kind: ActorKind::Host,
