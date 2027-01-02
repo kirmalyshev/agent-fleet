@@ -946,6 +946,23 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         {width},
       ));
 
+    test(`#2536: a task the board lists before the hub's reply is here stands once, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.change(() => []);
+          await soon(page, field(page).waitFor());
+          const release = hub.holdReply();
+          await field(page).fill('tidy the release notes');
+          await sendTask(page).click();
+          const rows = page.locator('[data-given]').filter({hasText: 'tidy the release notes'});
+          // The hub's own row, by its id: the page's has none of the hub's.
+          await soon(page, page.locator('[data-line="t1"]').waitFor());
+          assert.equal(await rows.count(), 1);
+          release();
+        },
+        {width},
+      ));
+
     test(`#2192: a refused 'This was not me' says so on its row, at ${width} px`, () =>
       open(
         async (page, hub) => {

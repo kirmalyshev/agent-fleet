@@ -300,3 +300,23 @@ fn a_proposed_goal_is_still_dropped_without_words_and_made_up_words_never_pass()
     end(&mut h, ROOT, GoalOutcome::Dropped, None).unwrap();
     assert!(matches!(phase(&h), GoalPhase::Dropped { .. }));
 }
+
+#[test]
+fn the_search_of_the_log_returns_nothing_older_than_it_is_asked_for() {
+    let mut h = hub(false);
+    let since = chrono::Utc::now() - chrono::Duration::hours(1);
+    for (at, words) in [
+        (since - chrono::Duration::seconds(1), "old"),
+        (since, "new"),
+    ] {
+        let mut e = Envelope::new(board_operator(), "project:p", answered(words));
+        e.id = ulid::Ulid::from_parts(at.timestamp_millis() as u64, 1).to_string();
+        e.re = Some(e.id.clone());
+        h.append_all(vec![checked(e).unwrap()]).unwrap();
+    }
+    let found = h.store.persons_records(ROOT, since, 10).unwrap();
+    let answers: Vec<_> = (found.iter())
+        .filter_map(|(r, _)| persons_words(r, None, ROOT))
+        .collect();
+    assert_eq!(answers, ["new"]);
+}

@@ -182,7 +182,7 @@ pub(super) async fn refuse(ctx: &Ctx, port_given: bool) -> Result<()> {
     if !port_given && says.is_none() {
         return Ok(());
     }
-    let target = ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url());
+    let target = super::hub_url(ctx, None);
     let file = std::fs::read_to_string(ctx.paths.hub_file()).ok();
     let file = file.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
     let host = match (says, &file) {

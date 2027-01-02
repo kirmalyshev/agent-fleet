@@ -394,6 +394,10 @@ machine's `coordinator.md` if the config dir has none. `repo rm` also ends the r
 open tasks `canceled` — the record is out of that machine's sight — unless another live host
 still serves it; run it as the coordinator so its identity may end every one of them.
 
+Where Claude Code does not trust the checkout for any claude profile of the fleet, `repo add`
+says so with the command to type; no claude agent starts there until you answer its question
+yourself. A chat's `hand-in` and `follow` say the same of the profile its task would start with.
+
 `agent-fleet host --repo owner/repo=<checkout>` flags still work and merge with this list.
 `spawn` and `handoff` route by the target repository's fleet.toml, the file the host reads: its
 connected checkout here, or the current checkout when it is that repository. `--repo` flags are
@@ -658,7 +662,8 @@ finished only when its work is in the default branch: `origin`'s, or with no `or
 `main` or `master`. A finished PR retires a worktree at once; any other goes by the idle rule below.
 Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
 an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
-`forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
+`forgotten`), or one with uncommitted files (but for a tree nobody owns whose files the default
+branch all has, below), or one a person answered "keep" for. Processes left in a worktree it retires are stopped
 first (TERM, then KILL after 5 s); `ls` lists them, pid and command. A process an
 agent program runs, a herdr pane and your own shell are never stopped: one of those in a worktree
 keeps it; when the working directories of processes cannot be read (no `/proc`, no `lsof`), every
@@ -767,14 +772,21 @@ same proofs of its work. All of these must hold, and one that fails or cannot be
 - it is not locked (the fleet's own lock of an agent that is gone does not count), and is not the main checkout, a connected repository's checkout or the clone
   `agent-fleet` updates itself from, even when that is a linked worktree;
 - no other worktree of the repository lies below it (the inner one goes first, by this rule);
+- nobody answered "keep" for it on the [card about it](PROTOCOL.md), to any instance on this machine;
 - it is clean, every commit is on a remote (or heads a closed PR), and so is every commit of a
-  repository nested in it;
+  repository nested in it. Changed and new files do no harm when the remote's default branch, as
+  last fetched, has each of them as it is here, in its newest commit or in one of its own since the
+  tree's base (at most 200 back), and lacks each file deleted here. A link or a submodule that
+  differs keeps the tree, and so does a file that only the newer `.gitignore` ignores. The files are
+  put back to the last commit right before the removal, and the host's log says how many there were;
 - nobody worked in it for 3 days, by the latest of its creation, its root directory's mtime, its
   `HEAD`'s and its last reflog entry. A `git status`, a fetch or `git gc` changes none of these.
 
 The whole directory goes, ignored files such as `.env` included; the branch stays (`dev clean`
-deletes it when it is finished). `dev ls` says `keep: goes in <time>` for a tree only the idle time
-keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
+deletes it when it is finished). That holds for a tree with changed files the default branch has too,
+and for it no card asks first: what its last commit's own `.gitignore` files ignore (an `.env`,
+caches) goes with it. `dev ls` says `keep: goes in <time>` for a tree only the idle time
+keeps. A tree with any other uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
 with its size and the reason. So is one with a change `git status` does not show, as git was told
 not to look at the file (`git update-index --assume-unchanged` or `--skip-worktree`); a file a
 sparse checkout left out is no change. A process whose files cannot be read (the fleet's own daemons,
@@ -906,7 +918,10 @@ SwiftPM, pip, pnpm, pre-commit, npm, the Simulator's caches and Xcode's ModuleCa
 at its default place, and only while nothing has a file in it open. It leaves the Simulator's
 caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode runs, and both
 when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
-kept goes to the coordinator, unique work first.
+kept goes to the coordinator, unique work first. A retired agent's scratch folder with a file named
+`keep` at its top, in a `scratchpad` in it or in a folder above one stays, and so does one the host
+cannot look all through. With such a `keep` seen in it, the floor also takes no cargo target from
+the folder of an agent that is not retired.
 
 With `[sweep] docker_untagged = true` in the machine's `fleet.toml` (off unless set), every due
 sweep on a host with a local Docker daemon also removes untagged images that
@@ -1010,8 +1025,10 @@ inside the tree keep it as before. Nothing removes a bundle; `doctor` says their
 
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
-then that agent's lead to look inside, and lists what neither answered for on one card: keep or
-give up each. One from [before the fleet](#what-was-there-before-the-fleet) is not on it: it has a
+then that agent's lead to look inside, and lists what neither answered for on one card, among the
+questions that are not urgent: keep or give up each. A tree all of whose files the default branch
+has is on no card: the cleanup takes it after 3 days, and the sweep's report says what holds it if
+something does. On the card stands which files the default branch lacks. One from [before the fleet](#what-was-there-before-the-fleet) is not on it: it has a
 card of its own. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
 locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
@@ -1050,8 +1067,8 @@ roots; each reports the count and bytes freed.
   there the 3 days hold for every worktree, and `agent-fleet doctor` says "no record of when the
   fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
-  3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
-  program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
+  3 days without a commit or a checkout in it, if everything in it is committed and pushed, or is on
+  the remote's default branch already, and no program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
   with the files git ignores, such as `.env`. The branch stays. To keep one:
   `git -C <its folder> worktree lock .`
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
@@ -1187,8 +1204,10 @@ work: one whose remote is an address or a path outside the temp dirs, or a workt
 repository cannot be read. It is looked for in every folder, build output and packages too, and a
 folder the host cannot look into counts as work. The scratch folder is then moved to `.held` beside
 the sessions' folders, and each such repository is removed only when the host proves
-it holds nothing unique: every commit on the connected checkout's remote, nothing uncommitted or
-stashed, no hook or setting of its own, every ignored file equal to the checkout's. What stays is
+it holds nothing unique: every commit on the connected checkout's remote or on a branch or tag
+of that checkout, nothing uncommitted or
+stashed, no hook or setting of its own, every ignored file equal to the checkout's. A repository
+with no file in it, in its index or in any commit, holds nothing, whatever its remote. What stays is
 told to the agent's lead with the failing proof and listed by `doctor`; push or copy what is
 needed, then delete the folder.
 Nothing mounted in a scratch folder is removed: unmount it, then delete the folder.
@@ -1200,6 +1219,10 @@ A running agent that is done with build output in its own scratch folder hands i
 `agent-fleet hand-over <folder>`, run in its pane: the host removes it when it proves all of
 it (`agent-fleet hand-over --help` names the proofs), else the folder stays and the answer says
 why.
+
+When an agent is retired, its pane closes or its spawn fails, its scratch folder goes, but one
+with such a `keep`, or with something in it that cannot be read, stays whole, and the host's log
+says where.
 
 A closed agent's scratch folder that the host's sweep may remove (`[sweep]
 remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
@@ -1285,7 +1308,7 @@ stays where it is; to build the head anyway, copy the running program aside firs
 
 A host that follows `main` updates by itself at most once an hour, or once in 5 minutes where its
 last start was silent for under 5 seconds, then to the newest commit it may take. It waits for its
-merges (at most 3 hours) and for tells not rung yet (at most 15 minutes)
+merges (at most 3 hours) and for tells due to ring and not rung yet (at most 3 minutes)
 ([details](PROTOCOL.md#self-update)). So a merge can be on it up to an hour later, or later still
 while merges run. To have it at once: `agent-fleet self-update`.
 
@@ -1799,9 +1822,12 @@ Know before the first spawn:
   lead is told. The screen names no reset, so no `on_quota` handoff runs on a guess, and the fleet
   reads the screen again after 30 minutes. `Try Again` there is yours to press.
 - It needs herdr for its state; a tmux host does not read its screen.
-- The guard is asked before Grok's web search and before its page tool, and refuses both today.
-  What x.ai itself opens for a search the guard would not see. Whether x.ai searches inside an
-  answer without asking, for a signed-in account, is not known.
+- Each Grok agent leaves a line for its tree in your `trusted_folders.toml` (in `GROK_HOME`, else
+  `~/.grok`): Grok writes it when a start trusts the tree, and the fleet does not take it out.
+- Web search passes the guard, opening a page does not: the guard is asked before each and refuses
+  Grok's page tool. Grok's own transcript of the session keeps the words searched. What x.ai itself
+  opens for a search the guard does not see. Whether x.ai searches inside an answer without asking,
+  for a signed-in account, is not known.
 - To take the search tool away, set `GROK_BACKEND_SEARCH = "0"` in the profile's `env` in
   `fleet.toml`: Grok's own models are then not offered it. Whether that also stops a search inside
   an answer is not known. Where Grok's settings name a search model with an endpoint of its own,
@@ -2875,8 +2901,8 @@ Flags or environment:
 
 | Variable | Flag | What |
 |---|---|---|
-| `AGENT_FLEET_INSTANCE` | `--instance` | Which fleet (default: in a herdr pane, the instance named after the session if it has a `hub` file; else `default`). |
-| `AGENT_FLEET_HUB` | `--hub` | The hub's URL, or several of the same hub, comma-separated: the first that takes the token is used. An older binary reads a list as one broken URL: set a list only on a machine whose binary has it, and go back to one URL before a rollback (default: the one this instance's hub wrote, else `http://127.0.0.1:7710`). |
+| `AGENT_FLEET_INSTANCE` | `--instance` | Which fleet (default: in a herdr pane, the instance named after the session if there is one, by its `fleet.toml` or its `hub` file; else `default`). |
+| `AGENT_FLEET_HUB` | `--hub` | The hub's URL, or several of the same hub, comma-separated: the first that takes the token is used. An older binary reads a list as one broken URL: set a list only on a machine whose binary has it, and go back to one URL before a rollback (default: the one this instance's hub wrote; for the default instance else `http://127.0.0.1:7710`). |
 | `AGENT_FLEET_HOME` | | The instance's data directory: hub log, token, spool, replica. |
 | `AGENT_FLEET_TOKEN_FILE` | `--token-file` | The bearer token (default `<data dir>/token`). |
 | `AGENT_FLEET_AGENT` | `--as` | Who is writing, `agent:<host>/<session>/<name>`. Derived inside an agent's herdr pane; set by the spawn in an Orca pane. |
@@ -2893,7 +2919,9 @@ its own directory (`instances/<name>` under the data directory), so its own hub,
 spool and replica, and its own `fleet.toml` and connected repos (`instances/<name>` under the
 config directory). Two hubs on one machine need two `--listen` ports. A host serves one instance
 and one herdr session. In a herdr pane, commands default to the instance named after the session
-once it has a `hub` file. For an instance whose hub is on another machine, a host given
+where this computer has one (its `fleet.toml` or its `hub` file; the file alone counts for the
+session that the default instance's `fleet.toml` names). Until the hub of a named instance
+has started, its commands stop and say so; they never go to the default one. For an instance whose hub is on another machine, a host given
 the address (`--hub`, `AGENT_FLEET_HUB`) writes that file once the hub has answered, unless there
 is one; without a host write it by hand: one line, the hub's URL. When the hub's address changes,
 write the new one into it: `doctor` names a file whose hub does not answer while the host's does
@@ -3274,11 +3302,17 @@ any profile, and then needs `--reason` too.
 1. **Issue.** One issue, one branch, one pull request.
 2. **Spawn.** The host makes a worktree and a branch for the agent, runs the `ready` hook,
    starts the program in a herdr pane with its brief: claude and codex get it in a file that
-   their first message names; every other program (and T3 Code) has it typed or sent to it once
-   it waits at its prompt. Where no turn of that first message is seen within 150 s the spawn
-   fails and its pane closes, also when the program was only slow to start one or wrote its
-   session file elsewhere: look at the worktree before you give the task out again. After a
-   compaction the agent has only its program's own summary of the brief; the file stays.
+   their first message names; every other program (and T3 Code) has it typed or sent to it
+   once it waits at its prompt. A start whose first message shows no turn within 20 s is left
+   open, and the host's other starts go on; it leaves at most 4 open and begins none
+   meanwhile. After 150 s whoever asked is told that it is not known yet: do not give the task
+   out again, under no other name either, until the answer comes. The spawn ends well when a
+   turn is seen, and fails when the program ends or shows a startup dialog, or after 15
+   minutes, when the pane is closed: look at the worktree before you give the task out again.
+   A pane that cannot be looked at then is left open: look at it, and close it, first. After a
+   restart of the host no pane is closed for want of that proof: look at it, and close it
+   before you give the task out again. After a compaction the agent has only its program's own
+   summary of the brief; the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
 4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead
@@ -3509,8 +3543,8 @@ Tell the coordinator clearly that a goal is reached, or to give it up: in its pa
 or in an answer on a card. It ends the goal with `agent-fleet goal end <goal> --reached|--given-up
 --said "<your words>"`. The hub takes only whole sentences or lines that you wrote in the last 7
 days, since the goal was made or last reopened; one word, such as "yes", is no order, and two words
-count only when they are all you wrote at once. A question keeps its question mark. Only you open it again,
-with **Reopen** on the goal's page.
+count only when they are all you wrote at once. A question keeps its question mark. The goal's page and
+the list of ended goals say who closed it and on which words; only you open it again, with **Reopen**.
 
 ### The order of projects
 

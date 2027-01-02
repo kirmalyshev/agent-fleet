@@ -772,6 +772,13 @@
                 "null"
               ]
             },
+            "quoted": {
+              "description": "Whether `answer` is the person's own words, not a summary of them (#2584); absent: not said.\nRead now, written once every host reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "reason": {
               "description": "Why the ask no longer needs an answer.",
               "type": "string"
@@ -945,6 +952,13 @@
               "additionalProperties": false,
               "description": "The PR that breaks the check, with the failing step's output.",
               "properties": {
+                "body": {
+                  "description": "Set when the gate refused the PR's body alone (#3225): [`crate::batch::body_hash`]\nof the body it judged. Absent: the code, or nobody knows. Read by every reader;\nno host writes it yet.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "pr": {
                   "format": "uint64",
                   "minimum": 0,
@@ -1190,6 +1204,13 @@
               "description": "What it answers, if somebody asked it in the chat.",
               "type": [
                 "string",
+                "null"
+              ]
+            },
+            "quoted": {
+              "description": "Whether `words` are the person's own words, not a summary of them (#2584); absent: not said.\nRead now, written once every host reads it.",
+              "type": [
+                "boolean",
                 "null"
               ]
             },
@@ -4988,6 +5009,13 @@
               ]
             },
             "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "description": "The model the host started the agent with, as the start named it; of its profile, this\nalone is told. Read now, written once the hub and every host read it (#3258).",
               "type": [
                 "string",
                 "null"
@@ -9484,6 +9512,17 @@
             },
             "what": {
               "type": "string"
+            },
+            "woken": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Woken"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The `WAKE` this hold has been given (`State::due_wake`)."
             }
           },
           "required": [
@@ -12796,6 +12835,13 @@
             {
               "description": "The check is red with it on top of the green stack under it.",
               "properties": {
+                "body": {
+                  "description": "As in [`BatchStep::Broke`].",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "report": {
                   "type": "string"
                 },
@@ -16718,6 +16764,13 @@
                 "null"
               ]
             },
+            "model": {
+              "description": "The model the host started the agent with, as the start named it; of its profile, this\nalone is told. Read now, written once the hub and every host read it (#3258).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "ok": {
               "type": "boolean"
             },
@@ -18062,6 +18115,28 @@
             }
           ]
         },
+        "Untaken": {
+          "description": "A merge its host said nothing of for [`UNTAKEN`].",
+          "properties": {
+            "asked_s": {
+              "description": "Seconds since the request reached the hub.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "heard_s": {
+              "description": "Seconds since the host's last report; none: it never sent this hub one.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "asked_s"
+          ],
+          "type": "object"
+        },
         "Update": {
           "description": "An `update.requested` and each host's `update.result`.",
           "properties": {
@@ -18637,6 +18712,23 @@
             "reason",
             "by",
             "at"
+          ],
+          "type": "object"
+        },
+        "Woken": {
+          "description": "Who was told that a hold ended, and for which wake time: a new time, or a successor that took\nthe task over, is told again.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "wake_at": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "wake_at"
           ],
           "type": "object"
         },
@@ -19806,6 +19898,13 @@
           },
           "default": {},
           "description": "Agent programs outside the fleet on each host, keyed `<host>:<pid>`.",
+          "type": "object"
+        },
+        "untaken": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Untaken"
+          },
+          "description": "The merges asked of a host that says nothing of them (#1388), by request id. Put beside\nthe state by the hub that answers it, as `hub` is.",
           "type": "object"
         },
         "up_in": {
