@@ -529,6 +529,35 @@ impl Store {
         Ok(())
     }
 
+    /// What was said on the page of `goal` (#2918), the newest first of each kind, at most `limit`
+    /// of each: its `goal.said`, and the tells of `from` whose JSON holds `line`.
+    pub fn talk(&self, goal: &str, from: &str, line: &str, limit: usize) -> Result<Vec<Event>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut out = Vec::new();
+        for (sql, what, by) in [
+            (
+                "SELECT json FROM events WHERE type = 'goal.said'
+                 AND json_extract(json, '$.data.goal') = ?1 AND ?2 = ?2
+                 ORDER BY seq DESC LIMIT ?3",
+                goal,
+                from,
+            ),
+            (
+                "SELECT json FROM events WHERE type = 'msg.sent' AND instr(json, ?1) > 0
+                 AND json_extract(json, '$.actor.id') = ?2 ORDER BY seq DESC LIMIT ?3",
+                line,
+                from,
+            ),
+        ] {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            let rows = stmt.query_map(params![what, by, limit], |r| r.get::<_, String>(0))?;
+            for json in rows {
+                out.push(serde_json::from_str(&json?)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// The `said.kept` events `which` picks, the oldest first, the newest `limit` of them; each
     /// with its text, `None` when that was forgotten.
     pub fn said(&self, which: &Said, limit: usize) -> Result<Vec<(Event, Option<String>)>> {

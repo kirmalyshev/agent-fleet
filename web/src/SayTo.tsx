@@ -1,5 +1,6 @@
-// The field that writes about a task, or under a report (#3251): whom the words go to, said before
-// they are sent, and whether they arrived. Any page can have one: it needs only what it is about.
+// The field that writes about a task, under a report (#3251) or to a goal's lead (#2918): whom the
+// words go to, said before they are sent, and whether they arrived. Any page can have one: it needs
+// only what it is about.
 import {useRef, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -11,7 +12,7 @@ import {Composer, SentFiles} from './Attach.tsx';
 import {composed, isUploading, plain} from './attach.ts';
 import {ago} from './goalsView.ts';
 import {cardOf, setCard, useKept, wordsArrived, wordsPlace} from './inboxStore.ts';
-import {ARRIVED, goesTo, heard, postSay, said, talkPath, type About, type Saying, type SaidBefore, type Talk, wentTo} from './say.ts';
+import {ARRIVED, goesTo, heard, postSay, said, talkPath, thread, type About, type Saying, type SaidBefore, type Talk, wentTo} from './say.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
 import {askSoon, useAsked} from './useAsked.ts';
 
@@ -28,9 +29,37 @@ function Before({of, now}: {of: SaidBefore[]; now: number}) {
     <VStack key={m.id} gap={0.5} data-said={m.state}>
       <SentFiles text={m.text} />
       <Text display="block" wordBreak="break-word" style={{whiteSpace: 'pre-wrap'}}>{plain(m.text)}</Text>
-      <Small>{`You to ${m.to.split('/').pop()}, ${ago(m.since, now)} · ${ARRIVED[m.state]}`}</Small>
+      <Small>{youTo(m, now)}</Small>
     </VStack>
   ));
+}
+
+const youTo = (m: SaidBefore, now: number) => [`You to ${m.to.split('/').pop()}, ${ago(m.since, now)}`, m.state && ARRIVED[m.state]].filter(Boolean).join(' · ');
+
+const Words = ({text}: {text: string}) => <Text display="block" wordBreak="break-word" style={{whiteSpace: 'pre-wrap'}}>{text}</Text>;
+
+/** A goal's talk: the lead's words at the start, the person's at the end. */
+function Thread({of, now}: {of: Talk; now: number}) {
+  return (
+    <VStack gap={3}>
+      {of.older && <Small>Older words are not shown here.</Small>}
+      {of.missing && <Small>{`The lead’s answers may be missing here: ${of.missing}.`}</Small>}
+      {thread(of).map(m =>
+        'lead' in m ? (
+          <VStack key={m.lead.id} gap={0.5} data-lead-said="" style={{maxWidth: '75ch'}}>
+            <Small>{`${m.lead.by.split('/').pop()} · ${ago(m.lead.at, now)}`}</Small>
+            <Words text={m.lead.text} />
+          </VStack>
+        ) : (
+          <VStack key={m.you.id} gap={0.5} data-said={m.you.state ?? 'old'} style={{alignSelf: 'flex-end', maxWidth: 'min(75ch, 90%)', padding: 'var(--spacing-2) var(--spacing-3)', background: 'var(--color-background-muted)'}}>
+            <SentFiles text={m.you.text} />
+            <Words text={plain(m.you.text)} />
+            <Small>{youTo(m.you, now)}</Small>
+          </VStack>
+        ),
+      )}
+    </VStack>
+  );
 }
 
 export function SayTo({about, token, skew, label, isOpenedHere}: {about: About; token: string; skew: number; /** The field's name. */ label: string; /** A press just opened it: the focus goes in. */ isOpenedHere?: boolean}) {
@@ -57,7 +86,7 @@ export function SayTo({about, token, skew, label, isOpenedHere}: {about: About; 
   };
   return (
     <VStack gap={2} data-say="" data-keep-seen="" onKeyDown={sendFromField(() => void send())}>
-      {talk && <Before of={talk.said} now={Date.now() + skew} />}
+      {talk && ('goal' in about ? <Thread of={talk} now={Date.now() + skew} /> : <Before of={talk.said} now={Date.now() + skew} />)}
       <Composer
         field={place}
         hasNoSend
@@ -68,7 +97,7 @@ export function SayTo({about, token, skew, label, isOpenedHere}: {about: About; 
       <HStack gap={3} vAlign="center" wrap="wrap">
         <Button label="Send" variant="primary" size={isMobile ? 'lg' : 'md'} isDisabled={!canSend} isLoading={state.at === 'sending'} onClick={() => void send()} />
         <div role="status" style={{flex: '1 1 200px', minWidth: 0}}>
-          <Small>{state.at === 'sent' && !text ? wentTo(state.to, state.shown) : talk ? goesTo(talk.to) : 'Asking the hub who gets it…'}</Small>
+          <Small>{state.at === 'sent' && !text ? wentTo(state.to, state.shown) : talk ? goesTo(talk.to, about) : 'Asking the hub who gets it…'}</Small>
         </div>
       </HStack>
     </VStack>

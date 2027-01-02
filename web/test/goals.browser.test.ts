@@ -394,7 +394,8 @@ for (const options of WIDTHS) {
       const press = tab.getByRole('button', {name: 'This was mine to decide'});
       await press.first().click();
       const field = tab.getByRole('textbox', {name: 'What should it be?'});
-      const send = tab.getByRole('button', {name: 'Send', exact: true});
+      // The claim's own: the talk with the lead has a Send too.
+      const send = tab.getByRole('button', {name: 'Leave it, but ask me next time'}).locator('..').getByRole('button', {name: 'Send', exact: true});
       assert.equal(await send.isDisabled(), true);
       await field.fill(' Two, please ');
       await fits(tab);
