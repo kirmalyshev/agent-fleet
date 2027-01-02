@@ -70,8 +70,10 @@ impl State {
         let name = crate::agent_id::short(agent);
         let card = format!("by hand, the person's yes: agent-fleet ask retire {name} '<why>'");
         let owes = |t: &Task| t.owner() == Some(agent) && !t.state().is_terminal();
-        // First: no setting and no start by hand makes its end a person's question (#1390).
+        // First: no setting and no start by hand makes its end a person's question (#1390). With
+        // nobody up to take the work over its host only waits, so that is no end.
         if let Some(by) = self.superseded(agent)
+            && (self.heir(agent).is_some() || self.name_due(agent).is_some())
             && !self.tasks.values().any(owes)
         {
             let by = crate::agent_id::short(by);
@@ -222,6 +224,9 @@ mod tests {
             old_closed: false,
             name: Default::default(),
         };
+        let up = serde_json::json!({"host": "h", "state": "idle", "since": at});
+        let up = serde_json::from_value(up).unwrap();
+        s.agents.insert("agent:h/s/a-2".into(), up);
         // #1390: whatever its repository says, and whoever started it: no card.
         for (on, adopted) in [
             (Some(true), false),
@@ -234,6 +239,36 @@ mod tests {
             assert!(got.contains("a-2 replaced it"), "{on:?} {adopted}: {got}");
             assert!(!got.contains("ask retire"), "{on:?} {adopted}: {got}");
         }
+    }
+
+    /// #1390: with the successor gone too its host only waits, so the way out is said again.
+    #[test]
+    fn a_replaced_agent_whose_successor_is_down_is_told_how_it_is_closed() {
+        let req = serde_json::from_value(serde_json::json!({
+            "agent": AGENT, "name": "a", "host": "h", "session": "s", "profile": "p",
+            "repo": "o/r", "branch": "b", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let mut sp = Spawn::requested(req, LEAD.into(), "p".into(), Utc::now());
+        sp.handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/a-2".into(),
+            old_closed: false,
+            name: Default::default(),
+        };
+        let mut s = State::default();
+        s.spawns.insert("sp".into(), sp);
+        let got = s.how_it_closes(AGENT, Some(false));
+        assert!(got.contains("agent-fleet ask retire a"), "{got}");
+        // Up, and still to take the name: the host closes it once that is done.
+        let up = serde_json::json!({"host": "h", "state": "idle", "since": Utc::now()});
+        let up = serde_json::from_value(up).unwrap();
+        s.agents.insert("agent:h/s/a-2".into(), up);
+        let sp = s.spawns.get_mut("sp").unwrap();
+        if let crate::handoff::Handoff::Replaced { name, .. } = &mut sp.handoff {
+            *name = crate::handoff::NameMove::Due;
+        }
+        let got = s.how_it_closes(AGENT, Some(false));
+        assert!(got.contains("its host closes it"), "{got}");
     }
 
     use super::*;

@@ -1448,6 +1448,17 @@ the screen, a read with no style in it (Orca, T3 Code) and a T3 Code chat are ty
 before. The nudge's `continue` looks the same way, and so does the `/exit` of a coordinator's
 rotation, which first sends a doorbell left unsent and waits out its turn.
 
+**The left-over of a terminal's answer in the box (#2822).** A program asks its terminal where the
+cursor is, and the end of the answer can land in its box as text. A box that holds only such ends
+(`8;3R`, `[69;3R`, `3Rc`, one or more) holds nothing a person typed: it keeps no pane from being
+closed or restarted. Before a tell or an `/exit` is typed (by the host, a restart, a coordinator's
+move or rotation), the box is emptied, under the typing lock: it is read a second time, and only when it
+holds the same and the screen shows no turn, as many backspaces as characters are sent. What was
+taken out stands in the log word for word, as does what a pane was closed over. A box that is not
+empty after it gets nothing typed and no more keys in that try. In a turn nothing is taken out and
+the tell waits. A lone letter, `3R`, or anything more is a person's text. White space is not
+seen: the left-over with only a space beside it reads as the left-over.
+
 **Claude Code's list of sessions (#2617).** A line typed into it starts another session. While a
 pane shows it (its three headings, each a line of its own, with no prompt or reply of a conversation
 above the first; or, at the bottom of the screen, the list's own input box, empty, over a footer

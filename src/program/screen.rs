@@ -308,9 +308,44 @@ pub(crate) fn box_tells_text(kind: &str) -> bool {
 }
 
 /// Whether `kind`'s input box on `ansi` holds typed, unsent text. `None`: no box found, or a
-/// program whose box the fleet cannot read.
+/// program whose box the fleet cannot read. The left-over of a terminal's answers is no text;
+/// who types next takes it out first (`stuck::box_to_type`).
 pub(crate) fn typed(kind: &str, ansi: &str) -> Option<bool> {
-    Program::of(kind)?.screen.typed?(ansi).map(|t| !t.is_empty())
+    let text = Program::of(kind)?.screen.typed?(ansi)?;
+    Some(!text.is_empty() && !terminal_answer(&text))
+}
+
+/// What `kind`'s input box on `ansi` holds, when that is only the left-over of a terminal's
+/// answers.
+pub(crate) fn stray_answer(kind: &str, ansi: &str) -> Option<String> {
+    let text = Program::of(kind)?.screen.typed?(ansi)?;
+    terminal_answer(&text).then_some(text)
+}
+
+/// Whether `text`, a box's with no white space, is nothing but ends of the answers a terminal
+/// gives a program that asks where its cursor is (#2822): `84;3R`, `[69;3R`, `3Rc` (the `c` is
+/// of the next answer), one or more. A lone letter, `3R` or a word more is a person's.
+pub(crate) fn terminal_answer(text: &str) -> bool {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some((place, after)) = rest.split_once('R') else {
+            return false;
+        };
+        let (row_col, more) = (
+            place.strip_prefix('[').unwrap_or(place),
+            after.strip_prefix('c'),
+        );
+        let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        let is_end = match row_col.split_once(';') {
+            Some((row, col)) => number(row) && number(col),
+            None => number(place) && more.is_some(),
+        };
+        if !is_end {
+            return false;
+        }
+        rest = more.unwrap_or(after);
+    }
+    !text.is_empty()
 }
 
 /// What `kind`'s input box on `ansi` holds typed and unsent, white space dropped. `None` as
@@ -653,6 +688,28 @@ mod tests {
         assert_eq!(box_text("claude", &plain_read), None);
         let styled = format!("\x1b[0m{plain_read}");
         assert_eq!(box_text("claude", &styled).as_deref(), Some("Trythetests"));
+    }
+
+    /// #2822: the forms seen in a box, and what is a person's.
+    #[test]
+    fn only_ends_of_a_terminals_answers_are_no_text() {
+        for end in [
+            "8;3R",
+            "84;3R",
+            "[69;3R",
+            "3Rc",
+            "8;3Rc",
+            "8;3R84;3R",
+            "3Rc[9;3R",
+        ] {
+            assert!(terminal_answer(end), "{end}");
+        }
+        for text in [
+            "", "R", "c", "Rc", "3R", "12c", "8;3", ";3R", "8;R", "[R", "[3Rc", "8;3RR", "8;3Rcc",
+            "8;3Rx", "x8;3R", "8;3;1R", "[[8;3R", "8 ;3R",
+        ] {
+            assert!(!terminal_answer(text), "{text}");
+        }
     }
 
     #[test]
