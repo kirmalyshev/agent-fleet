@@ -1809,7 +1809,12 @@ mod tests {
         let state = f.host.view().unwrap().state.clone();
         let mut cannot = Default::default();
         f.host.comeback_unreturned(&state, &mut cannot).await;
-        assert!(cannot[UNNAMED].contains(why), "{cannot:?}");
+        assert!(cannot[UNNAMED].ends_with(why), "{cannot:?}");
+        // It does not end by itself, so nobody is told to wait for the host.
+        assert!(
+            why.contains("By hand") && !why.contains("by itself"),
+            "{why}"
+        );
         // The same asked of a start itself, as of one that runs bare.
         let got = f.host.start_recorded(&record, "w:1", || true).await;
         assert!(
@@ -2641,12 +2646,6 @@ mod tests {
             waits_since(&f, AGENT, true, min);
             let told = told().await;
             assert_eq!(told.len(), 1);
-            assert!(
-                told[0]
-                    .text
-                    .contains("usually within about 6 minutes, later while there is no room"),
-                "{told:?}"
-            );
         }
         let mut list = on_list(&f);
         list["agents"][AGENT]["state"] = json!({ "name": "given_up", "why": "a dialog?" });
@@ -2655,7 +2654,6 @@ mod tests {
             let told = told().await;
             assert_eq!(told.len(), 2, "{told:?}");
             assert!(told[1].text.contains("a dialog?"), "{told:?}");
-            assert!(!told[1].text.contains("looks again"), "{told:?}");
         }
         // An older host reads the same list of names, and finds the agent's own there.
         let names = std::fs::read(f.host.cfg.data_dir.join("starts-told.json")).unwrap();
@@ -2704,13 +2702,14 @@ mod tests {
         child.wait().unwrap();
         let e = on_list(&f)["agents"][AGENT].clone();
         assert_eq!(e["state"]["name"], "held", "{e}");
-        assert!(
-            e["state"]["why"]
-                .as_str()
-                .unwrap()
-                .contains("may run already: look at it, do not end it"),
-            "{e}"
-        );
+        let why = e["state"]["why"].as_str().unwrap();
+        for part in [
+            "may run already: look at it, do not end it",
+            "starts the agent once that process has ended",
+            "do not start it anew or hand its task on before",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
         // Nothing typed, so the one try of this crash is not used.
         assert!(e["typed"] != true);
         assert!(f.fake.lock().unwrap().starts.is_empty());

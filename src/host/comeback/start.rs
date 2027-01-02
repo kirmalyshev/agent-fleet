@@ -61,6 +61,13 @@ fn names(args: &str, mark: &str) -> bool {
     })
 }
 
+/// Behind the process that holds an agent. Nobody hears that the agent is back, so who hears that
+/// it is held must know to wait. Other holds need a person, and say what to do instead.
+const ENDS_BY_ITSELF: &str = "look at it, do not end it for this. The host looks again by itself, \
+     and starts the agent once that process has ended, usually within about 6 minutes, later while \
+     there is no room: do not start it anew or hand its task on before, unless you see that the \
+     process will not end";
+
 /// Why `record`'s session may run somewhere, by every process there is. A hit only holds: it
 /// never proves, as an editor or a search may name the session too.
 ///
@@ -89,7 +96,7 @@ fn outside(
     if let Some((pid, p)) = named {
         return Some(format!(
             "process {pid} ({}) names its session or its settings file, so it may run already: \
-             look at it, do not end it for this",
+             {ENDS_BY_ITSELF}",
             p.name
         ));
     }
@@ -101,8 +108,7 @@ fn outside(
         .is_none_or(|at| at <= seen.read_at)
         .then(|| {
             format!(
-                "the program its status line named, process {} ({}), still runs: look at it, do \
-                 not end it for this",
+                "the program its status line named, process {} ({}), still runs: {ENDS_BY_ITSELF}",
                 seen.program, program.name
             )
         })
@@ -725,12 +731,7 @@ impl Host {
             let why = match &e.state {
                 _ if !list.said => continue,
                 Return::GivenUp(why) => format!("{why}, in pane {}", e.pane),
-                // Nobody hears that it is back, so who hears that it is held must know to wait.
-                Return::Held(why) if now - list.at >= held_for => format!(
-                    "{why}. The host looks again by itself, and starts it once this is over, \
-                     usually within about 6 minutes, later while there is no room: do not start it anew or hand its task on before, unless \
-                     you see that this will not end"
-                ),
+                Return::Held(why) if now - list.at >= held_for => why.clone(),
                 Return::Wanted => match &list.waiting {
                     Some(w) if now - w.since >= TELL_AFTER => format!("waits for {}", w.why),
                     _ => continue,
