@@ -1443,6 +1443,7 @@ Tells to the root coordinator are coalesced into at most one wake per five-minut
 These go direct at once: `BLOCKED`, `ASK`, `STOP`, `HOLD`, `CHECKS`, `CARD`, `HIGH-LOAD`, a human's
 tell (`human:` sender), a `TASK` from a chat (#2722), and the result of a chat's task (#2951): a
 `DONE` or `READY` of an agent linked to work a chat handed in, while that work is not reported.
+So does a host's `UNBLOCKED` that names a spawn (a refused folder trust, now given, #3346).
 From an agent started for that work any `ref` counts until it is given a second task; from every
 other linked agent, and after that, only a tell whose `ref` is the `TASK`'s event id. Every other
 tell, including `TICK`, `HANDOFF`, `SPAWN-FAILED`, `ROTATE`, any other `DONE` or `READY` and a

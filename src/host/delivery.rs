@@ -3818,6 +3818,22 @@ mod tests {
         assert_eq!(SAW_WORKING, Duration::from_secs(20));
     }
 
+    fn refused_spawn() -> Event {
+        let request = serde_json::json!({
+            "name": "w", "agent": "agent:h/s/w", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "b", "profile": "p", "brief": "b", "why": "w",
+        });
+        Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            },
+            "p",
+            Known::SpawnRequested(serde_json::from_value(request).unwrap()),
+        )
+        .into_event()
+    }
+
     /// #3346: what a host says of a refused or an unproven start rings a coordinator at rest.
     #[tokio::test]
     async fn a_hosts_word_about_a_start_rings_a_lead_at_rest() {
@@ -3829,12 +3845,19 @@ mod tests {
                 kind: ActorKind::Host,
                 id: "host:h".into(),
             };
-            for e in [coordinator_role("agent:h/s/a"), news] {
-                host.replica
-                    .lock()
-                    .unwrap()
-                    .append(&e.into_event())
-                    .unwrap();
+            let mut news = news.into_event();
+            let mut events = vec![coordinator_role("agent:h/s/a").into_event()];
+            // The trust's UNBLOCKED names the spawn that was refused.
+            if kind == "UNBLOCKED" {
+                let spawn = refused_spawn();
+                if let Body::Known(Known::MsgSent(m)) = &mut news.body {
+                    m.reference = spawn.id.clone();
+                }
+                events.push(spawn);
+            }
+            events.push(news);
+            for e in events {
+                host.replica.lock().unwrap().append(&e).unwrap();
             }
             tokio::spawn(host.clone().delivery_loop());
             host.wake.notify_one();
