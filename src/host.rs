@@ -2937,13 +2937,15 @@ impl Host {
                 return;
             }
         };
+        let mut asks = crate::sweep::asked::Asks::new(crate::sweep::real_pr_head);
+        asks.file = Some(self.cfg.data_dir.join(crate::sweep::asked::FILE));
         let tell = crate::sweep::proof::sweep_held(
             &base,
             &self.cfg.host,
             &checkouts,
             again,
             crate::sweep::real_probe,
-            crate::sweep::real_pr_head,
+            asks,
             rep,
         )
         .await;

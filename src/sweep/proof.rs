@@ -12,7 +12,9 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::asked::{self, Asks};
 use super::{Keep, PrHead, Prober, Report, ask, borrowed, judge_submodules, lent, scratch_merge};
+use crate::forge::Headed;
 use crate::tmpdir::repos;
 
 /// How long one folder may take. A repository not looked at by then is kept.
@@ -23,7 +25,7 @@ const FETCH_LIMIT: Duration = Duration::from_secs(60);
 /// Past either, ignored files are not compared, and the copy is kept.
 const MAX_FILES: usize = 20_000;
 const MAX_BYTES: u64 = 1 << 30;
-/// How many commits on no remote are asked about at GitHub.
+/// How many commits on no remote one proof of a clone asks GitHub about.
 const MAX_LOOKUPS: usize = 20;
 /// How many names one line says.
 const NAMED: usize = 10;
@@ -197,7 +199,7 @@ fn of_work(
 /// The proof, with what it asked a checkout once.
 pub(crate) struct Prover {
     checkouts: Vec<PathBuf>,
-    pr_head: PrHead,
+    asks: Asks,
     /// Per checkout: the commits on its `origin`'s branches after a fetch, or `None` when the
     /// fetch failed.
     upstream: HashMap<PathBuf, Option<HashSet<String>>>,
@@ -205,9 +207,13 @@ pub(crate) struct Prover {
 
 impl Prover {
     pub(crate) fn new(checkouts: &[PathBuf], pr_head: PrHead) -> Self {
+        Self::asking(checkouts, Asks::new(pr_head))
+    }
+
+    fn asking(checkouts: &[PathBuf], asks: Asks) -> Self {
         Prover {
             checkouts: checkouts.iter().map(|c| real(c)).collect(),
-            pr_head,
+            asks,
             upstream: HashMap::new(),
         }
     }
@@ -344,30 +350,111 @@ impl Prover {
         if missing.is_empty() {
             return Ok(());
         }
-        let tips = ["rev-list", "--no-walk=unsorted", "--all", "--reflog"];
+        let tips = [
+            "--no-replace-objects",
+            "rev-list",
+            "--no-walk=unsorted",
+            "--all",
+            "--reflog",
+        ];
         let tips = say(dir, &tips).await?;
         let tips: Vec<&str> = tips.lines().filter(|t| missing.contains(t)).collect();
-        for tip in tips.into_iter().take(MAX_LOOKUPS) {
-            if !missing.contains(tip) {
-                continue;
-            }
-            match (self.pr_head)(dir, tip).await {
-                Ok(true) => {
-                    let under = say(dir, &["rev-list", tip]).await?;
-                    for c in under.lines() {
-                        missing.remove(c);
-                    }
-                }
-                Ok(false) => break,
-                Err(_) => return Err("GitHub could not be asked about a commit".into()),
-            }
-        }
+        self.under_a_pr(dir, checkout, &tips, &mut missing).await?;
         match missing.len() {
             0 => Ok(()),
             n => Err(format!(
                 "holds {n} commit{} the remote does not have",
                 if n == 1 { "" } else { "s" }
             )),
+        }
+    }
+
+    /// Takes out of `missing` what is under a `tips` commit that GitHub has as the head of a merged
+    /// or closed pull request. After a no the next tip is asked: its yes can cover the earlier one.
+    /// An error, GitHub's hourly limit too, ends the asking. A remembered yes costs no question,
+    /// but counts only beside a live answer about that repository in this very proof (#2567).
+    async fn under_a_pr(
+        &self,
+        dir: &Path,
+        checkout: &Path,
+        tips: &[&str],
+        missing: &mut HashSet<&str>,
+    ) -> Result<(), String> {
+        let asks = &self.asks;
+        let repo = (asks.address)(checkout);
+        let mut known = HashSet::new();
+        if let (Some(repo), Some(file)) = (&repo, &asks.file) {
+            known = asked::known(file, repo);
+        }
+        let mut left = MAX_LOOKUPS;
+        let (mut new, mut gone) = (Vec::new(), None);
+        let mut failed = false;
+        if let Some(repo) = &repo
+            && let Some(first) = tips.iter().find(|t| known.contains(**t))
+        {
+            left -= 1;
+            match (asks.headed)(repo, first).await {
+                Ok(Headed::Merged) => {}
+                Ok(_) => {
+                    known.remove(*first);
+                    gone = Some(*first);
+                }
+                Err(_) => failed = true,
+            }
+        }
+        // The question in the clone's own folder ends at its first no: there it also asks for the
+        // pull requests of the clone's branch.
+        let mut own = true;
+        for &tip in tips {
+            if failed {
+                break;
+            }
+            if !missing.contains(tip) {
+                continue;
+            }
+            let mut yes = known.contains(tip);
+            if !yes {
+                if left == 0 {
+                    continue;
+                }
+                left -= 1;
+                if let Some(repo) = &repo {
+                    match (asks.headed)(repo, tip).await {
+                        Ok(Headed::Merged) => {
+                            new.push(tip.to_string());
+                            yes = true;
+                        }
+                        Ok(Headed::Closed) => yes = true,
+                        Ok(Headed::No) => {}
+                        Err(_) => {
+                            failed = true;
+                            continue;
+                        }
+                    }
+                }
+                if !yes && own {
+                    match (asks.pr_head)(dir, tip).await {
+                        Ok(true) => yes = true,
+                        Ok(false) => own = false,
+                        Err(_) => failed = true,
+                    }
+                }
+            }
+            if yes {
+                let under = say(dir, &["--no-replace-objects", "rev-list", tip]).await?;
+                for c in under.lines() {
+                    missing.remove(c);
+                }
+            }
+        }
+        if let (Some(repo), Some(file)) = (&repo, &asks.file)
+            && let Err(e) = asked::remember(file, repo, &new, gone)
+        {
+            eprintln!("agent-fleet host: {}: {e}", file.display());
+        }
+        match failed {
+            true => Err("GitHub could not be asked about a commit".into()),
+            false => Ok(()),
         }
     }
 
@@ -728,7 +815,7 @@ pub(crate) async fn settle(
     held: &Path,
     checkouts: &[PathBuf],
     probe: Prober,
-    pr_head: PrHead,
+    asks: Asks,
 ) -> Result<Settled, String> {
     let until = Instant::now() + FOLDER_LIMIT;
     let held = real(held);
@@ -754,7 +841,7 @@ pub(crate) async fn settle(
         let _ = super::git(tree, &["worktree", "repair"]).await;
     }
     let lent = lent_among(&work).map_err(|k| k.to_string())?;
-    let mut prover = Prover::new(checkouts, pr_head);
+    let mut prover = Prover::asking(checkouts, asks);
     let mut out = Settled {
         rubbish: repos.found.len() - work.len(),
         ..Settled::default()
@@ -902,7 +989,7 @@ pub(crate) async fn sweep_held(
     checkouts: &[PathBuf],
     again: bool,
     probe: Prober,
-    pr_head: PrHead,
+    asks: Asks,
     rep: &mut Report,
 ) -> Vec<(String, String)> {
     let mut tell = Vec::new();
@@ -914,7 +1001,7 @@ pub(crate) async fn sweep_held(
         if said && !again {
             continue;
         }
-        let words = match settle(&held, checkouts, probe, pr_head).await {
+        let words = match settle(&held, checkouts, probe, asks.clone()).await {
             Ok(settled) => {
                 if settled.gone {
                     rep.removed.push(held.display().to_string());
@@ -1309,7 +1396,9 @@ mod tests {
 
         async fn settle(&self, held: &Path, pr_head: PrHead) -> Settled {
             let checkouts = std::slice::from_ref(&self.checkout);
-            settle(held, checkouts, idle(), pr_head).await.unwrap()
+            settle(held, checkouts, idle(), Asks::new(pr_head))
+                .await
+                .unwrap()
         }
     }
 
@@ -1679,7 +1768,16 @@ mod tests {
         let checkouts = std::slice::from_ref(&f.checkout);
         let pass = async |again| {
             let mut rep = Report::default();
-            sweep_held(&f.base, "h", checkouts, again, idle(), no_pr, &mut rep).await
+            sweep_held(
+                &f.base,
+                "h",
+                checkouts,
+                again,
+                idle(),
+                Asks::new(no_pr),
+                &mut rep,
+            )
+            .await
         };
         let told = pass(false).await;
         assert_eq!(told.len(), 1);
@@ -1707,12 +1805,12 @@ mod tests {
         std::fs::create_dir_all(copy.join(".git/objects/info/alternates")).unwrap();
         crate::tmpdir::remove_logged(&f.scratch);
         let mut rep = Report::default();
-        let told = sweep_held(&f.base, "h", &[], false, idle(), no_pr, &mut rep).await;
+        let told = sweep_held(&f.base, "h", &[], false, idle(), Asks::new(no_pr), &mut rep).await;
         assert!(
             told.len() == 1 && told[0].1.contains("not looked into"),
             "{told:?}"
         );
-        let again = sweep_held(&f.base, "h", &[], true, idle(), no_pr, &mut rep).await;
+        let again = sweep_held(&f.base, "h", &[], true, idle(), Asks::new(no_pr), &mut rep).await;
         assert!(again.is_empty());
         assert!(held_records(&f.base, "h")[0].0.join("copy").is_dir());
     }
@@ -1849,6 +1947,222 @@ mod tests {
         }
     }
 
+    /// The made-up GitHub of a checkout: a folder, named by the checkout's config alone. A file
+    /// in it named as a commit is the answer about it, and `asked` has the questions.
+    fn made_up(checkout: &Path) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args(["config", "--get", "test.github"])
+            .output()
+            .unwrap();
+        let at = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        (!at.is_empty()).then_some(at)
+    }
+
+    fn answers<'a>(hub: &'a str, sha: &'a str) -> asked::Answer<'a> {
+        Box::pin(async move {
+            let hub = Path::new(hub);
+            let log = hub.join("asked");
+            let before = std::fs::read_to_string(&log).unwrap_or_default();
+            std::fs::write(&log, format!("{before}{sha}\n")).unwrap();
+            match std::fs::read_to_string(hub.join(sha)).as_deref() {
+                Ok("merged") => Ok(Headed::Merged),
+                Ok("closed") => Ok(Headed::Closed),
+                Ok(_) => Err("gh: limit".into()),
+                Err(_) => Ok(Headed::No),
+            }
+        })
+    }
+
+    /// A clone of the checkout with branches the checkout has no more, a commit each.
+    struct Tips {
+        f: Fixture,
+        hub: PathBuf,
+        file: PathBuf,
+        held: PathBuf,
+        tips: Vec<String>,
+    }
+
+    impl Tips {
+        /// `chain`: each commit stands on the one before.
+        fn new(n: usize, chain: bool) -> Self {
+            let f = Fixture::new();
+            let top = f.base.parent().unwrap().to_path_buf();
+            let (hub, held) = (top.join("hub"), f.scratch.join("held"));
+            std::fs::create_dir_all(&hub).unwrap();
+            std::fs::create_dir_all(&held).unwrap();
+            let co = &f.checkout;
+            git(co, &["config", "test.github", hub.to_str().unwrap()]);
+            for i in 0..n {
+                if !chain || i == 0 {
+                    git(co, &["checkout", "-q", "--detach", "main"]);
+                }
+                git(
+                    co,
+                    &["commit", "-q", "--allow-empty", "-m", &format!("t{i}")],
+                );
+                git(co, &["branch", &format!("t{i:02}")]);
+            }
+            git(co, &["checkout", "-q", "main"]);
+            git(&held, &["clone", "-q", co.to_str().unwrap(), "copy"]);
+            for i in 0..n {
+                git(co, &["branch", "-q", "-D", &format!("t{i:02}")]);
+            }
+            // By name, as the proof takes them.
+            let list = [
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/remotes/origin/t*",
+            ];
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(held.join("copy"))
+                .args(list)
+                .output()
+                .unwrap();
+            let tips = String::from_utf8(out.stdout).unwrap();
+            let tips: Vec<String> = tips.lines().map(str::to_string).collect();
+            assert_eq!(tips.len(), n);
+            let file = top.join(asked::FILE);
+            Tips {
+                f,
+                hub,
+                file,
+                held,
+                tips,
+            }
+        }
+
+        fn says(&self, tip: usize, answer: &str) {
+            put(&self.hub.join(&self.tips[tip]), answer);
+        }
+
+        /// One pass over the folder: whether the clone went, what was said, and the questions.
+        async fn pass(&self) -> (bool, String, usize) {
+            let _ = std::fs::remove_file(self.hub.join("asked"));
+            let asks = Asks {
+                pr_head: no_pr,
+                address: made_up,
+                headed: answers,
+                file: Some(self.file.clone()),
+            };
+            let checkouts = std::slice::from_ref(&self.f.checkout);
+            let settled = settle(&self.held, checkouts, idle(), asks).await.unwrap();
+            let said = settled.kept.iter().map(|k| k.1.clone()).collect();
+            let asked = std::fs::read_to_string(self.hub.join("asked")).unwrap_or_default();
+            (settled.gone, said, asked.lines().count())
+        }
+
+        fn known(&self) -> usize {
+            asked::known(&self.file, self.hub.to_str().unwrap()).len()
+        }
+    }
+
+    const ERROR: &str = "GitHub could not be asked about a commit";
+
+    /// #2567: a clone of the checkout has no address of its own: the checkout's is asked.
+    #[tokio::test]
+    async fn a_clone_of_the_checkout_is_asked_about_at_the_checkouts_address() {
+        let t = Tips::new(1, false);
+        let (gone, said, asked) = t.pass().await;
+        assert!(!gone && said.contains("holds 1 commit"), "{said}");
+        assert_eq!((asked, t.known()), (1, 0), "a no is not remembered");
+        t.says(0, "merged");
+        let (gone, said, _) = t.pass().await;
+        assert!(gone, "{said}");
+        assert_eq!(t.known(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_one_pass_had_no_questions_left_for_the_next_one_asks() {
+        let t = Tips::new(MAX_LOOKUPS + 5, false);
+        (0..t.tips.len()).for_each(|i| t.says(i, "merged"));
+        let (gone, said, asked) = t.pass().await;
+        assert!(!gone && said.contains("holds 5 commits"), "{said}");
+        assert_eq!((asked, t.known()), (MAX_LOOKUPS, MAX_LOOKUPS));
+        // One of those remembered and the five; before the removal one again.
+        let (gone, said, asked) = t.pass().await;
+        assert!(gone, "{said}");
+        assert_eq!(asked, 1 + 5 + 1);
+    }
+
+    /// #2567: a remembered yes lets nothing go alone.
+    #[tokio::test]
+    async fn a_clone_goes_by_remembered_answers_only_beside_a_live_one() {
+        let t = Tips::new(2, false);
+        let hub = t.hub.to_str().unwrap();
+        asked::remember(&t.file, hub, &t.tips, None).unwrap();
+        t.says(0, "limit");
+        t.says(1, "limit");
+        let (gone, said, asked) = t.pass().await;
+        assert!(!gone && said.contains(ERROR), "{said}");
+        assert_eq!((asked, t.known()), (1, 2));
+        // GitHub says no of one it once said yes of: that one is forgotten.
+        std::fs::remove_file(t.hub.join(&t.tips[0])).unwrap();
+        t.says(1, "merged");
+        let (gone, said, _) = t.pass().await;
+        assert!(!gone && said.contains("holds 1 commit"), "{said}");
+        assert_eq!(t.known(), 1);
+        t.says(0, "merged");
+        assert!(t.pass().await.0);
+    }
+
+    #[tokio::test]
+    async fn after_a_no_the_next_tip_is_asked_and_its_yes_covers_what_is_under_it() {
+        let t = Tips::new(2, true);
+        // The older one, a no, comes first.
+        t.says(1, "merged");
+        let (gone, said, _) = t.pass().await;
+        assert!(gone, "{said}");
+    }
+
+    #[tokio::test]
+    async fn an_error_ends_the_asking_and_what_was_answered_before_is_remembered() {
+        let t = Tips::new(4, false);
+        for (i, a) in ["merged", "closed", "limit", "merged"].iter().enumerate() {
+            t.says(i, a);
+        }
+        let (gone, said, asked) = t.pass().await;
+        assert!(!gone && said.contains(ERROR), "{said}");
+        assert_eq!((asked, t.known()), (3, 1), "a closed one is not remembered");
+        t.says(2, "closed");
+        let (gone, said, _) = t.pass().await;
+        assert!(gone, "a closed one counts: {said}");
+        assert_eq!(t.known(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_yes_for_another_repository_or_from_a_torn_file_counts_for_nothing() {
+        let t = Tips::new(1, false);
+        asked::remember(&t.file, "o/r", &t.tips, None).unwrap();
+        let (gone, said, _) = t.pass().await;
+        assert!(!gone && said.contains("holds 1 commit"), "{said}");
+        let torn = format!("{} {}", t.hub.display(), &t.tips[0][..30]);
+        std::fs::write(&t.file, torn).unwrap();
+        let (gone, said, _) = t.pass().await;
+        assert!(!gone && said.contains("holds 1 commit"), "{said}");
+    }
+
+    /// #2567: a yes is about commits: a stash and a file that is not committed keep the clone.
+    #[tokio::test]
+    async fn a_stash_or_a_file_keeps_a_clone_whose_every_commit_is_covered() {
+        let t = Tips::new(1, false);
+        t.says(0, "merged");
+        let hub = t.hub.to_str().unwrap();
+        asked::remember(&t.file, hub, &t.tips, None).unwrap();
+        let copy = t.held.join("copy");
+        put(&copy.join(".gitignore"), "mine\n");
+        let (gone, _, asked) = t.pass().await;
+        assert!(!gone && asked == 0, "a changed file");
+        git(&copy, &["stash", "-q"]);
+        let (gone, said, _) = t.pass().await;
+        assert!(!gone && said.contains("has a stash"), "{said}");
+        git(&copy, &["stash", "drop", "-q"]);
+        // Its reflog entry is gone with it: now it goes.
+        assert!(t.pass().await.0);
+    }
+
     #[tokio::test]
     async fn a_test_folders_repository_with_a_made_up_remote_goes_unless_a_checkout_has_it() {
         let f = Fixture::new();
@@ -1893,7 +2207,13 @@ mod tests {
         let config = held.join("try/.git/config");
         let old = std::fs::read_to_string(&config).unwrap();
         assert!(old.contains(f.scratch.to_str().unwrap()), "{old}");
-        let got = settle(&held, std::slice::from_ref(&f.checkout), idle(), no_pr).await;
+        let got = settle(
+            &held,
+            std::slice::from_ref(&f.checkout),
+            idle(),
+            Asks::new(no_pr),
+        )
+        .await;
         assert!(got.unwrap_err().contains("could not be rewritten"));
         assert!(held.join("try/.git").is_dir() && held.join("review/.git").is_dir());
         lock(&held.join("try/.git"), 0o700);

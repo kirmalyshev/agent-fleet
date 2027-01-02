@@ -324,6 +324,7 @@ installers goes there.
 | `src/sweep/copies.rs` | The proof that a plain copy of a connected repository in a scratchpad (no `.git`) holds nothing a pushed commit does not (#1956). |
 | `src/sweep/rest.rs` | The rest of a `/tmp` removal that stopped half way (#3152): the list of what was in it, and the only proof by which a later pass finishes it. |
 | `src/sweep/proof.rs` | The proof that a repository an agent leaves behind holds nothing its connected checkout or remote does not (#2567): the scratch dirs moved aside, what a retire and doctor say of them. |
+| `src/sweep/asked.rs` | What that proof asks GitHub about a commit, at the connected checkout's address, and the yeses it remembers in the host's data dir (#2567). |
 | `src/sweep/deletions.rs` | The proof that a worktree with only deleted tracked files and untracked ignored directories holds nothing to lose, and what makes it clean again for removal (#2348). |
 | `src/merge/gate_trees.rs` | The removal of a gate script's own `merge-gate.XXXXXX` checkouts that nothing uses (#2348). |
 | `src/sweep/images.rs` | The disk sweep's removal of old untagged Docker images a build left (#2473): the proof for each, and what stays is reported with its size. |

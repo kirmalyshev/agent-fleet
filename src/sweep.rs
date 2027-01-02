@@ -20,6 +20,7 @@ use crate::state::State;
 
 pub(crate) use keep::{Class, Keep};
 
+pub(crate) mod asked;
 mod copies;
 pub(crate) mod deletions;
 pub(crate) mod fetch_left;
@@ -6150,6 +6151,48 @@ mod tests {
             pr_head_with(&gh("one2", "echo 1"), &bare, sha).await,
             Err("no GitHub slug".into())
         );
+    }
+
+    /// #2567: the jq of the question is run as `gh` runs it.
+    #[tokio::test]
+    async fn a_commit_is_headed_by_a_merged_a_closed_or_no_pull_request() {
+        use crate::forge::Headed;
+        if std::process::Command::new("jq")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: no jq");
+            return;
+        }
+        let root = tmp("headed");
+        let (gh, prs) = (root.join("gh"), root.join("prs"));
+        let body = format!("#!/bin/sh\nexec jq -r \"$4\" '{}'\n", prs.display());
+        crate::write_script(&gh, &body);
+        let pr = |sha: &str, state: &str, merged: &str| {
+            format!(r#"{{"head":{{"sha":"{sha}"}},"state":"{state}","merged_at":{merged}}}"#)
+        };
+        let (merged, closed) = (
+            pr("abc", "closed", r#""2027-01-01""#),
+            pr("abc", "closed", "null"),
+        );
+        let (open, other) = (
+            pr("abc", "open", "null"),
+            pr("abd", "closed", r#""2027-01-01""#),
+        );
+        for (list, want) in [
+            (format!("[{closed},{merged}]"), Ok(Headed::Merged)),
+            (format!("[{closed},{other}]"), Ok(Headed::Closed)),
+            (format!("[{open},{other}]"), Ok(Headed::No)),
+            ("[]".into(), Ok(Headed::No)),
+        ] {
+            std::fs::write(&prs, &list).unwrap();
+            let got = crate::forge::headed(gh.to_str().unwrap(), "o/r", "abc", GH_LIMIT).await;
+            assert_eq!(got, want, "{list}");
+        }
+        crate::write_script(&gh, "#!/bin/sh\necho 1\n");
+        let got = crate::forge::headed(gh.to_str().unwrap(), "o/r", "abc", GH_LIMIT).await;
+        assert!(got.is_err());
     }
 
     #[tokio::test]

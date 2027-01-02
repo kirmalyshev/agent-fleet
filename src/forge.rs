@@ -266,6 +266,26 @@ pub async fn closed_prs_headed(
     github::closed_prs_headed(gh, repo, sha, limit).await
 }
 
+/// Which pull request has a commit as its head, the most that can be said of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Headed {
+    Merged,
+    /// Closed and not merged: it can be opened again.
+    Closed,
+    /// None, or an open one.
+    No,
+}
+
+/// Which pull request of `repo` has the commit `sha` as its head. No answer is an `Err`.
+pub async fn headed(
+    gh: &str,
+    repo: &str,
+    sha: &str,
+    limit: std::time::Duration,
+) -> Result<Headed, String> {
+    github::headed(gh, repo, sha, limit).await
+}
+
 /// The forge's answer to "what changed among the issues", with what its next question needs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Changes {

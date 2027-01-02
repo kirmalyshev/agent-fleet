@@ -7,6 +7,8 @@ use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
 
+use super::Headed;
+
 mod answer;
 pub(super) mod changes;
 pub(super) mod issues;
@@ -147,8 +149,40 @@ pub(super) async fn closed_prs_headed(
     limit: Duration,
 ) -> Result<u32, String> {
     let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
+    pulls_of(gh, repo, sha, &jq, limit)
+        .await?
+        .parse::<u32>()
+        .map_err(|_| "gh: no count".into())
+}
+
+/// The same question, with whether one of them is merged.
+pub(super) async fn headed(
+    gh: &str,
+    repo: &str,
+    sha: &str,
+    limit: Duration,
+) -> Result<Headed, String> {
+    let jq = format!(
+        r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | if any(.merged_at != null) then "merged" elif length > 0 then "closed" else "none" end"#
+    );
+    match pulls_of(gh, repo, sha, &jq, limit).await?.as_str() {
+        "merged" => Ok(Headed::Merged),
+        "closed" => Ok(Headed::Closed),
+        "none" => Ok(Headed::No),
+        _ => Err("gh: no answer".into()),
+    }
+}
+
+/// What `jq` makes of the pull requests GitHub has for the commit `sha`.
+async fn pulls_of(
+    gh: &str,
+    repo: &str,
+    sha: &str,
+    jq: &str,
+    limit: Duration,
+) -> Result<String, String> {
     let path = format!("repos/{repo}/commits/{sha}/pulls");
-    let args = ["api", &path, "--jq", &jq];
+    let args = ["api", &path, "--jq", jq];
     let c = tokio::process::Command::from(command(gh, &args).map_err(|e| format!("{e:#}"))?);
     let out = crate::kill::limited(c, limit)
         .await
@@ -157,11 +191,7 @@ pub(super) async fn closed_prs_headed(
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("gh: {}", err.lines().next().unwrap_or("failed")));
     }
-    let count = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| "gh: no count")?;
-    Ok(count)
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// `bin args`, the only way a `gh` command is made (`tests/forge_gate.rs`): refused when the
