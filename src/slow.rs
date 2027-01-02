@@ -3149,6 +3149,9 @@ mod tests {
         let got = escalations(&fold(&log), "h", at(16), &cfg);
         log.push(raised("esc1", 16, &got[0]));
         log.push(withdrawn("w1", 21, "esc1"));
+        let mut other = log.clone();
+        other.extend(refused_start("sp9", 30, "agent:h/s/rv9", "o/other", 9));
+        assert_eq!(causes(&other, 45), ["claude-trust@h"], "another repository");
         log.extend(refused_start("sp8", 30, "agent:h/s/rv8", "o/r", 8));
         assert!(causes(&log, 60).is_empty(), "the same repository");
         log.extend(refused_start("sp9", 70, "agent:h/s/rv9", "o/other", 9));
