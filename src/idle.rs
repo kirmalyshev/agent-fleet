@@ -455,6 +455,34 @@ pub(crate) fn cleanup_refused(s: &State, id: &str) -> Option<String> {
     Some(format!("{}{dots}", &why[..cut]))
 }
 
+/// For an agent a handoff replaced: that its host closes it, and what the log shows that holds it
+/// now. No card is ever needed for one (#1390). `None`: nobody up runs its work.
+pub(crate) fn replaced_closes(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
+    let by = s.heir(id)?;
+    let (by, old) = (short(&by), short(id));
+    let mut holds = Vec::new();
+    if let Some(a) = s.agents.get(id) {
+        if a.state == AgentState::Working {
+            holds.push("it is working".to_string());
+        }
+        let keeps = ended_keeps(s, id, a, now, None);
+        let more = keeps
+            .iter()
+            .filter(|k| **k != crate::recommend::Keep::Working);
+        holds.extend(more.map(ToString::to_string));
+    }
+    let now = match holds.is_empty() {
+        true => "nothing on record holds it now: text in its prompt line, or a screen that cannot \
+                 be read, its lead was told of"
+            .into(),
+        false => format!("now held by: {}", few(&holds)),
+    };
+    Some(format!(
+        "{by} replaced it: its host closes it by itself, no card is needed; {now}. To close only \
+         its pane at once: agent-fleet retire {old} --pane-only"
+    ))
+}
+
 /// Whether the time at its prompt is all that `id` lacks.
 pub(crate) fn only_waits(s: &State, id: &str, by: &str, now: DateTime<Utc>) -> bool {
     matches!(cleanup_missing(s, id, by, now).as_slice(), [one] if one.starts_with(PROMPT_SHORT))
@@ -631,6 +659,15 @@ pub(crate) fn ended_keeps(
     // A replaced agent's PR is its successor's, which works on in the same tree (#2698).
     if s.superseded(id).is_some() {
         keeps.retain(|k| !matches!(k, Keep::OpenPr(_)));
+    }
+    // #1390: so are the tells it did not read, which its host hands on (`dead_letters`).
+    if s.heir(id).is_some() {
+        let told = s.told_work(id, a.since);
+        keeps.retain(|k| match k {
+            Keep::Unread => false,
+            Keep::UnansweredTell => told,
+            _ => true,
+        });
     }
     // #2891: what a lead above asks for waits for no answer to a tell that asked for none,
     // and for no level that leads nobody.
@@ -1903,6 +1940,41 @@ mod tests {
         let owned = crate::state::task_for_test("p", "u", working, Some(A.into()), t0());
         s.tasks.insert("task:p/u".into(), owned);
         assert!(retire_acts(acts(&s, 20, opted_in())).is_empty());
+    }
+
+    /// #1390: nobody reads a tell to a replaced agent any more. It goes to the successor that is
+    /// up, also while the old session still is, and does not keep that session.
+    #[test]
+    fn an_unread_tell_to_a_replaced_agent_goes_to_its_successor_and_keeps_nobody() {
+        const A: &str = "agent:h/s/a";
+        const NEXT: &str = "agent:h/s/a-2";
+        let mut s = state();
+        spawned(&mut s, A);
+        on_screen(&mut s, A);
+        merged(&mut s);
+        s.spawns.get_mut("sp").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: NEXT.into(),
+            old_closed: false,
+            name: Default::default(),
+        };
+        let next = s.agents.get(A).unwrap().clone();
+        s.agents.insert(NEXT.into(), next);
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1, "no tell");
+        s.mail.insert(
+            "t".into(),
+            crate::tell::Mail::sent(crate::state::Msg {
+                from: "agent:h/s/other".into(),
+                to: A.into(),
+                kind: "ASK".into(),
+                reference: "r".into(),
+                text: "question".into(),
+                since: t0() + Duration::minutes(10),
+            }),
+        );
+        let letters = s.dead_letters("h", t0() + Duration::minutes(20));
+        let to: Vec<&str> = letters.iter().map(|(_, m)| m.to.as_str()).collect();
+        let retires = retire_acts(acts(&s, 20, opted_in())).len();
+        assert_eq!((to, retires), (vec![NEXT], 1), "who gets it, and retires");
     }
 
     /// #1382: somebody started an adopted agent by hand; only a retire by name closes it.

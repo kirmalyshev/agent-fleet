@@ -201,12 +201,23 @@ fn list_box(screen: &str) -> bool {
             && up
                 .next()
                 .and_then(|l| l.strip_prefix('❯'))
-                .is_some_and(|l| l.trim() == "describe a task for a new session")
+                .is_some_and(|l| l.trim() == LIST_OFFER)
             && up.next().is_some_and(rule)
 }
 
-/// Its box: a rule, the prompt glyph, a rule below.
+/// What its list of sessions offers in its empty box.
+const LIST_OFFER: &str = "describe a task for a new session";
+
+/// Its box: a rule, the prompt glyph, a rule below. What the list of sessions offers in its own is
+/// no text, also in a read that lost its dim style (#1390).
 fn typed(ansi: &str) -> Option<String> {
+    let text = box_text(ansi)?;
+    let offer: String = LIST_OFFER.split_whitespace().collect();
+    let offered = text == offer && list_box(&crate::program::screen::plain(ansi));
+    Some(if offered { String::new() } else { text })
+}
+
+fn box_text(ansi: &str) -> Option<String> {
     let rule = |l: &str| {
         let t = l.trim();
         t.starts_with(&"─".repeat(10)) && t.ends_with('─')
@@ -731,6 +742,18 @@ mod session_list_tests {
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   enter to create · esc twice to clear · ctrl+f to find
 ";
+
+    /// #1390: what the list offers in its own empty box is nobody's text, whether or not the
+    /// screen was read with its style; what a person typed there is.
+    #[test]
+    fn the_lists_own_words_in_its_box_are_not_typed_text() {
+        for screen in [TYPED, SHORT_TYPED] {
+            assert_eq!(typed(screen).as_deref(), Some("halfathought"), "{screen}");
+        }
+        for screen in [EMPTY, ONE, SHORT] {
+            assert_eq!(typed(screen).as_deref(), Some(""), "{screen}");
+        }
+    }
 
     #[test]
     fn a_list_without_its_headings_is_known_by_its_box() {
