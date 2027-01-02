@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn run(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    common::agent_fleet()
         .args(args)
         .env("HOME", home)
         .env("XDG_DATA_HOME", home.join("data"))
@@ -204,7 +204,7 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
     );
     let path = path_without_agents(&bin);
     let go = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        common::agent_fleet()
             .args(args)
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path().join("data"))
@@ -259,7 +259,7 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs(
 fn init_brings_the_person_to_the_web_board() {
     let home = tempfile::tempdir().unwrap();
     let data = home.path().join("data");
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = common::agent_fleet()
         .arg("init")
         .closed_home(home.path())
         .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
@@ -314,7 +314,7 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
     let code = hub_answering("200 OK", r#"{"code":"0123456789abcdef"}"#);
     let older = hub_answering("404 Not Found", "");
     let command = |hub: &str, browser: Option<&std::path::Path>, instance: Option<&str>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut cmd = common::agent_fleet();
         cmd.arg("ui")
             .closed_home(dir)
             .env("AGENT_FLEET_HOME", dir.join("data"))
@@ -447,7 +447,7 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
 #[test]
 fn ui_on_a_server_with_no_screen_prints_the_tunnel() {
     let home = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    let mut cmd = common::agent_fleet();
     cmd.arg("ui")
         .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
@@ -477,7 +477,7 @@ fn coordinator_omp_execs_with_the_layered_prompt_as_one_argument_and_no_claude_f
     let dir = home.path();
     write_script(&dir.join("omp"), "#!/bin/sh\nprintf '%s\\000' \"$@\"\n");
     let go = |args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut cmd = common::agent_fleet();
         for (k, _) in std::env::vars()
             .filter(|(k, _)| k.starts_with("AGENT_FLEET_") || k.starts_with("HERDR_"))
         {
@@ -678,7 +678,7 @@ fn local_retire(case: Case) {
     let sock = HubSocket::new();
     let addr = sock.addr.clone();
     let command = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.args(args)
             .env("HOME", h)
             .env("XDG_DATA_HOME", h.join("data"))
@@ -904,7 +904,7 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     let host_token = h.join("host-token");
     watch.keep(
         sock.spawn(
-            Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            common::agent_fleet()
                 .args([
                     "--token-file",
                     host_token.to_str().unwrap(),
@@ -945,7 +945,7 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
             "1h",
         ];
         a.extend_from_slice(args);
-        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        common::agent_fleet()
             .args(&a)
             .env("HOME", h)
             .env("XDG_DATA_HOME", h.join("data"))
@@ -1173,7 +1173,7 @@ impl ReviewHub {
 
     /// The hub is named by the environment, so a queued spawn keeps only its own arguments.
     fn bin(h: &Path, addr: &str) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.env("HOME", h)
             .env("XDG_DATA_HOME", h.join("data"))
             .env("XDG_CONFIG_HOME", h.join("config"))
@@ -2232,7 +2232,7 @@ esac
 fn ask_refuses_a_question_over_300_characters() {
     let home = tempfile::tempdir().unwrap();
     let ask = |question: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut cmd = common::agent_fleet();
         for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
             cmd.env_remove(k);
         }
@@ -2266,7 +2266,7 @@ fn ask_refuses_a_question_over_300_characters() {
 fn ask_refuses_a_wall_of_text_in_context() {
     let home = tempfile::tempdir().unwrap();
     let ask = |context: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut cmd = common::agent_fleet();
         for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
             cmd.env_remove(k);
         }
@@ -2306,7 +2306,7 @@ fn ask_without_a_rule_or_a_reason_raises_nothing_and_says_how_to_ask_again() {
         // A name that is not on the list (#2725): the printed command holds one that is.
         &["--rule", "weakening a guard", "--why", "w"],
     ] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut cmd = common::agent_fleet();
         for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
             cmd.env_remove(k);
         }
@@ -2345,7 +2345,7 @@ fn ask_refuses_a_file_that_is_not_a_picture_before_raising() {
     let file = home.path().join("notes.txt");
     std::fs::write(&file, "<svg onload=alert(1)>").unwrap();
     // Hermetic: this test's own data dir, and nothing from the caller's fleet environment.
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    let mut cmd = common::agent_fleet();
     for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
         cmd.env_remove(k);
     }
@@ -2461,7 +2461,7 @@ fn a_heavy_ticket_from_a_pane_names_the_panes_agent() {
             .join(first.id().to_string())
             .exists()
     });
-    let mut second = run(Command::new(env!("CARGO_BIN_EXE_agent-fleet")))
+    let mut second = run(common::agent_fleet())
         .env("HERDR_ENV", "1")
         .env("HERDR_PANE_ID", "w:1")
         .env("HERDR_SESSION", "s")
@@ -2494,7 +2494,7 @@ fn a_heavy_ticket_from_a_pane_names_the_panes_agent() {
 #[test]
 fn run_heavy_without_a_section_runs_at_once() {
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = common::agent_fleet()
         .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
         .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
@@ -2517,7 +2517,7 @@ fn run_heavy_without_a_section_runs_at_once() {
 /// #2481: what the pane's shell asks on macOS. A process that is not there is never `low`.
 #[test]
 fn lower_check_says_when_it_cannot_read() {
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let out = common::agent_fleet()
         .args(["lower-check", "4294967295"])
         .closed_home("/nonexistent")
         .output()
@@ -2533,7 +2533,7 @@ fn heavy_sh(home: &std::path::Path, lower: bool) -> Command {
     std::fs::create_dir_all(&config).unwrap();
     let file = format!("brief = \"brief.md\"\n[priority]\nlower = {lower}\n");
     std::fs::write(config.join("fleet.toml"), file).unwrap();
-    let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    let mut c = common::agent_fleet();
     c.args(["run", "--heavy", "--", "sh"])
         .closed_home(home)
         .env("AGENT_FLEET_HOME", home.join("data"))
@@ -2797,7 +2797,7 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     let hub = |home: &Path, xdg: &Path, instance: Option<&str>, db: &Path| {
         let sock = HubSocket::new();
         let addr = sock.addr.clone();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
             .current_dir(&wt)
             .env("HOME", home)
@@ -2899,7 +2899,7 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
     let addr = sock.addr.clone();
     let token = h.join("token");
     let bin = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.args(["--token-file", token.to_str().unwrap()])
             .args(args)
             .env("HOME", h)
@@ -3027,7 +3027,7 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
     let addr = sock.addr.clone();
     let token = h.join("token");
     let bin = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.args(["--token-file", token.to_str().unwrap()])
             .args(args)
             .env("HOME", h)
@@ -3121,7 +3121,7 @@ fn an_offline_dep_add_is_refused_for_a_task_neither_replica_nor_spool_has() {
     log(&fleet.join("replica.db"), &[]);
     std::fs::write(fleet.join("token"), "t\n").unwrap();
     let fleet_cli = |args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut cmd = common::agent_fleet();
         for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("AGENT_FLEET_")) {
             cmd.env_remove(k);
         }
@@ -3241,11 +3241,9 @@ fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
     std::fs::create_dir(&config).unwrap();
     let sock = t.path().join("no-herdr.sock");
     let host = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet_clear();
         c.args(["host", "--session", "s"])
             .args(args)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", t.path())
             .env("AGENT_FLEET_HOME", t.path().join("data"))
             .env("AGENT_FLEET_CONFIG_DIR", &config)
@@ -3302,7 +3300,7 @@ fn a_batch_finds_a_checkout_known_only_by_the_hosts_flag() {
     let data = home.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let dry = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        let out = common::agent_fleet()
             .args([
                 "--as",
                 "agent:h/s/a",
@@ -3415,7 +3413,7 @@ fn a_leads_ready_of_its_workers_head_is_refused_and_writes_nothing() {
     let addr = sock.addr.clone();
     let token = h.join("token");
     let bin = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.args(["--token-file", token.to_str().unwrap()])
             .args(args)
             .env("HOME", h)
@@ -3499,7 +3497,7 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
     let sock = HubSocket::new();
     let addr = sock.addr.clone();
     let command = |args: &[&str], pane: Option<&str>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut cmd = common::agent_fleet();
         cmd.args(args)
             .closed_home(dir.path())
             .env("AGENT_FLEET_HOME", &data)
@@ -3627,7 +3625,7 @@ fn a_hub_whose_stderr_cannot_be_written_serves_all_the_same() {
         let sock = HubSocket::new();
         let addr = sock.addr.clone();
         let db = h.join("hub.db");
-        let mut hub = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut hub = common::agent_fleet();
         hub.args(["--token-file", h.join("token").to_str().unwrap()])
             .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
             .env("HOME", h)
@@ -3799,9 +3797,8 @@ fn a_chats_shell_with_a_panes_mark_writes_as_nobody() {
     std::fs::write(home.path().join("taken-chats.json"), chat.to_string()).unwrap();
     std::fs::write(home.path().join("token"), "t\n").unwrap();
     let ask = |thread: &str, named: bool, args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut cmd = common::agent_fleet_clear();
         cmd.args(args)
-            .env_clear()
             .env("HOME", home.path())
             .env("AGENT_FLEET_HOME", home.path())
             .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
@@ -3842,10 +3839,9 @@ fn in_taken_chat(home: &Path, marked: bool, args: &[&str], stdin: &str) -> Outpu
         "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
     std::fs::write(home.join("taken-chats.json"), chat.to_string()).unwrap();
     std::fs::write(home.join("token"), "t\n").unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    let mut cmd = common::agent_fleet_clear();
     cmd.args(args)
         .current_dir(home)
-        .env_clear()
         .env("HOME", home)
         .env("AGENT_FLEET_HOME", home)
         .env(
@@ -4126,7 +4122,7 @@ fn an_agent_does_not_delete_the_unsaved_work_of_a_tree_nobody_is_in() {
 fn the_guard_answers_antigravity_in_its_own_form() {
     let home = tempfile::tempdir().unwrap();
     let hook = |call: &str| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        let mut child = common::agent_fleet()
             .args(["hook", "bash", "--agy"])
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path().join("data"))
@@ -4256,7 +4252,7 @@ fn the_guard_of_an_antigravity_that_asks_nothing_refuses_more() {
     let hook = |line: &str, wide: bool| {
         let call = serde_json::json!({ "cwd": tree, "toolCall": {
             "name": "run_command", "args": { "CommandLine": line } } });
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut cmd = common::agent_fleet();
         cmd.args(["hook", "bash", "--agy"])
             .env("HOME", &root)
             .env("XDG_DATA_HOME", root.join("data"))

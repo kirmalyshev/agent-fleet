@@ -6,7 +6,7 @@ use common::{HubSocket, Watch};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 /// herdr's `agent.read`: pane `w:1` shows a screen with control bytes; any other is gone.
 fn herdr(sock: &Path) {
@@ -49,7 +49,7 @@ fn peek_prints_the_screen_and_the_hub_gets_no_event() {
     let sock = h.join("herdr.sock");
     herdr(&sock);
     let command = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.args(args)
             .env("HOME", h)
             .env("XDG_DATA_HOME", h.join("data"))

@@ -113,7 +113,7 @@ impl Repo {
             let exe = Path::new(env!("CARGO_BIN_EXE_agent-fleet"));
             self.watch.dev(exe, dir, &self.home);
         }
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut c = common::agent_fleet();
         c.arg("dev")
             .args(args)
             .current_dir(dir)

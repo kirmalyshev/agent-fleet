@@ -62,16 +62,10 @@ impl Home {
 
     /// Nothing of the caller's: not its fleet, not its tmux.
     pub fn command(&self, program: &str) -> Command {
-        let tmux = std::env::var_os("PATH")
-            .and_then(|p| std::env::split_paths(&p).find(|d| d.join("tmux").is_file()))
-            .map_or_else(String::new, |d| format!(":{}", d.display()));
         let bin = self.at("bin");
         let mut c = Command::new(program);
         c.env_clear()
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin:/usr/sbin{tmux}", bin.display()),
-            )
+            .env("PATH", common::path_without_agents(&bin))
             .env("HOME", self.at("h"))
             .env("AGENT_FLEET_CONFIG_DIR", self.at("cfg"))
             .env("AGENT_FLEET_HOME", self.at("data"))
