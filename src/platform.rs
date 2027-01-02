@@ -205,6 +205,10 @@ pub(crate) use os::peer_user;
 /// Every process on this machine at one moment. Empty where it cannot be read.
 pub(crate) use os::processes;
 
+/// The process group in the foreground of the terminal that controls `pid`; `None` where `pid`
+/// has no terminal or cannot be read.
+pub(crate) use os::terminal_front;
+
 /// When `pid` started, to the second, as `processes` says it; and as closely as the system
 /// tells.
 pub(crate) use os::{started, started_exact};

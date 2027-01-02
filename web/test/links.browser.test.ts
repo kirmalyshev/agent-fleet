@@ -58,7 +58,7 @@ test('a task leads to its goal, its blockers open, and its address shows it alon
     await tab.getByRole('button', {name: '1'}).click();
     await tab.getByText('the sandbox key of the payment provider').waitFor();
     await tab.goto(tab.url().replace(/#.*/, '#tasks/task=task%3Aacme%2Fstorefront%23421'));
-    await tab.getByText('1 of').or(tab.getByText('1 shown')).first().waitFor();
+    await tab.getByRole('heading', {name: 'Show the delivery price before the last step'}).waitFor();
     assert.equal(await tab.getByText('Keep the basket when').count(), 0);
     await tab.goto(tab.url().replace(/#.*/, '#tasks/task=task%3Aacme%2Fstorefront%231'));
     await tab.getByText('This task is not on the board any more.').waitFor();

@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 
 use crate::cli::writes;
 use crate::event::{
-    GoalPaused, GoalResumed, GoalRoundAnswered, GoalRoundAsked, GoalStage, GoalSummedUp,
-    GoalWorkflow, MAX_REACHED, Question, RoundAnswer, WorkflowMode, over_goal_limit,
+    GoalChangeRefused, GoalPaused, GoalResumed, GoalRoundAnswered, GoalRoundAsked, GoalStage,
+    GoalSummedUp, GoalWorkflow, MAX_REACHED, Question, RoundAnswer, WorkflowMode, over_goal_limit,
 };
 use crate::state::{Answers, Asked, Course, Goal, GoalPhase, Step};
 use crate::*;
@@ -67,6 +67,7 @@ async fn decide(
         corrects,
         changes,
         standing: Some(from_now_on),
+        quoted: None,
     };
     let e = Envelope::new(me, &project, Known::DecisionNoted(body));
     let written = client.write_exclusive_id(&e).await;
@@ -594,6 +595,134 @@ pub(crate) async fn order(ctx: &Ctx, e: Envelope<Known>) -> Result<()> {
     Ok(())
 }
 
+/// What of a hub's schema says it checks the words it is sent: [`Goal`]'s end, and the quoted
+/// words of an accepted change. Asked before the write, as `hand-in` does: an older hub takes
+/// the event and checks nothing, and a newer fold would then apply it.
+const ENDS: [&str; 3] = ["state", "Goal", "ended"];
+const ANSWERS: [&str; 3] = ["event", "GoalChangeAccepted", "said"];
+
+fn knows(schema: &serde_json::Value, [of, name, field]: [&str; 3]) -> Result<()> {
+    if schema["schemas"][of]["$defs"][name]["properties"][field].is_null() {
+        bail!("this hub is older than the command");
+    }
+    Ok(())
+}
+
+/// What the person just typed in this pane reaches the hub at the turn's end: sent first.
+async fn keep_words(
+    ctx: &Ctx,
+    client: &crate::client::Client,
+    state: &State,
+    me: &Actor,
+    project: &str,
+) -> Result<()> {
+    let kind = state.agents.get(&me.id).and_then(|a| a.kind.as_deref());
+    if let Some(kind) = kind {
+        crate::signal::keep_typed_now(&ctx.paths, project, &me.id, kind, client).await?;
+    }
+    Ok(())
+}
+
+/// The new words that wait on `goal` are not taken (#3306): with `said`, the person's quoted
+/// refusal, which the hub checks; with none, their writer takes them back.
+async fn refuse_words(
+    ctx: &Ctx,
+    me: Actor,
+    state: &State,
+    goal: &str,
+    said: Option<&str>,
+) -> Result<()> {
+    let g = open_goal(state, goal)?;
+    let Asked::Waiting(p) = g.asked() else {
+        bail!("no new words of {goal} wait");
+    };
+    let said = said
+        .map(|s| crate::cli::chat::words_or_stdin(s.to_string()))
+        .transpose()?;
+    if said.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        bail!("--said takes the person's words");
+    }
+    let client = ctx.client()?;
+    knows(&client.schema().await?, ANSWERS).context("nothing written")?;
+    if said.is_some() {
+        keep_words(ctx, &client, state, &me, &g.project).await?;
+    }
+    let body = Known::GoalChangeRefused(GoalChangeRefused {
+        goal: goal.into(),
+        words: said,
+    });
+    let mut e = Envelope::new(me, g.project.clone(), body);
+    e.re = Some(p.id.clone());
+    if let Some(why) = too_long(&e.body) {
+        bail!("{why}");
+    }
+    client.write_exclusive(&e).await?;
+    println!("goal.change_refused {goal}");
+    if let Some(lead) = g.answers().lead() {
+        println!("tell its lead: {lead}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod hub_age_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A hub from before a command is asked for nothing: the schema of this program has what the
+    /// command looks for, an older one lacks it.
+    #[test]
+    fn an_older_hub_is_told_apart_before_anything_is_written() {
+        let now = crate::event::api_schema();
+        let older = json!({"schemas": {"state": {"$defs": {"Goal": {"properties": {}}}}}});
+        for asked in [ENDS, ANSWERS] {
+            assert!(knows(&now, asked).is_ok(), "{asked:?}");
+            let refused = knows(&older, asked).unwrap_err().to_string();
+            assert_eq!(refused, "this hub is older than the command");
+        }
+    }
+}
+
+/// `goal end` (#3306): the coordinator ends a goal on the person's words, which the hub checks.
+async fn end(
+    ctx: &Ctx,
+    me: Actor,
+    state: &State,
+    goal: &str,
+    reached: bool,
+    said: &str,
+) -> Result<()> {
+    let g = open_goal(state, goal)?;
+    let said = crate::cli::chat::words_or_stdin(said.to_string())?;
+    if said.trim().is_empty() {
+        bail!("--said takes the person's words");
+    }
+    let client = ctx.client()?;
+    knows(&client.schema().await?, ENDS).context("nothing ended")?;
+    keep_words(ctx, &client, state, &me, &g.project).await?;
+    let body = Known::GoalClosed(GoalClosed {
+        goal: goal.into(),
+        outcome: match reached {
+            true => GoalOutcome::Reached,
+            false => GoalOutcome::Dropped,
+        },
+        why: Some(said),
+    });
+    let mut e = Envelope::new(me, g.project.clone(), body);
+    if let GoalPhase::Closing(c) = g.phase() {
+        e.re = Some(c.id.clone());
+    }
+    if let Some(why) = too_long(&e.body) {
+        bail!("{why}");
+    }
+    client.write_exclusive(&e).await?;
+    println!("goal.closed {goal}");
+    if let Some(lead) = g.answers().lead() {
+        println!("tell its lead: {lead}");
+    }
+    Ok(())
+}
+
 pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let Cmd::Goal { cmd } = &ctx.cli.cmd else {
         unreachable!()
@@ -650,6 +779,29 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let state = client.state().await.map_err(|err| {
         anyhow::anyhow!("hub unreachable ({err}); a goal is refused, not spooled")
     })?;
+    if let GoalCmd::End {
+        goal,
+        reached,
+        given_up: _,
+        said,
+    } = cmd
+    {
+        return end(ctx, me, &state, &goal_id(goal), *reached, said).await;
+    }
+    if let GoalCmd::Answer { goal, said, .. } = cmd {
+        return refuse_words(ctx, me, &state, &goal_id(goal), Some(said)).await;
+    }
+    // `return` takes back new words too: a goal never waits on both.
+    if let GoalCmd::Return { goal, why } = cmd {
+        let goal = goal_id(goal);
+        let g = open_goal(&state, &goal)?;
+        if matches!(g.asked(), Asked::Waiting(p) if p.by == me.id) {
+            if why.is_some() {
+                bail!("new words are taken back with no why: leave it out");
+            }
+            return refuse_words(ctx, me, &state, &goal, None).await;
+        }
+    }
     if let Some(body) = stage_command(&state, cmd)? {
         // A resume only ends a hold: a release with the stages off takes it too, for a goal that
         // was paused before one went back to it.
@@ -675,7 +827,9 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         | GoalCmd::Stage { .. }
         | GoalCmd::Pause { .. }
         | GoalCmd::Resume { .. }
-        | GoalCmd::Skip { .. } => unreachable!("answered above"),
+        | GoalCmd::Skip { .. }
+        | GoalCmd::End { .. }
+        | GoalCmd::Answer { .. } => unreachable!("answered above"),
         GoalCmd::Add {
             name,
             text,

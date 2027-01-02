@@ -35,7 +35,7 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
     // A tab asks for it beside `/board`; a test that does not care gets an empty list. The sign-in
     // page asks for the fleet's name.
     const given = answers(pathname, searchParams);
-    const body = given === false ? undefined : given ?? (pathname === '/tokens' ? null : pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : pathname === '/ui/fleet' ? {} : undefined);
+    const body = given === false ? undefined : given ?? (pathname === '/tokens' ? null : pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : pathname === '/board/say' ? {to: null, questions: [], said: [], answers: []} : pathname === '/ui/fleet' ? {} : undefined);
     if (body === undefined) return reply.writeHead(404).end();
     return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
   });

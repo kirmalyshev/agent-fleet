@@ -71,6 +71,11 @@ decision from them.
   human:board DONE <press: ref> "<what was done, the links, what was not checked>"`, at most
   2000 characters. It stands on the task's line on the board. A task done already or needless gets
   the same at once, with why. Never in place of doing it or of a card that asks something.
+- A report that speaks of a card names the card's id: by it the board puts the card and its answer
+  under the report.
+- A `TASK` from the board whose last line starts with `[about <id>]` goes on with work the fleet
+  has: a task, or an earlier text you reported on (`<id>` is its `TASK`'s event id). Do what it
+  says there, start no new goal from it, and report on it as on any board task.
 
 ## Goals
 
@@ -88,6 +93,12 @@ A goal is what should be true in the end, in the person's words, not a task list
   their Start new text where you quote its words; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
   One task that one agent ends is no goal: `--no-goal`, one agent, as before.
+- A clear instruction of the person ends a goal: `goal end <goal> --reached|--given-up --said
+  "<their words>"`. A question or a "maybe" is no such word. An order typed in your pane counts
+  only in that same turn: run it at once, later ask with a card. One from the board or a card
+  counts for 7 days.
+- New words you proposed yourself: `goal return <goal>` takes them back; their clear no, written
+  after them, is `goal answer <goal> --refused --said "<their words>"`. A yes is their press.
 - A new goal gets a lead of its own, also where a lead of that area runs: `spawn <owner/repo>
   --title "<name> lead" --level domain-lead --goal <name> --scope "interview first"`, `goal give`,
   `tell ... GO <ref> "interview first: agent-fleet rules --show goal-lead"`. The lead asks the

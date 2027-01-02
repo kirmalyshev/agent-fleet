@@ -71,6 +71,16 @@ impl Host {
         Some(Typing { _memory, file })
     }
 
+    /// [`Self::briefing`] for a start left open, which no guard outlives: until
+    /// [`Self::release_briefing`].
+    pub(crate) fn hold_briefing(&self, pane: &str) {
+        self.briefed.lock().unwrap().insert(pane.into());
+    }
+
+    pub(crate) fn release_briefing(&self, pane: &str) {
+        self.briefed.lock().unwrap().remove(pane);
+    }
+
     /// Marks `pane` for as long as its agent is being briefed: no doorbell or nudge goes there.
     pub(crate) fn briefing(&self, pane: &str) -> Briefing<'_> {
         self.briefed.lock().unwrap().insert(pane.into());

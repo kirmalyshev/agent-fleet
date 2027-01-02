@@ -58,7 +58,8 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
     if (composed(draft, files) && !isUploading(files)) actions.send(item);
   };
   return (
-    <Card padding={4}>
+    // Not `data-card`: no key of the Inbox's cards is for this one. It only says whose field is in it.
+    <Card padding={4} data-answering={ask.id}>
       <VStack gap={2}>
         {head}
         {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
@@ -122,8 +123,10 @@ export function BetweenLeads({between, board, skew, askedAt}: {between: GoalPage
   // One answered during this visit stays, with its Undo, though the hub drops it from the goal.
   const listed = useRef(new Map<string, Between>());
   for (const ask of between ?? []) listed.current.set(ask.id, ask);
+  // A late Undo stays in the store for good: alone it keeps no question, which would be drawn open
+  // once the hub lists its card no longer (#3114).
   const answers_ = answers.get();
-  const shown = [...listed.current.values()].filter(a => between?.some(b => b.id === a.id) || answers_[a.id] || board.inbox?.some(i => i.id === a.id));
+  const shown = [...listed.current.values()].filter(a => between?.some(b => b.id === a.id) || (answers_[a.id] && answers_[a.id].phase !== 'late') || board.inbox?.some(i => i.id === a.id));
   if (!shown.length) return null;
   return (
     <Section title={`Questions between the leads ${between?.length ?? 0}`}>

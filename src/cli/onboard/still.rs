@@ -31,12 +31,12 @@ impl Why {
     }
 }
 
-fn look(dir: &Path) -> anyhow::Result<Option<Why>> {
+fn look(name: &str, dir: &Path) -> anyhow::Result<Option<Why>> {
     let paths = Paths { dir: dir.into() };
     if host_runs(dir)?
         || (paths.hub_db().try_exists()?
             && paths.hub_file().try_exists()?
-            && listens(&paths.hub_url()))
+            && paths.hub_url(name).is_some_and(|hub| listens(&hub)))
     {
         return Ok(Some(Why::Runs));
     }
@@ -56,10 +56,13 @@ fn still_in(base: &Path, name: &str, data_dir: &Path) -> Option<Vec<(String, Why
     let mut all = Paths::instance_dirs_in(base)?;
     all.retain(|(_, dir)| *dir != own);
     all.insert(0, (name.to_string(), own));
-    let why = |dir: &str| look(Path::new(dir)).unwrap_or(Some(Why::Unread));
+    let why = |name: &str, dir: &str| look(name, Path::new(dir)).unwrap_or(Some(Why::Unread));
     Some(
         all.into_iter()
-            .filter_map(|(name, dir)| Some((name, why(&dir)?)))
+            .filter_map(|(name, dir)| {
+                let why = why(&name, &dir)?;
+                Some((name, why))
+            })
             .collect(),
     )
 }

@@ -58,14 +58,14 @@ pub enum Act {
     RetireEnded,
 }
 
-/// The earliest wake time of a blocker on an open task the agent owns, with what it waits on.
-fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
+/// The earliest wake time of a blocker on an open task the agent owns.
+fn wake_of(s: &State, id: &str) -> Option<DateTime<Utc>> {
     s.tasks
         .iter()
         .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
         // An answered question holds nothing, whatever its wake time (#1225).
         .flat_map(|(tid, _)| s.holding(tid).map(|(_, b)| b))
-        .filter_map(|b| b.wake_at.map(|w| (w, b.what.as_str())))
+        .filter_map(|b| b.wake_at)
         .min()
 }
 
@@ -854,28 +854,21 @@ pub fn due(
                 continue;
             }
         }
-        // A hold with a wake time rings nobody before it; at it the agent itself is told once,
-        // and the lead hears `HELD` only if the agent is still idle after (#183).
-        if let Some((at, what)) = wake_of(s, id) {
+        // A hold with a wake time rings nobody before it; at it the agent itself is told, once
+        // for each hold and time (`due_wake`), and the lead hears `HELD` only if the agent is
+        // still idle after (#183).
+        if let Some(at) = wake_of(s, id) {
             if now < at {
                 continue;
             }
-            // Once: only while the episode has rung nothing since the wake time. `Ring` keeps
-            // the latest ring only, so a lead's `HELD` after the `WAKE` must end it, or the two
-            // alternate and the #456 backoff never grows.
-            if s.idle
-                .get(id)
-                .and_then(|e| e.ring().at())
-                .is_none_or(|t| t < at)
-            {
-                out.push((
-                    id.clone(),
-                    Act::Ring {
-                        to: id.clone(),
-                        kind: "WAKE",
-                        text: format!("your hold ended at {}: {what}", at.format("%H:%M UTC")),
-                    },
-                ));
+            if let Some((hold, b)) = s.due_wake(id, now) {
+                let at = b.wake_at.unwrap_or(at).format("%H:%M UTC");
+                let text = format!(
+                    "your hold ended at {at}: {} (`agent-fleet unblock {hold}` ends this hold)",
+                    b.what
+                );
+                let (to, kind) = (id.clone(), "WAKE");
+                out.push((id.clone(), Act::Ring { to, kind, text }));
                 continue;
             }
         }
@@ -1801,6 +1794,7 @@ mod tests {
                     pane: Some("w:1".into()),
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&spawn),
@@ -3170,6 +3164,7 @@ mod tests {
                         started: None,
                         by: A.into(),
                         since: t0(),
+                        woken: None,
                     };
                     s.blockers.insert("b1".into(), blocker);
                 }
@@ -3514,6 +3509,7 @@ mod tests {
                 started: None,
                 by: "x".into(),
                 since: t0(),
+                woken: None,
             },
         );
         let Act::Ring { kind, text, .. } = &acts(&s, 20, Config::default())[0].1 else {
@@ -3559,6 +3555,7 @@ mod tests {
             started: None,
             by: "x".into(),
             since: t0(),
+            woken: None,
         };
         s.blockers
             .insert("b1".into(), blocker("waits the operator"));
@@ -3603,6 +3600,7 @@ mod tests {
                 started: None,
                 by: "agent:h/s/a".into(),
                 since: t0(),
+                woken: None,
             },
         );
         let first = acts(&s, 20, Config::default());
@@ -3660,6 +3658,7 @@ mod tests {
             started: None,
             by: "agent:h/s/lead".into(),
             since: t0(),
+            woken: None,
         };
         s.blockers.insert("k1".into(), kept.clone());
         assert!(acts(&s, 25, Config::default()).is_empty());
@@ -3706,6 +3705,7 @@ mod tests {
                 started: None,
                 by: "agent:h/s/lead".into(),
                 since: t0(),
+                woken: None,
             },
         );
         assert!(acts(&s, 59, opted_in()).is_empty());
@@ -3766,6 +3766,7 @@ mod tests {
                 started: None,
                 by: "agent:h/s/a".into(),
                 since: t0(),
+                woken: None,
             },
         );
         assert!(crate::doctor::held(&s, "agent:h/s/a", t0()).is_some());
@@ -3812,6 +3813,7 @@ mod tests {
                 started: None,
                 by: "x".into(),
                 since: t0(),
+                woken: None,
             },
         );
         assert!(
@@ -3823,13 +3825,7 @@ mod tests {
             panic!("{woke:?}")
         };
         assert_eq!((to.as_str(), *kind), ("agent:h/s/a", "WAKE"));
-        held_rung(
-            &mut s,
-            "agent:h/s/a",
-            t0() + Duration::minutes(130),
-            text,
-            1,
-        );
+        wake_sent(&mut s, "agent:h/s/a", 130, text);
         assert!(acts(&s, 135, Config::default()).is_empty(), "told once");
         let later = acts(&s, 400, Config::default());
         assert!(
@@ -3850,6 +3846,137 @@ mod tests {
                 "nothing at {at}"
             );
         }
+    }
+
+    /// Folds the host's `WAKE` to `id`, sent `mins` after `t0`.
+    fn wake_sent(s: &mut State, id: &str, mins: i64, text: &str) {
+        let ring: crate::event::Event = serde_json::from_value(serde_json::json!({
+            "id": format!("wake-{mins}"), "v": 1, "ts": t0() + Duration::minutes(mins),
+            "actor": {"kind": "host", "id": "host:h"}, "project": "p", "type": "msg.sent",
+            "data": {"to": id, "kind": "WAKE", "ref": id, "text": text}
+        }))
+        .unwrap();
+        s.apply(&ring);
+    }
+
+    /// A state with one task of `a`, and a hold on it for each `(id, wake time)`.
+    fn held_until(holds: &[(&str, i64)]) -> State {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.tasks.insert(
+            "t1".into(),
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        for (id, mins) in holds {
+            s.blockers.insert(
+                (*id).into(),
+                crate::state::Blocker {
+                    agent: None,
+                    task: Some("t1".into()),
+                    what: format!("verify {id}"),
+                    owner: None,
+                    unblocks_when: None,
+                    wake_at: Some(t0() + Duration::minutes(*mins)),
+                    pid: None,
+                    started: None,
+                    by: "x".into(),
+                    since: t0(),
+                    woken: None,
+                },
+            );
+        }
+        s
+    }
+
+    /// The text of the `WAKE` due at `mins`, if one is.
+    fn wake_at(s: &State, mins: i64) -> Option<String> {
+        match &acts(s, mins, Config::default())[..] {
+            [
+                (
+                    _,
+                    Act::Ring {
+                        kind: "WAKE", text, ..
+                    },
+                ),
+            ] => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// The turn a `WAKE` asks for, and the rest after it.
+    fn turn(s: &mut State, mins: i64) {
+        reports(s, "agent:h/s/a", mins, AgentState::Working);
+        reports(s, "agent:h/s/a", mins + 1, AgentState::Idle);
+    }
+
+    /// One hold and one wake time wake once: the turn the `WAKE` asks for ends the idle
+    /// stretch, and the hold may still be open at the next rest. The lead hears `HELD` then.
+    #[test]
+    fn a_hold_wakes_once_also_after_the_turn_the_wake_asked_for() {
+        let mut s = held_until(&[("b1", 120)]);
+        let text = wake_at(&s, 130).expect("a WAKE");
+        assert!(
+            text.contains("`agent-fleet unblock b1` ends this hold"),
+            "{text}"
+        );
+        wake_sent(&mut s, "agent:h/s/a", 130, &text);
+        turn(&mut s, 131);
+        let again = acts(&s, 133, Config::default());
+        assert!(again.is_empty(), "a second WAKE: {again:?}");
+        let later = acts(&s, 400, Config::default());
+        assert!(
+            matches!(later[..], [(_, Act::Ring { kind: "HELD", .. })]),
+            "{later:?}"
+        );
+    }
+
+    /// With two ended holds the `WAKE` marks the one it named; the other gets its own.
+    #[test]
+    fn each_ended_hold_gets_its_own_wake() {
+        let mut s = held_until(&[("b1", 110), ("b2", 120)]);
+        for (mins, hold) in [(130, "b1"), (140, "b2")] {
+            let text = wake_at(&s, mins).expect("a WAKE");
+            assert!(text.contains(&format!("unblock {hold}`")), "{text}");
+            wake_sent(&mut s, "agent:h/s/a", mins, &text);
+            turn(&mut s, mins + 1);
+        }
+        assert_eq!(wake_at(&s, 500), None);
+    }
+
+    /// The mark counts for the agent and the wake time it was made with, and a replay of the
+    /// same log makes the same one.
+    #[test]
+    fn a_new_wake_time_or_a_successor_is_woken_again() {
+        let told = || {
+            let mut s = held_until(&[("b1", 120)]);
+            let text = wake_at(&s, 130).expect("a WAKE");
+            wake_sent(&mut s, "agent:h/s/a", 130, &text);
+            s
+        };
+        let mut s = told();
+        assert_eq!(s.blockers, told().blockers);
+        let later = t0() + Duration::minutes(200);
+        s.blockers.get_mut("b1").unwrap().wake_at = Some(later);
+        turn(&mut s, 150);
+        assert_eq!(wake_at(&s, 199), None);
+        assert!(wake_at(&s, 200).is_some(), "a new time");
+
+        let mut s = told();
+        s.blockers
+            .get_mut("b1")
+            .unwrap()
+            .woken
+            .as_mut()
+            .unwrap()
+            .agent = "agent:h/s/old".into();
+        turn(&mut s, 150);
+        assert!(wake_at(&s, 160).is_some(), "told another, not this one");
     }
 
     #[test]
@@ -4255,6 +4382,7 @@ mod tests {
                 started: None,
                 by: "x".into(),
                 since: t0(),
+                woken: None,
             },
         );
         let got = acts(&s, 90, Config::default());

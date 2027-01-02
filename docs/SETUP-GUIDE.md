@@ -140,8 +140,8 @@ For you, not to read out: answer their questions about it from these rules.
   there the 3 days hold for every worktree, and `agent-fleet doctor` says "no record of when the
   fleet started here".
 - Old worktrees (extra folders of the project, made with `git worktree`). One can be deleted after
-  3 days without a commit or a checkout in it, if everything in it is committed and pushed and no
-  program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
+  3 days without a commit or a checkout in it, if everything in it is committed and pushed, or is on
+  the remote's default branch already, and no program runs in it. A temporary one that is on no branch: after 6 hours. The whole folder goes,
   with the files git ignores, such as `.env`. The branch stays. To keep one:
   `git -C <its folder> worktree lock .`
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved

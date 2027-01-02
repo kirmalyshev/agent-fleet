@@ -223,6 +223,7 @@ mod tests {
                 pane: None,
                 worktree: Some(owned.to_string_lossy().into()),
                 error: None,
+                model: None,
             }),
             None,
         );

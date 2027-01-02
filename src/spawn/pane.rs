@@ -1,6 +1,7 @@
 //! Driving a pane: shell input, ctrl-c, the readiness probe and the confirmed setup lines, the
 //! agent start, the brief's send, and reading the screen.
 
+use crate::first_turn::Watch;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -21,7 +22,8 @@ pub(super) use crate::pane_setup::{env_file_guard, env_file_line};
 #[cfg(test)]
 pub(super) use crate::pane_shell::arithmetic_confirmation;
 pub(super) use crate::pane_shell::{
-    not_started, pane_interrupt, program_missing, screen_tail, screen_text, shell_alone,
+    at_bare_shell, not_started, pane_interrupt, program_missing, screen_tail, screen_text,
+    shell_alone, without_brief,
 };
 use crate::program::start::{BeforeBrief, before_brief};
 
@@ -71,7 +73,7 @@ pub(super) async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &
 }
 
 /// #649's `Brief`: the delivery state of the spawn brief, the one value that says where
-/// in the send it sits. Terminal states are `Taken`, `Blocked`, `NeverTook`, `RunFailed` — `Waiting`,
+/// in the send it sits. Terminal states are `Taken`, `Blocked`, `NeverTook`, `RunFailed`, `Ended`, `Unread` — `Waiting`,
 /// `Prompted`, `Nudged` only pass through. The table:
 ///   Waiting  → the agent rests at its prompt → Prompted{1}
 ///   Prompted → prompt answered working|blocked|done → Taken ; stalled → Nudged ;
@@ -79,7 +81,10 @@ pub(super) async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &
 ///   Nudged   → Enter shipped a paste sitting in the box; working|blocked in 15 s → Taken ;
 ///              else → Prompted{n+1}, but only while the composer still shows
 ///   any      → a blocking startup screen → Blocked
-/// Refused: a third prompt; a prompt or a key while a blocking screen shows.
+///   Prompted, Nudged → right before the key the pane is at its bare shell → Ended ;
+///              that cannot be told → Unread
+/// Refused: a third prompt; a prompt or a key while a blocking screen shows, or unless the pane
+/// is seen not to be at its bare shell (#3290).
 #[derive(Debug, PartialEq)]
 pub(super) enum Brief {
     /// Sitting for the agent's prompt before the first send.
@@ -96,6 +101,137 @@ pub(super) enum Brief {
     NeverTook,
     /// The brief was sent and the run it started failed: the multiplexer's own reason.
     RunFailed { why: String },
+    /// The program left the pane's shell alone before a send or the Enter; `typed` where the
+    /// brief had gone out once.
+    Ended { typed: bool },
+    /// The pane's processes could not be read before a send or the Enter.
+    Unread { typed: bool },
+}
+
+/// Why the next key must not be typed, asked of the pane's processes: `None` with a program
+/// in front of the shell.
+async fn no_key(host: &Host, pane: &str, typed: bool) -> Option<Brief> {
+    match at_bare_shell(&host.cfg.mux, pane).await {
+        Some(false) => None,
+        Some(true) => Some(Brief::Ended { typed }),
+        None => Some(Brief::Unread { typed }),
+    }
+}
+
+/// How long a spawn waits for the turn of a first message before it leaves the start open, so
+/// the host's other starts go on. A turn is usually proven within a second.
+const OPEN_AFTER: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 20_000 });
+
+/// From the start: when whoever asked hears that no turn has been seen yet, and when the start
+/// is given up and its pane closed.
+pub(super) const SAY_AFTER: chrono::Duration = chrono::Duration::seconds(150);
+pub(super) const GIVE_UP_AFTER: chrono::Duration = chrono::Duration::minutes(15);
+
+/// The most starts a host leaves open at once; none is begun while it has this many.
+pub(super) const MAX_OPEN: usize = 4;
+
+/// A start whose program runs and has shown no turn yet. Every state but the first two is the
+/// end: the request is answered on the move into it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum LeftOpen {
+    /// Nothing said yet.
+    Quiet,
+    /// Whoever asked knows that no turn has been seen.
+    Said,
+    Taken,
+    /// The program ended, or stands at the dialog named.
+    Ended(Option<&'static str>),
+    GivenUp,
+    /// Given up with a pane nobody could look at: nothing of it is closed.
+    Unseen,
+}
+
+/// What one look at an open start found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Look {
+    TurnBegan,
+    Gone,
+    Dialog(&'static str),
+    SayTime,
+    TimeUp,
+    /// The time is up, no proof, and the multiplexer did not answer about the pane.
+    NoAnswer,
+}
+
+impl LeftOpen {
+    /// The one table of moves. A pair it does not list is refused.
+    pub(super) fn next(self, look: Look) -> Option<Self> {
+        use LeftOpen as S;
+        match (self, look) {
+            (S::Quiet | S::Said, Look::TurnBegan) => Some(S::Taken),
+            (S::Quiet | S::Said, Look::Gone) => Some(S::Ended(None)),
+            (S::Quiet | S::Said, Look::Dialog(cause)) => Some(S::Ended(Some(cause))),
+            (S::Quiet, Look::SayTime) => Some(S::Said),
+            (S::Quiet | S::Said, Look::TimeUp) => Some(S::GivenUp),
+            (S::Quiet | S::Said, Look::NoAnswer) => Some(S::Unseen),
+            _ => None,
+        }
+    }
+}
+
+/// Did the turn of `r`'s first message begin (#3290)? Proof is the program's own report of the
+/// prompt, the line in its session file, or the agent seen `working`: `done` and `idle` are
+/// also what a program shows that never started one, and `blocked` what a dialog before any
+/// turn shows.
+pub(super) async fn turn_began(
+    host: &Host,
+    r: &SpawnRequested,
+    kind: &str,
+    since: chrono::DateTime<chrono::Utc>,
+    session: Option<&Watch>,
+) -> bool {
+    if host.reported_prompt(&r.agent, kind, since) || session.is_some_and(|s| s.shows(since)) {
+        return true;
+    }
+    let working = json!({ "target": r.name, "until": ["working"], "timeout_ms": 1_000 });
+    herdr_call(&host.cfg.mux, "agent.wait", working)
+        .await
+        .is_ok()
+}
+
+/// Waits for [`turn_began`], typing nothing.
+pub(super) async fn first_message_taken(
+    host: &Host,
+    r: &SpawnRequested,
+    kind: &str,
+    pane: &str,
+    since: chrono::DateTime<chrono::Utc>,
+    session: Option<&Watch>,
+) -> Result<Brief> {
+    let sock = &host.cfg.mux;
+    let deadline = tokio::time::Instant::now() + OPEN_AFTER;
+    let not_taken = loop {
+        // Asked at every look: a session file holds the line within a second of the turn's start.
+        if turn_began(host, r, kind, since, session).await {
+            return Ok(Brief::Taken { n: 1 });
+        }
+        // A screen that cannot be read is read again: the agent may be at work behind it.
+        let screen = screen_text(sock, pane).await;
+        if let Ok(screen) = &screen
+            && let Some(cause) = blocking_screen(Some(kind), screen)
+        {
+            break Ok(Brief::Blocked { cause });
+        }
+        if at_bare_shell(sock, pane).await == Some(true) {
+            break Ok(Brief::Ended { typed: false });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let read = screen.context("cannot read the screen after the start");
+            break read.map(|_| Brief::NeverTook);
+        }
+        tokio::time::sleep(crate::pane_shell::INPUT_SETTLE).await;
+    };
+    // Every way out but `Taken` closes the pane, and a turn can begin between the question and
+    // what was seen after it: asked once more.
+    if turn_began(host, r, kind, since, session).await {
+        return Ok(Brief::Taken { n: 1 });
+    }
+    not_taken
 }
 
 /// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
@@ -153,9 +289,25 @@ pub(super) async fn brief_send(
     loop {
         match state {
             Brief::Waiting => {
-                wait(&["idle", "done"], 120_000)
-                    .await
-                    .context("the agent never went idle or done")?;
+                // In slices, so that a dialog the fleet knows is named at once, not when the
+                // whole wait has run out.
+                let mut slices = 12;
+                let mut dialog = None;
+                while let Err(e) = wait(&["idle", "done"], 10_000).await {
+                    let shown = screen_text(sock, pane).await.unwrap_or_default();
+                    dialog = blocking_screen(Some(kind), &shown);
+                    slices -= 1;
+                    if dialog.is_some() {
+                        break;
+                    }
+                    if slices == 0 || !format!("{e:#}").contains("timeout") {
+                        return Err(e.context("the agent never went idle or done"));
+                    }
+                }
+                if let Some(cause) = dialog {
+                    state = Brief::Blocked { cause };
+                    continue;
+                }
                 // A blocking startup screen takes keys as answers: the brief must never land
                 // on it, so a screen that cannot be read is no go either.
                 if gate == BeforeBrief::NoBlockingScreen {
@@ -170,10 +322,18 @@ pub(super) async fn brief_send(
                 state = Brief::Prompted { n: 1 };
             }
             Brief::Prompted { n } => {
-                if needs_box {
-                    input_box_wait(sock, pane, kind).await?;
+                // A program that has ended shows no box either. That first look decides: with
+                // no box seen, no later one may let a key through (#487).
+                if needs_box && let Err(e) = input_box_wait(sock, pane, kind).await {
+                    if at_bare_shell(sock, pane).await != Some(true) {
+                        return Err(e);
+                    }
+                    state = Brief::Ended { typed: n > 1 };
+                    continue;
                 }
-                if prompt(30_000).await.is_ok() {
+                if let Some(stop) = no_key(host, pane, n > 1).await {
+                    state = stop;
+                } else if prompt(30_000).await.is_ok() {
                     state = Brief::Taken { n };
                 } else if n == 1 {
                     state = Brief::Nudged { n };
@@ -185,7 +345,13 @@ pub(super) async fn brief_send(
                 // The Enter is a key like the brief: a dialog that came up after the stalled
                 // send would take it as an answer, so the screen is read before it too (#489).
                 if needs_box {
-                    input_box_wait(sock, pane, kind).await?;
+                    if let Err(e) = input_box_wait(sock, pane, kind).await {
+                        if at_bare_shell(sock, pane).await != Some(true) {
+                            return Err(e);
+                        }
+                        state = Brief::Ended { typed: true };
+                        continue;
+                    }
                 } else {
                     let screen = screen_text(sock, pane)
                         .await
@@ -194,6 +360,10 @@ pub(super) async fn brief_send(
                         state = Brief::Blocked { cause };
                         continue;
                     }
+                }
+                if let Some(stop) = no_key(host, pane, true).await {
+                    state = stop;
+                    continue;
                 }
                 let _ = herdr_call(
                     sock,
@@ -223,7 +393,9 @@ pub(super) async fn brief_send(
             Brief::Taken { .. }
             | Brief::Blocked { .. }
             | Brief::NeverTook
-            | Brief::RunFailed { .. } => {
+            | Brief::RunFailed { .. }
+            | Brief::Ended { .. }
+            | Brief::Unread { .. } => {
                 return Ok(state);
             }
         }
@@ -232,6 +404,49 @@ pub(super) async fn brief_send(
 
 #[cfg(test)]
 mod tests {
+    /// Every state with every look: nothing but these moves.
+    #[test]
+    fn the_open_start_table_lists_every_legal_move_and_no_other() {
+        use super::{LeftOpen as S, Look as L};
+        let states = [
+            S::Quiet,
+            S::Said,
+            S::Taken,
+            S::Ended(None),
+            S::Ended(Some("trust")),
+            S::GivenUp,
+            S::Unseen,
+        ];
+        let looks = [
+            L::TurnBegan,
+            L::Gone,
+            L::Dialog("trust"),
+            L::SayTime,
+            L::TimeUp,
+            L::NoAnswer,
+        ];
+        let mut legal = vec![(S::Quiet, L::SayTime, S::Said)];
+        for from in [S::Quiet, S::Said] {
+            legal.extend([
+                (from, L::TurnBegan, S::Taken),
+                (from, L::Gone, S::Ended(None)),
+                (from, L::Dialog("trust"), S::Ended(Some("trust"))),
+                (from, L::TimeUp, S::GivenUp),
+                (from, L::NoAnswer, S::Unseen),
+            ]);
+        }
+        for from in states {
+            for look in looks {
+                let want = legal.iter().find(|(f, l, _)| *f == from && *l == look);
+                assert_eq!(
+                    from.next(look),
+                    want.map(|(.., to)| *to),
+                    "{from:?} {look:?}"
+                );
+            }
+        }
+    }
+
     use super::*;
     use crate::mux::Mux;
     use crate::pane_setup::*;

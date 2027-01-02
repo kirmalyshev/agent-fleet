@@ -38,6 +38,7 @@ import {OrderOfProjects} from './ProjectOrder.tsx';
 import {ProposalsPage} from './Proposals.tsx';
 import {BetweenLeads, DecidedByLeads} from './GoalLeads.tsx';
 import {GoalStages, isStageWait, stagesAsk} from './GoalStages.tsx';
+import {GoalTalk} from './GoalTalk.tsx';
 import {GoalTop, topOf} from './GoalTop.tsx';
 import {GoalWay} from './GoalWay.tsx';
 import {NewNotes, NotesPage} from './Notes.tsx';
@@ -48,7 +49,7 @@ import {webUrl} from '../inbox.ts';
 import type {Item} from '../inbox.ts';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Asks, decisionsAddress, DecisionsPage, GoalDecisions} from './Decisions.tsx';
-import {agentsOf, Crumb, Dim, isProposed, markedAs, SAYS, Section, Shape, Tagged, TALL, Title, Words, Yellow, type Paneof, useAtHeading} from './goalParts.tsx';
+import {agentsOf, Crumb, Dim, EndedLine, isProposed, markedAs, SAYS, Section, Shape, Tagged, TALL, Title, Words, Yellow, type Paneof, useAtHeading} from './goalParts.tsx';
 import {Sheet, type Column} from './Sheet.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -414,7 +415,7 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, topped}: {
   const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id));
   for (const {id, holds} of isMobile ? goal.asks : []) {
     const item = board.inbox?.find(i => i.id === id);
-    if (!item || item.answer || id === topped?.ask) continue;
+    if (!item || item.answer || item.isKept || id === topped?.ask) continue;
     rows.push(
       <ListItem
         key={id}
@@ -742,12 +743,14 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
               {isEnded && <Reopen goal={goal} token={token} />}
             </HStack>
           )}
+          {isEnded && goal.ended && <EndedLine ended={goal.ended} />}
         </VStack>
       </VStack>
       {goal.phase === 'open' && <GoalStages goal={goal} token={token} />}
       {isRunning && !stagesAsk(goal) && <GoalTop goal={goal} board={board} now={now} paneOf={paneOf} leads={board.goals!.leads} token={token} />}
       <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} topped={top_?.said} />
       {(goal.phase !== 'proposed' || goal.tasks.length > 0) && <GoalWay goal={goal} board={board} now={now} under={isEnded ? undefined : goal.id} token={token} />}
+      {isRunning && <GoalTalk id={goal.id} lead={goal.lead} state={goal.lead && agentsOf(board)[goal.lead.agent]?.state} pane={goal.lead && !goal.lead.gone ? paneOf(goal.lead.agent) : null} token={token} skew={skew} />}
       <GoalDecisions project={goal.project} decisions={goal.decisions} all={goal.decisionsAll} failed={goal.decisionsFailed} token={token} />
       <div style={{display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))', gap: 'var(--spacing-6)', alignItems: 'start'}}>
         {(isRunning || goal.lead || goal.projectLead) && (
