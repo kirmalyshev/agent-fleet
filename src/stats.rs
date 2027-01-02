@@ -143,7 +143,7 @@ fn why_lost(state: &State, mail: &MailState, to: &str) -> String {
             },
         },
         MailState::Digested { .. } => "in a digest that has not been delivered".into(),
-        MailState::DeadLettered { .. } => "handed to the coordinator as a dead letter".into(),
+        MailState::DeadLettered { .. } => "handed on as a dead letter".into(),
         _ => "closed without a delivery".into(),
     }
 }

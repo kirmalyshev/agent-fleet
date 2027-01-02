@@ -223,6 +223,8 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
             )
             .iter()
             .any(|k| *k != crate::recommend::Keep::Working)
+        } else if review_rule {
+            crate::idle::waiting_reviewer(state, agent, a, chrono::Utc::now())
         } else {
             crate::idle::waiting_work(state, agent, a)
         }

@@ -101,6 +101,63 @@ pub(crate) fn waiting_work(s: &State, id: &str, a: &crate::state::Agent) -> bool
     told_unanswered(s, id, a) || assigned_in_stretch(s, id, a)
 }
 
+/// How long an unread tell keeps a finished reviewer (#2822).
+const REVIEWER_TOLD: Duration = Duration::hours(1);
+
+/// Whether nothing `id` was told and never read keeps it any more (#2822): a reviewer with no open
+/// task whose pull request has ended, or who reviewed its head as it is now, and every such tell
+/// is an hour old. While the pull request is open, one sent after that review keeps it still,
+/// unless it is of a kind that asks nothing: it may be the next round. Its host hands the tells
+/// back once it is down (`dead_letters`).
+fn told_in_vain(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -> bool {
+    use crate::pr_lifecycle::PrLifecycle;
+    let made = crate::state::find_spawn(s, id)
+        .and_then(|sp| crate::state::made_parts(&sp.request.why))
+        .map(|(_, slug, pr, _)| State::verdict_key(&slug, pr));
+    let Some((key, lifecycle)) = made.and_then(|key| Some((key.clone(), s.prs.get(&key)?))) else {
+        return false;
+    };
+    let reviewed = match lifecycle {
+        PrLifecycle::Ended(_) => None,
+        PrLifecycle::Open(open) => {
+            let seen = s.pr_states.get(&key);
+            let seen = seen.and_then(|g| Some((g.at, g.state.head.as_deref()?)));
+            let ready = open.ready.as_ref().map(|r| (r.at, r.sha.as_str()));
+            let Some((_, head)) = seen.into_iter().chain(ready).max_by_key(|(at, _)| *at) else {
+                return false;
+            };
+            let posts = open.recorded_reviews.iter();
+            let at = posts
+                .filter(|p| p.by == id && crate::pr_lifecycle::same_sha(&p.sha, head))
+                .map(|p| p.at)
+                .max();
+            if at.is_none() {
+                return false;
+            }
+            at
+        }
+    };
+    let over = |m: &crate::state::Msg| {
+        now - m.since > REVIEWER_TOLD
+            && reviewed.is_none_or(|at| {
+                m.since <= at || crate::event::TellKind::parse(&m.kind).asks_nothing()
+            })
+    };
+    let since = s.reports.get(id).map_or(a.since, |r| r.since);
+    no_open_task(s, id) && unread_work(s, id, now).into_iter().all(over) && !s.told_work(id, since)
+}
+
+/// `waiting_work` for a reviewer whose review ended: what it never read counts only as long as
+/// `told_in_vain` says.
+pub(crate) fn waiting_reviewer(
+    s: &State,
+    id: &str,
+    a: &crate::state::Agent,
+    now: DateTime<Utc>,
+) -> bool {
+    waiting_work(s, id, a) && (assigned_in_stretch(s, id, a) || !told_in_vain(s, id, a, now))
+}
+
 /// Whether `id` is a reviewer at rest with its review recorded and nothing new waiting for it:
 /// the fact the `review.recorded` cleanup acts on, which frees its profile's seat too (#2437).
 pub(crate) fn rests_reviewed(s: &State, id: &str) -> bool {
@@ -790,7 +847,7 @@ pub fn due(
             });
             // Its own review task closes after the post, the reviewer implements no PR, and
             // the retire itself checks its tree.
-            let waiting = waiting_work(s, id, a)
+            let waiting = waiting_reviewer(s, id, a, now)
                 || crate::recommend::keeps(s, id, a, now).iter().any(|k| {
                     use crate::recommend::Keep;
                     match k {
@@ -798,7 +855,9 @@ pub fn due(
                         | Keep::Unpushed(_)
                         | Keep::Dirty(_)
                         | Keep::UnansweredTell => false,
-                        Keep::Unread => !unread_work(s, id, now).is_empty(),
+                        Keep::Unread => {
+                            !unread_work(s, id, now).is_empty() && !told_in_vain(s, id, a, now)
+                        }
                         _ => true,
                     }
                 });
@@ -2125,7 +2184,10 @@ mod tests {
             group: None,
             answer_by: None,
         });
-        fold(&mut unread, ev("agent:h/s/lead", tell));
+        let mut tell = ev("agent:h/s/lead", tell);
+        // Within the hour it keeps a finished reviewer for (#2822).
+        tell.ts = now + Duration::minutes(30);
+        fold(&mut unread, tell);
         assert!(!retires(&unread, now + hour), "an unread tell");
         let mut tasked = s.clone();
         let task = crate::state::task_for_test(
@@ -2146,6 +2208,180 @@ mod tests {
             .values_mut()
             .for_each(|sp| sp.request.worktree = None);
         assert!(retires(&own, now + hour), "its own tree");
+    }
+
+    /// #2822: a tell sent to a finished reviewer, `mins` before the cleanup looks.
+    fn told_reviewer(s: &State, reviewer: &str, mins: i64) -> (State, DateTime<Utc>) {
+        told_kind(s, reviewer, "INFO", mins)
+    }
+
+    fn told_kind(s: &State, reviewer: &str, kind: &str, mins: i64) -> (State, DateTime<Utc>) {
+        let mut s = s.clone();
+        let sent = Utc::now() + Duration::seconds(1);
+        let mut tell = ev(
+            "agent:h/s/lead",
+            Known::MsgSent(crate::event::MsgSent {
+                to: reviewer.into(),
+                kind: kind.into(),
+                reference: "o/r#7".into(),
+                text: "thanks".into(),
+                closes: Vec::new(),
+                group: None,
+                answer_by: None,
+            }),
+        );
+        tell.ts = sent;
+        fold(&mut s, tell);
+        (s, sent + Duration::minutes(mins))
+    }
+
+    fn retires_reviewed(s: &State, reviewer: &str, now: DateTime<Utc>) -> bool {
+        due(s, "h", now, &|_| Config::default(), &|_| false)
+            .iter()
+            .any(|(id, act)| id == reviewer && *act == Act::RetireReviewed)
+    }
+
+    /// #2822: a tell nobody will read keeps a finished reviewer for an hour and no longer.
+    #[test]
+    fn an_unread_tell_keeps_a_finished_reviewer_for_an_hour_only() {
+        let (s, reviewer) = reviewed_reviewer();
+        let (fresh, now) = told_reviewer(&s, &reviewer, 59);
+        assert!(!retires_reviewed(&fresh, &reviewer, now), "a fresh tell");
+        let (old, now) = told_reviewer(&s, &reviewer, 61);
+        assert_eq!(old.unread_for(&reviewer, now).len(), 1, "it is unread");
+        assert!(retires_reviewed(&old, &reviewer, now), "an old one");
+    }
+
+    /// #2822: the pull request moved on to a head it has not reviewed, so the tell may be its
+    /// second round.
+    #[test]
+    fn an_unread_tell_keeps_a_reviewer_asked_for_another_head() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        ready(&mut s, NEW_REVIEW_SHA);
+        let (s, now) = told_reviewer(&s, &reviewer, 61);
+        assert!(!retires_reviewed(&s, &reviewer, now));
+    }
+
+    /// What GitHub says of `o/r#7`, seen a second from now.
+    fn on_github(s: &mut State, state: &str, head: Option<&str>) {
+        let mut seen = serde_json::json!({"repo": "o/r", "pr": 7, "state": state});
+        if let Some(head) = head {
+            seen["head"] = head.into();
+        }
+        let mut seen = ev(
+            "host:h",
+            Known::PrState(serde_json::from_value(seen).unwrap()),
+        );
+        seen.ts = Utc::now() + Duration::milliseconds(500);
+        fold(s, seen);
+    }
+
+    /// #2822: the head is the one GitHub shows by now, not the one it was spawned for.
+    #[test]
+    fn a_reviewer_is_finished_at_the_head_its_pull_request_has_now() {
+        let (s, reviewer) = reviewed_reviewer();
+        let goes = |s: &State| {
+            let (s, now) = told_reviewer(s, &reviewer, 61);
+            retires_reviewed(&s, &reviewer, now)
+        };
+        let mut pushed = s.clone();
+        on_github(&mut pushed, "open", Some(NEW_REVIEW_SHA));
+        assert!(!goes(&pushed), "pushed since, with no READY");
+        // Its second round, at the new head.
+        let open = pushed.prs.get_mut("o/r#7").unwrap();
+        let crate::pr_lifecycle::PrLifecycle::Open(open) = open else {
+            panic!("it is open");
+        };
+        let mut second = open.recorded_reviews[0].clone();
+        second.sha = NEW_REVIEW_SHA.into();
+        open.recorded_reviews.push(second);
+        assert!(goes(&pushed), "reviewed at the new head");
+        // No READY and nothing seen: the head is not known.
+        let mut unknown = s.clone();
+        let crate::pr_lifecycle::PrLifecycle::Open(open) = unknown.prs.get_mut("o/r#7").unwrap()
+        else {
+            panic!("it is open");
+        };
+        open.ready = None;
+        assert!(!goes(&unknown), "its head is not known");
+    }
+
+    /// #2822: with its pull request open, a tell after its review may be the next round, unless
+    /// its kind asks nothing. With the pull request ended there is none.
+    #[test]
+    fn an_unread_tell_that_may_ask_keeps_a_reviewer_while_its_pull_request_is_open() {
+        let (s, reviewer) = reviewed_reviewer();
+        let goes = |s: &State, kind: &str| {
+            let (s, now) = told_kind(s, &reviewer, kind, 61);
+            retires_reviewed(&s, &reviewer, now)
+        };
+        for kind in ["INFO", "FYI", "NOTE", "ACK", "MERGED", "DONE", "REPORT"] {
+            assert!(goes(&s, kind), "{kind}");
+        }
+        let asking = [
+            "ASK", "GO", "CHANGES", "READY", "REVIEW", "FIX", "QUESTION", "OPEN", "DECIDE", "STOP",
+            "NEW-KIND",
+        ];
+        for kind in asking {
+            assert!(!goes(&s, kind), "{kind}");
+        }
+        let mut ended = s.clone();
+        on_github(&mut ended, "merged", Some(REVIEW_SHA));
+        assert!(goes(&ended, "ASK"), "merged");
+        let (fresh, now) = told_kind(&ended, &reviewer, "ASK", 59);
+        assert!(!retires_reviewed(&fresh, &reviewer, now), "merged, fresh");
+    }
+
+    /// #2822: the retire asked for it is judged by the same rule right before it runs.
+    #[test]
+    fn the_retire_of_a_finished_reviewer_runs_past_an_old_unread_tell_alone() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        s.agents.get_mut(&reviewer).unwrap().since = Utc::now() - Duration::hours(3);
+        for (mins, runs) in [(61, true), (30, false)] {
+            let mut s = s.clone();
+            let tell = Known::MsgSent(crate::event::MsgSent {
+                to: reviewer.clone(),
+                kind: "INFO".into(),
+                reference: "o/r#7".into(),
+                text: "thanks".into(),
+                closes: Vec::new(),
+                group: None,
+                answer_by: None,
+            });
+            let mut tell = ev("agent:h/s/lead", tell);
+            tell.ts = Utc::now() - Duration::minutes(mins);
+            fold(&mut s, tell);
+            let ask = Known::RetireRequested(crate::event::RetireRequested {
+                agent: reviewer.clone(),
+                host: "h".into(),
+                decide: None,
+                rule: Some(crate::state::RECORDED_RETIRE_RULE.into()),
+                replace_lead: None,
+            });
+            fold(&mut s, ev("host:h", ask));
+            let ask = s.retires_of(&reviewer).next().unwrap();
+            let why = crate::retire::stale(&s, ask);
+            assert_eq!(why.is_none(), runs, "{mins}: {why:?}");
+        }
+    }
+
+    /// #2822: an open task, or a tell it read and did not answer, keeps it as before.
+    #[test]
+    fn an_open_task_or_a_read_tell_keeps_a_finished_reviewer() {
+        let (s, reviewer) = reviewed_reviewer();
+        let (told, now) = told_reviewer(&s, &reviewer, 61);
+        let mut tasked = told.clone();
+        let working = crate::event::TaskState::Working;
+        let old = t0();
+        let task = crate::state::task_for_test("p", "x", working, Some(reviewer.clone()), old);
+        tasked.tasks.insert("task:p/x".into(), task);
+        assert!(!retires_reviewed(&tasked, &reviewer, now), "an open task");
+        let mut read = told;
+        for m in read.mail.values_mut().filter(|m| m.msg.to == reviewer) {
+            *m = crate::tell::Mail::read(m.msg.clone(), reviewer.clone(), m.msg.since);
+        }
+        assert!(read.unread_for(&reviewer, now).is_empty());
+        assert!(!retires_reviewed(&read, &reviewer, now), "it read it");
     }
 
     /// #2437: a finished reviewer does not count against its profile's cap.

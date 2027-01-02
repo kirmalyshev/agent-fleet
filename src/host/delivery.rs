@@ -110,7 +110,8 @@ impl Host {
                 e.id = dead_letter_id(std::slice::from_ref(id));
                 if self.publish_letter(&mut letters, e).await {
                     eprintln!(
-                        "agent-fleet host: {id} handed to the coordinator: {}, {}",
+                        "agent-fleet host: {id} handed to {}: {}, {}",
+                        letter.to,
                         letter.kind,
                         crate::cmdline::unlogged(&letter.text)
                     );
