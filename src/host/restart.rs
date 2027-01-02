@@ -2228,25 +2228,25 @@ mod tests {
     #[tokio::test]
     async fn starts_of_the_last_minute_count_in_memory_and_load() {
         let floor = crate::state::Limits::default().min_memory_free;
-        let little = || crate::heavy::Measure {
+        let little = crate::heavy::Measure {
             memory_free: Some(floor + (3 << 30)),
             ..roomy()
         };
-        let loaded = || crate::heavy::Measure {
+        let loaded = crate::heavy::Measure {
             load_per_core: 0.3,
             ..roomy()
         };
-        let small = || crate::heavy::Measure {
+        let small = crate::heavy::Measure {
             cores: 1,
             ..roomy()
         };
-        let cases: [(&dyn Fn() -> crate::heavy::Measure, &[i64], &str); 5] = [
-            (&little, &[5, 15, 25, 35], "memory"),
-            (&little, &[65, 75, 85, 95], ""),
-            (&loaded, &[5, 15, 25, 35], "load"),
-            (&loaded, &[65, 75, 85, 95], ""),
+        let cases = [
+            (little, vec![5, 15, 25, 35], "memory"),
+            (little, vec![65, 75, 85, 95], ""),
+            (loaded, vec![5, 15, 25, 35], "load"),
+            (loaded, vec![65, 75, 85, 95], ""),
             // The next one itself is not counted: one core would never get one.
-            (&small, &[], ""),
+            (small, vec![], ""),
         ];
         for (measure, starts, short) in cases {
             let (f, _repo, _) = listed(|_| {}, json!({})).await;
@@ -2254,8 +2254,8 @@ mod tests {
             let text = "[comeback]\nstart = true\n[heavy]\nmax_load_per_core = 0.5\n";
             std::fs::write(file, text).unwrap();
             let now = chrono::Utc::now();
-            after_starts(&f, now, 61, starts, None);
-            f.host.comeback_step(measure, now).await;
+            after_starts(&f, now, 61, &starts, None);
+            f.host.comeback_step(|| measure, now).await;
             let why = on_list(&f)["waiting"]["why"].clone();
             let made = f.fake.lock().unwrap().starts.len();
             assert_eq!(made, usize::from(short.is_empty()), "{starts:?}: {why}");
