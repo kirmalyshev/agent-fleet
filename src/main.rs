@@ -140,6 +140,7 @@ mod service_unit;
 mod setup;
 mod shipped;
 mod short_cmd;
+mod short_title;
 mod shown;
 mod signal;
 mod since;

@@ -363,7 +363,7 @@ function InOrder({board, goals, filter, token, now, skew, askedAt}: {board: Boar
   return (
     <VStack gap={5}>
       <NeedsYou {...needs} board={board} token={token} skew={skew} askedAt={askedAt} />
-      <GoalsOrder needs={needs.needs} onNeed={key => goToNeed(key, needs.setOpen)} order={goals.inOrder!} rows={goals.rows} filter={filter} token={token} now={now} />
+      <GoalsOrder needs={needs.needs} onNeed={key => goToNeed(key, needs.setOpen)} order={goals.inOrder!} rows={goals.rows} filter={filter} token={token} now={now} skew={skew} />
     </VStack>
   );
 }

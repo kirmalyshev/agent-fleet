@@ -9,7 +9,9 @@ use chrono::{DateTime, Duration, Utc};
 use crate::doctor::AgentHold;
 use crate::idle_work::{LONG, Rest, Why as RestWhy, rest};
 use crate::pr_lifecycle::{PrLifecycle, VerdictState};
-use crate::state::{Asked, Course, Goal, GoalPhase, OPERATOR, State, Task, TaskRow};
+use crate::state::{
+    Asked, Blocker, Course, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, TaskWaitKind,
+};
 
 /// An agent between two turns says nothing of its goal for this long: one that rests with no known
 /// reason, or was told something. A lead has `LONG` (#3254).
@@ -210,13 +212,36 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
     if !matches!(g.phase(), GoalPhase::Open | GoalPhase::Closing(_)) {
         return None;
     }
-    let say = |why, since| Some(Stands { why, since });
-
     let asks = for_operator(s, goal);
     let n = asks.len();
     if let Some((since, what, id)) = asks.into_iter().min_by_key(|(since, ..)| *since) {
-        return say(Why::Operator { what, id, n }, Some(since));
+        let why = Why::Operator { what, id, n };
+        return Some(Stands {
+            why,
+            since: Some(since),
+        });
     }
+    work_stands(s, goal, now, |_, _| true)
+}
+
+/// The same with what waits for the operator left out, a step of theirs too: work may go on beside
+/// it (#3299).
+pub fn beside_operator(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> {
+    work_stands(s, goal, now, |id, t| operator_step(s, id, t).is_none())
+}
+
+/// Where the work of `goal` stands, by those of its tasks that `counts` takes.
+fn work_stands(
+    s: &State,
+    goal: &str,
+    now: DateTime<Utc>,
+    counts: impl Fn(&str, &Task) -> bool,
+) -> Option<Stands> {
+    let g = s.goals.get(goal)?;
+    if !matches!(g.phase(), GoalPhase::Open | GoalPhase::Closing(_)) {
+        return None;
+    }
+    let say = |why, since| Some(Stands { why, since });
     // The stages before the tasks and agents: what they say of a goal that may start nothing
     // would read as a fault.
     if let Course::Paused { by, why, since, .. } = s.course_of(g) {
@@ -229,7 +254,7 @@ pub fn goal_stands(s: &State, goal: &str, now: DateTime<Utc>) -> Option<Stands> 
     }
 
     let tasks: Vec<(&str, &Task, TaskWhy)> = (s.tasks.iter())
-        .filter(|(_, t)| s.goal_of(t) == Some(goal))
+        .filter(|(id, t)| s.goal_of(t) == Some(goal) && counts(id, t))
         .filter_map(|(id, t)| Some((id.as_str(), t, task_stands(s, id, now)?)))
         .collect();
     let works: BTreeMap<_, _> = (tasks.iter())
@@ -526,6 +551,18 @@ fn handed_in(
         _ => None,
     })
     .min_by_key(|(_, at)| *at)
+}
+
+/// What the operator has to do for the open task `id`: a blocker of theirs, with no question open
+/// on the task. No card stands for it, and only "In order" says it (#3299).
+pub fn operator_step<'a>(s: &'a State, id: &'a str, t: &Task) -> Option<&'a Blocker> {
+    // Asked first: most tasks of a goal have ended, and `blocker_of` goes over all blockers.
+    if t.state().is_terminal() {
+        return None;
+    }
+    let (_, blocker, kind, _) = s.blocker_of(id)?;
+    let asks = |a| (s.operators_open(a)).is_some_and(|a| a.task.as_deref() == Some(id));
+    (kind == TaskWaitKind::Operator && !s.asks.values().any(asks)).then_some(blocker)
 }
 
 /// What of `goal` waits for the operator: since when, what, and its id.

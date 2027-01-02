@@ -1974,6 +1974,7 @@ pub(crate) enum TaskCmd {
     /// records what it waits on (`dep add`), so the fleet can ring the root when the chain stalls.
     Add {
         task: String,
+        /// What will be true, at most 60 characters. The rest belongs in the issue.
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -2097,7 +2098,7 @@ pub(crate) enum TaskCmd {
         /// The new slug, in the same project: no `/`, `:` or spaces.
         #[arg(required_unless_present = "title")]
         new_slug: Option<String>,
-        /// The new title.
+        /// The new title: what will be true, at most 60 characters.
         #[arg(long)]
         title: Option<String>,
     },

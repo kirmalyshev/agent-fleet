@@ -22,6 +22,7 @@ use crate::state::{
 use crate::tell::MailState;
 
 pub(super) mod decisions;
+mod groups;
 mod order;
 pub(super) mod press;
 pub(super) mod proposals;

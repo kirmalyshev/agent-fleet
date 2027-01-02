@@ -3948,6 +3948,36 @@ fn a_task_is_kept_off_a_goal_and_taken_off_one() {
     assert!(!done && said.contains("cannot be used with"), "{said}");
 }
 
+/// #3299: a long title is refused before anything is written; a task that is there keeps its own.
+#[test]
+fn a_title_over_sixty_characters_is_refused_and_writes_nothing() {
+    let fleet = ReviewHub::start(&[]);
+    let run = |args: &[&str]| {
+        let mut cli = fleet.cli();
+        let out = cli.args(["--as", "agent:h/s/lead"]).args(args).output();
+        let out = out.unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), err)
+    };
+    let title = |task: &str| fleet.state()["tasks"][task]["title"].clone();
+    // Counted in letters, not in bytes.
+    let (fits, long) = ("я".repeat(60), "я".repeat(61));
+
+    let (ok, said) = run(&["task", "add", "task:s/1", "--title", &long]);
+    assert!(!ok && said.contains("61 characters, at most 60"), "{said}");
+    assert!(title("task:s/1").is_null(), "no task");
+    let (ok, said) = run(&["task", "add", "task:s/1", "--title", &fits]);
+    assert!(ok, "{said}");
+    assert_eq!(title("task:s/1"), fits);
+
+    let (ok, said) = run(&["task", "rename", "task:s/1", "2", "--title", &long]);
+    assert!(!ok && said.contains("Nothing written"), "{said}");
+    assert!(title("task:s/2").is_null(), "nor the new id");
+    let (ok, said) = run(&["task", "add", "task:s/1", "--title", &long]);
+    assert!(ok, "an older task is taken with any title: {said}");
+    assert_eq!(title("task:s/1"), fits);
+}
+
 /// A server that answers as OneDev does of one project, whose open pull request 2 has `head`
 /// on its branch.
 fn onedev_of_one_pull(head: &'static str) -> String {
