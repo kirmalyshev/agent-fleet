@@ -51,7 +51,8 @@ export function needsOf(board: Board, {pages, mine, open, isStageWait}: {pages: 
       goal: item.goal ?? undefined,
       since: item.ask.since,
       item,
-      isAnswered: !!item.answer || !!folded(item, mine[item.id]),
+      // A kept one was answered and is long over at the hub: the Inbox counts none of them either.
+      isAnswered: !!item.answer || !!item.isKept || !!folded(item, mine[item.id]),
       isNotSent: mine[item.id]?.phase === 'failed',
     })),
   ];

@@ -41,6 +41,13 @@ test('a press the hub did not take needs the person again, and says so', () => {
   assert.deepEqual(needs.map(n => n.is === 'question' && n.isNotSent), [true, false]);
 });
 
+test('a question the hub lists no more, kept for a press that failed, is no line, but for the open one, which needs nobody', () => {
+  const mine = {a: {ask: 'a', press: 'p', answer: 'Yes', approve: false, phase: 'failed' as const, attempt: 1, error: 'a is already answered'}};
+  const kept = item('a', '2027-01-01T10:00:00Z', {isKept: true});
+  assert.deepEqual(needsOf(board([kept]), {...none, mine}), []);
+  assert.deepEqual(needsOf(board([kept]), {...none, mine, open: 'a'}).map(needsPerson), [false]);
+});
+
 test('a change says what it changes, and since when, once the goal\'s page is here', () => {
   const of = board([], [{kind: 'change', goal, by: 'lead'}]);
   assert.deepEqual(asking(of), ['goal:bread']);
