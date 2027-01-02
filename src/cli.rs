@@ -939,8 +939,8 @@ pub(crate) enum Cmd {
         dry_run: bool,
     },
     /// Close an agent and retire its worktree, locked: unsaved changes are saved as a patch
-    /// first. A change no patch can hold, or a secret or note of its own in a tree with changes,
-    /// stops the retire and is named to you and the agent's lead; `--decide` then says stash
+    /// first. A change no patch can hold, a new or changed secret, or an ignored note of its own
+    /// in a tree with changes, stops the retire and is named to you and the agent's lead; `--decide` then says stash
     /// (takes the tree, secrets too) or keep, or delete, which is a person's alone. The answer
     /// names the ignored env files, keys, notes and pictures that went and are not as in the main
     /// checkout. fleet.toml's `retire` hook removes the tree, else `git worktree remove`
@@ -985,7 +985,7 @@ pub(crate) enum Cmd {
         #[arg(long, requires = "give_up", value_name = "HOST", conflicts_with_all = ["decide", "agent", "result", "replace_lead", "pane_only"])]
         host: Option<String>,
         /// What to do with unsaved changes: delete, keep, or stash. Without it they are saved as
-        /// `stash` does, and a secret or a note of the tree's own keeps it.
+        /// `stash` does, and a new or changed secret, or an ignored note of the tree's own, keeps it.
         #[arg(long)]
         decide: Option<retire::Decide>,
         /// Replace a standing lead (domain-lead or root-coordinator); the reason is logged.

@@ -1345,14 +1345,12 @@ fn path_of(path: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(path))
 }
 
-/// The paths `wt` differs from HEAD in, on disk or (`cached`) in its index; `added`: only those
-/// HEAD does not have.
-fn differs_from_head(wt: &Path, cached: bool, added: bool) -> Result<BTreeSet<Vec<u8>>> {
+/// The paths `wt` differs from HEAD in, on disk or (`cached`) in its index; `only`: of those, what
+/// this `--diff-filter` names.
+fn differs_from_head(wt: &Path, cached: bool, only: Option<&str>) -> Result<BTreeSet<Vec<u8>>> {
     let mut args = vec!["diff", "--name-only", "--no-renames", "-z"];
     args.push("--ignore-submodules=none");
-    if added {
-        args.push("--diff-filter=A");
-    }
+    args.extend(only);
     let out = match cached {
         true => git_bytes(wt, &[&args[..], &["--cached", "HEAD"]].concat(), None),
         false => git_seeing(wt, &[&args[..], &["HEAD"]].concat()),
@@ -1360,11 +1358,16 @@ fn differs_from_head(wt: &Path, cached: bool, added: bool) -> Result<BTreeSet<Ve
     Ok(paths(&out.context("git diff HEAD failed")?))
 }
 
-/// The untracked files of `wt`, and those staged or announced that HEAD does not have.
-fn new_files(wt: &Path) -> Result<BTreeSet<Vec<u8>>> {
-    let mut new = differs_from_head(wt, false, true)?;
-    new.extend(differs_from_head(wt, true, true)?);
-    Ok(new)
+/// The files staged or announced that HEAD does not have.
+const ADDED: &str = "--diff-filter=A";
+/// Those that hold anything HEAD does not: all but the deleted.
+const HOLDING: &str = "--diff-filter=d";
+
+/// `differs_from_head` on disk and in the index together.
+fn differs_anywhere(wt: &Path, only: &str) -> Result<BTreeSet<Vec<u8>>> {
+    let mut files = differs_from_head(wt, false, Some(only))?;
+    files.extend(differs_from_head(wt, true, Some(only))?);
+    Ok(files)
 }
 
 fn untracked(wt: &Path) -> Result<BTreeSet<Vec<u8>>> {
@@ -1408,7 +1411,7 @@ fn cannot_carry(wt: &Path, changes: &[Change]) -> Result<()> {
     let args = ["ls-files", "-c", "-i", "--exclude-standard", "-z"];
     let ignored = paths(&git_bytes(wt, &args, None).context("git ls-files failed")?);
     if !ignored.is_empty() {
-        let new = new_files(wt)?;
+        let new = differs_anywhere(wt, ADDED)?;
         let forced: Vec<_> = ignored.intersection(&new).collect();
         if !forced.is_empty() {
             return keep(format!(
@@ -1421,16 +1424,17 @@ fn cannot_carry(wt: &Path, changes: &[Change]) -> Result<()> {
 }
 
 /// Where nobody decided, why a tree with unsaved changes stays (#2567): a secret or a note git
-/// ignores that `checkout` does not have as it is there, or a secret HEAD does not have, which a
-/// saved patch would hold for ever. Names only.
+/// ignores that `checkout` does not have as it is there, or a new or changed secret, tracked or
+/// not, on disk or in the index alone, which a saved patch would hold for ever. A deleted one holds
+/// nothing new. Names only.
 fn for_a_lead(wt: &Path, checkout: &Path) -> Result<Option<String>> {
-    let mut new = untracked(wt)?;
-    new.extend(new_files(wt)?);
-    new.retain(|f| crate::sweep::proof::is_secret_name(&String::from_utf8_lossy(f)));
-    if !new.is_empty() {
+    let mut secrets = untracked(wt)?;
+    secrets.extend(differs_anywhere(wt, HOLDING)?);
+    secrets.retain(|f| crate::sweep::proof::is_secret_name(&String::from_utf8_lossy(f)));
+    if !secrets.is_empty() {
         return Ok(Some(format!(
             "a saved patch would hold what is in {}",
-            some_names(&new)
+            some_names(&secrets)
         )));
     }
     let unlike = crate::sweep::proof::unlike_ignored(wt, checkout)
@@ -1457,7 +1461,7 @@ fn save_patch_at(
     args.extend(PIN);
     args.push("HEAD");
     let mut patch = git_seeing(wt, &args).context("git diff HEAD failed")?;
-    let mut files = differs_from_head(wt, false, false)?;
+    let mut files = differs_from_head(wt, false, None)?;
     for f in untracked(wt)? {
         let named = String::from_utf8_lossy(&f).into_owned();
         // `--no-index` exits 1 when the two differ, which against /dev/null is always.
@@ -1472,7 +1476,7 @@ fn save_patch_at(
         files.insert(f);
     }
     let mut staged = None;
-    let in_index = differs_from_head(wt, true, false)?;
+    let in_index = differs_from_head(wt, true, None)?;
     if !in_index.is_empty() {
         let args = ["diff", "--name-only", "--no-renames", "-z"];
         let again = paths(&git_seeing(wt, &args).context("git diff failed")?);
@@ -1536,7 +1540,8 @@ fn write_proved(
     staged: Option<(Vec<u8>, BTreeSet<Vec<u8>>)>,
     now: impl FnOnce() -> chrono::DateTime<chrono::Local>,
 ) -> Result<Saved> {
-    if patch.iter().all(u8::is_ascii_whitespace) {
+    let empty = patch.iter().all(u8::is_ascii_whitespace);
+    if empty && staged.is_none() {
         bail!("the patch came out empty");
     }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -1547,6 +1552,17 @@ fn write_proved(
     );
     let line = tree_line(&crate::scan::real(&wt.to_string_lossy())).unwrap_or_default();
     let whole = |patch: Vec<u8>| [line.as_bytes(), &patch].concat();
+    // Staged, and set back on disk: the index alone holds anything.
+    if empty && let Some((patch, in_index)) = staged {
+        if !files.is_empty() {
+            bail!("the patch came out empty");
+        }
+        let body = whole(patch);
+        let file = write_unnamed(dir, &body, std::io::Write::write_all)?;
+        gives_the_index(wt, file.path(), &in_index)?;
+        let (file, _) = name_beside(file, dir, &format!("{stem}-staged"), &body)?;
+        return Ok(Saved { file, staged: None });
+    }
     let body = whole(patch);
     let file = write_unnamed(dir, &body, std::io::Write::write_all)?;
     gives_the_disk(wt, file.path(), &files)?;
@@ -9328,6 +9344,87 @@ mod tests {
                 .await
                 .unwrap();
             assert!(matches!(got, Outcome::Stashed(_)), "{got:?}");
+        }
+    }
+
+    /// A committed secret that changed, on disk or in the index alone, is no patch's without a
+    /// lead's word; a deleted one holds nothing new, and a changed note is ordinary work.
+    #[tokio::test]
+    async fn a_changed_secret_git_tracks_stays_for_a_lead() {
+        type Make = fn(&Path);
+        let edit = |wt: &Path| std::fs::write(wt.join(".env"), "KEY=mine\n").unwrap();
+        let cases: [(&str, Make, bool); 6] = [
+            ("edited", edit, true),
+            (
+                "staged",
+                |wt| {
+                    std::fs::write(wt.join(".env"), "KEY=mine\n").unwrap();
+                    sh(wt, &["add", ".env"]);
+                },
+                true,
+            ),
+            (
+                "staged and set back",
+                |wt| {
+                    std::fs::write(wt.join(".env"), "KEY=mine\n").unwrap();
+                    sh(wt, &["add", ".env"]);
+                    std::fs::write(wt.join(".env"), "KEY=old\n").unwrap();
+                },
+                true,
+            ),
+            (
+                "staged and deleted",
+                |wt| {
+                    std::fs::write(wt.join(".env"), "KEY=mine\n").unwrap();
+                    sh(wt, &["add", ".env"]);
+                    std::fs::remove_file(wt.join(".env")).unwrap();
+                },
+                true,
+            ),
+            (
+                "deleted",
+                |wt| std::fs::remove_file(wt.join(".env")).unwrap(),
+                false,
+            ),
+            (
+                "a note",
+                |wt| std::fs::write(wt.join("told.md"), "changed\n").unwrap(),
+                false,
+            ),
+        ];
+        for (what, make, stays) in cases {
+            let f = fx();
+            std::fs::write(f.wt.join(".env"), "KEY=old\n").unwrap();
+            std::fs::write(f.wt.join("told.md"), "a note\n").unwrap();
+            sh(&f.wt, &["add", "."]);
+            sh(&f.wt, &["commit", "-qm", "secret"]);
+            make(&f.wt);
+            let (got, _) = guarded(&f.plan(), f.wt(), Some(Decide::Save), WAIT)
+                .await
+                .unwrap();
+            if !stays {
+                assert!(matches!(got, Outcome::Stashed(_)), "{what}: {got:?}");
+                continue;
+            }
+            let Outcome::Refused(why) = got else {
+                panic!("{what}: {got:?}");
+            };
+            let why = why.to_string();
+            assert!(why.contains(r#"".env""#) && !why.contains("KEY"), "{why}");
+            assert!(f.wt.exists() && no_patch_in(&f.patches), "{what}");
+            let (got, _) = guarded(&f.plan(), f.wt(), Some(Decide::Stash), WAIT)
+                .await
+                .unwrap();
+            let Outcome::Stashed(saved) = got else {
+                panic!("{what}: {got:?}");
+            };
+            let held = [Some(&saved.file), saved.staged.as_ref()];
+            let held = held.into_iter().flatten();
+            let text: String = held.map(|p| std::fs::read_to_string(p).unwrap()).collect();
+            assert!(
+                text.contains("+KEY=mine") && !f.wt.exists(),
+                "{what}: {text}"
+            );
         }
     }
 

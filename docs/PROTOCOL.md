@@ -2964,7 +2964,8 @@ version staged and changed again is a second patch (`-staged`), proved against t
 leaves no patch and keeps the tree. Work in a submodule, an untracked repository, a conflict and a file
 staged though git ignores it keep it too, whoever asks. With no `decide` so do, in a tree with changes,
 an ignored secret or note (`*.md`) the main checkout does not have as it is there or that could not be
-compared, and a secret file HEAD does not have. All of it is asked before the pane closes and again
+compared, and a secret that is new or changed against HEAD, on disk or in the index alone, tracked or
+not; a deleted one does not. All of it is asked before the pane closes and again
 after the last process left. The refusal names files, never what is in them, and goes to the lead as
 `BLOCKED`; `retire --worktree` writes that tell itself, as whoever ran it, unless that is the lead. The
 answer names up to 20 ignored secrets, notes and pictures that went and are not as in the main checkout;
