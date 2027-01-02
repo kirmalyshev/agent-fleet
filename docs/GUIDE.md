@@ -2829,7 +2829,15 @@ answers, **Rules** stand beside its name. By project, a goal whose lead is gone 
 **Give to another** or **Give to a lead**, the window of the goal's page. The row then names the new
 lead, or says when the coordinator was asked for one.
 
-**In order** lists the goals as the queues take them: the projects you put in order first, then the
+**In order** begins with **Needs you** and a number: what waits for you over all goals, and from work
+with no goal, whatever the filter says. Each line has one button. A question opens there as its card
+in the Inbox, with Undo; a goal that asks to be changed or closed opens with the buttons of its page;
+a wait leads to its pull request or its goal. With nothing it says "Nothing needs you". The goal's own
+row has a line that leads up to it. New goals that wait for your first yes are not counted, as in the
+Inbox's number: a quiet line says how many there are and leads to **By project**, and while there is
+one the page does not say that nothing needs you.
+
+Below, **In order** lists the goals as the queues take them: the projects you put in order first, then the
 order of goals. Under a goal, its tasks under way and blocked are one line that opens, and the list
 holds what nobody has begun, five rows and then **more**; the first says whose next task it is. A pin
 marks what you placed. The arrows move a goal or a task one row; on a computer they show on the row
