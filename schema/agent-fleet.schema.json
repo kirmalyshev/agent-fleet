@@ -18119,6 +18119,28 @@
             }
           ]
         },
+        "Untaken": {
+          "description": "A merge its host said nothing of for [`UNTAKEN`].",
+          "properties": {
+            "asked_s": {
+              "description": "Seconds since the request reached the hub.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "heard_s": {
+              "description": "Seconds since the host's last report; none: it never sent this hub one.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "asked_s"
+          ],
+          "type": "object"
+        },
         "Update": {
           "description": "An `update.requested` and each host's `update.result`.",
           "properties": {
@@ -19880,6 +19902,13 @@
           },
           "default": {},
           "description": "Agent programs outside the fleet on each host, keyed `<host>:<pid>`.",
+          "type": "object"
+        },
+        "untaken": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Untaken"
+          },
+          "description": "The merges asked of a host that says nothing of them (#1388), by request id. Put beside\nthe state by the hub that answers it, as `hub` is.",
           "type": "object"
         },
         "up_in": {
