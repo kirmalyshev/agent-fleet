@@ -61,6 +61,10 @@ struct Due {
 /// The agents whose lead was told they cannot be put right, kept over a restart of the host.
 const TOLD: &str = "starts-told.json";
 
+/// Behind an agent's name in [`TOLD`]: that its start was given up was told too. Who heard before
+/// that it is held has not heard of that. An older host drops such a name, and keeps the agent's.
+const GIVEN_UP: &str = " given up";
+
 impl Host {
     /// Moves and drops records, then looks at each agent up here: its proved session, or a
     /// record where it has none.
@@ -125,8 +129,8 @@ impl Host {
             }
         }
         self.right_given_up(&view.state, &mut cannot);
-        let heard = self.comeback_unreturned(&view.state, &mut cannot).await;
-        self.tell_unrecorded(&view.state, looked, cannot, &heard, &fine)
+        let (heard, given_up) = self.comeback_unreturned(&view.state, &mut cannot).await;
+        self.tell_unrecorded(&view.state, looked, cannot, &heard, &given_up, &fine)
             .await;
     }
 
@@ -234,6 +238,7 @@ impl Host {
         looked: &mut Looked,
         cannot: BTreeMap<String, String>,
         heard: &BTreeMap<String, Vec<String>>,
+        given_up: &BTreeSet<String>,
         fine: &BTreeSet<String>,
     ) {
         let data = &self.cfg.data_dir;
@@ -276,10 +281,17 @@ impl Host {
         // A later loss is told again only after it was seen right (a good record, where that
         // was what it wanted), or once it is neither wanted here nor remembered: an agent that
         // never came up is wanted and not remembered.
-        told.retain(|a| wanted.contains_key(a) || (state.agents.remembers(a) && !fine.contains(a)));
+        told.retain(|a| {
+            let a = a.strip_suffix(GIVEN_UP).unwrap_or(a);
+            wanted.contains_key(a) || (state.agents.remembers(a) && !fine.contains(a))
+        });
+        let mark = |a: &str| match given_up.contains(a) {
+            true => format!("{a}{GIVEN_UP}"),
+            false => a.to_string(),
+        };
         let mut by_lead: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
         for (agent, why) in &wanted {
-            if told.contains(agent) {
+            if told.contains(&mark(agent)) {
                 continue;
             }
             let leads = heard.get(agent).cloned();
@@ -313,7 +325,8 @@ impl Host {
             }
         }
         let named = by_lead.values().flatten().map(|(a, _)| *a);
-        told.extend(named.filter(|a| !unsent.contains(a)).map(str::to_string));
+        let named = named.filter(|a| !unsent.contains(a));
+        told.extend(named.flat_map(|a| [a.to_string(), mark(a)]));
         looked.told.clone_from(&told);
         if told != before
             && let Err(e) = serde_json::to_vec(&told)

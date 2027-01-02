@@ -2626,6 +2626,41 @@ mod tests {
         }
     }
 
+    /// Held, started once the hold ended, and given up at a dialog: the second is news.
+    #[tokio::test]
+    async fn who_heard_of_one_held_hears_once_more_when_its_start_is_given_up() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        under_a_coordinator(&f);
+        root_up(&f);
+        // Every pass is a host just started, which knows only what is on the disk.
+        let told = async || {
+            passes(&f, &mut Default::default(), 1).await;
+            f.told("BLOCKED")
+        };
+        for min in [5, 6, 16] {
+            waits_since(&f, AGENT, true, min);
+            let told = told().await;
+            assert_eq!(told.len(), 1);
+            assert!(
+                told[0].text.contains("starts it within about 6 minutes"),
+                "{told:?}"
+            );
+        }
+        let mut list = on_list(&f);
+        list["agents"][AGENT]["state"] = json!({ "name": "given_up", "why": "a dialog?" });
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+        for _ in 0..3 {
+            let told = told().await;
+            assert_eq!(told.len(), 2, "{told:?}");
+            assert!(told[1].text.contains("a dialog?"), "{told:?}");
+            assert!(!told[1].text.contains("looks again"), "{told:?}");
+        }
+        // An older host reads the same list of names, and finds the agent's own there.
+        let names = std::fs::read(f.host.cfg.data_dir.join("starts-told.json")).unwrap();
+        let names: Vec<String> = serde_json::from_slice(&names).unwrap();
+        assert!(names.iter().any(|n| n == AGENT), "{names:?}");
+    }
+
     #[tokio::test]
     async fn one_that_comes_up_later_still_hears_once_of_one_held() {
         let (f, _repo, _) = listed(|_| {}, json!({})).await;

@@ -4,7 +4,7 @@
 //! never made again. The verdict, the order and the list are the
 //! parent's; nothing here closes a pane that has a program in it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -669,18 +669,20 @@ impl Host {
     /// The agents the return does not bring back, into what this pass tells, and who hears of
     /// each: one that is up, or nobody and it is on the card for the person. So is a coordinator
     /// that is not back though its program is there, whoever is up: it counts as up for the card
-    /// that there is none (#3163), and what it waits for, a dialog say, is a person's.
+    /// that there is none (#3163), and what it waits for, a dialog say, is a person's. Beside that
+    /// the agents whose start was given up.
     pub(in crate::host) async fn comeback_unreturned(
         &self,
         state: &State,
         cannot: &mut BTreeMap<String, String>,
-    ) -> BTreeMap<String, Vec<String>> {
+    ) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
         let mut heard = BTreeMap::new();
+        let mut given_up = BTreeSet::new();
         let on = self.comeback_switch();
         let list = load::<List>(&self.cfg.data_dir, LIST).filter(|_| on);
         let Some(list) = list else {
             self.comeback_withdraw(state, None).await;
-            return heard;
+            return (heard, given_up);
         };
         let root =
             |a: &str| (state.roles.get(a)).is_some_and(|r| r.level == Level::RootCoordinator);
@@ -723,7 +725,12 @@ impl Host {
             let why = match &e.state {
                 _ if !list.said => continue,
                 Return::GivenUp(why) => format!("{why}, in pane {}", e.pane),
-                Return::Held(why) if now - list.at >= held_for => why.clone(),
+                // Nobody hears that it is back, so who hears that it is held must know to wait.
+                Return::Held(why) if now - list.at >= held_for => format!(
+                    "{why}. The host looks again by itself, and starts it within about 6 minutes \
+                     once this is over: do not start it anew or hand its task on before, unless \
+                     you see that this will not end"
+                ),
                 Return::Wanted => match &list.waiting {
                     Some(w) if now - w.since >= TELL_AFTER => format!("waits for {}", w.why),
                     _ => continue,
@@ -738,6 +745,9 @@ impl Host {
                 format!("not brought back after a crash: {why}"),
             );
             heard.extend(hears.map(|h| (agent.clone(), h)));
+            if matches!(e.state, Return::GivenUp(_)) {
+                given_up.insert(agent.clone());
+            }
         }
         let cause = format!("comeback:{}@{}", list.at.timestamp(), self.cfg.host);
         self.comeback_withdraw(state, keep.then_some(&*cause)).await;
@@ -745,7 +755,7 @@ impl Host {
             self.comeback_card(state, cause, list.carded, for_card)
                 .await;
         }
-        heard
+        (heard, given_up)
     }
 
     /// Takes back every open card of this host's returns but `current`: the slow pass leaves
