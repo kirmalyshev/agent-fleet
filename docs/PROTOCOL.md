@@ -277,7 +277,11 @@ coordinator, who is rung for it, and is in the Inbox only while no coordinator i
 
 **Until it is taken** (#1350). An answered card leaves the Inbox when the Undo time is over and an
 agent has acked the answer; until then it is one folded line with what was chosen and who has it
-(`holder` on the `/board` item). An answer nobody takes for 3 minutes is handed on by the hub: a
+(`holder` on the `/board` item). 10 minutes past the later of that ack and the end of the Undo time
+(`hold.until`, or `at` + 5 s), by the hub's clock, such a card with nothing pending is long over
+(#3114): `/board` sends it no more, but for the card about the worktrees from before the fleet
+answered in the operator's own words; the state keeps it. An item's `answer` there has no `ask`
+(the item's own says it). An answer nobody takes for 3 minutes is handed on by the hub: a
 `msg.sent` from `human:board`, the same kind and `ref`, to the next agent up that is up (the
 asker's leads, nearest first, then the coordinator), its text saying it is the operator's answer
 relayed from the asker, who did not take it. Each gets it once, 3 minutes apart; the hub decides

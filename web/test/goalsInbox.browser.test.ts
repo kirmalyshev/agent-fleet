@@ -184,6 +184,56 @@ test('Cancel after Change shows the answer given in a lead’s place again', () 
     assert.equal(await tab.getByRole('button', {name: 'Answer it yourself'}).count(), 0);
   }));
 
+test('a question the hub lists no more is not offered again after an Undo that came too late (#3114)', () =>
+  at(goal, COMPUTER, async tab => {
+    const ask = {by: agent('checkout-lead'), question: 'Keep the old address form?'};
+    const between = {...goalPage(), between: [{...ask, id: 'b1', to: agent('shop-lead'), since: new Date().toISOString()}]};
+    page = between;
+    board = {...board, inbox: []};
+    const until = () => new Date(Date.now() + 60_000).toISOString();
+    await tab.route('**/board/answer', route => route.fulfill({json: {held: 'h1', until: until()}}));
+    await tab.route('**/board/undo', route => route.fulfill({status: 409, json: {error: 'Already sent.', answer: 'Until spring'}}));
+    await tab.getByText('What the agents wrote to each other', {exact: false}).click();
+    await tab.getByRole('button', {name: 'Answer it yourself'}).click();
+    const form = tab.locator('.astryx-card').filter({hasText: 'Goes to checkout-lead'}).last();
+    await form.getByRole('textbox', {name: 'Your answer'}).fill('Until spring');
+    await form.getByRole('button', {name: 'Send', exact: true}).click();
+    board = {...board, inbox: [{id: 'b1', ask: ask as never, pending: {answer: 'Until spring', approve: false, held: 'h1', until: until()}}]};
+    await tab.clock.runFor(4000);
+    await tab.getByRole('button', {name: 'Undo'}).click();
+    board = {...board, inbox: [{id: 'b1', ask: ask as never, answer: {answer: 'Until spring'}}]};
+    await tab.clock.runFor(4000);
+    await tab.getByText('Undo came too late', {exact: false}).first().waitFor();
+    // Long over: neither the goal nor the board lists it.
+    board = {...board, inbox: []};
+    page = {...between, between: []};
+    await tab.clock.runFor(11_000);
+    await tab.getByRole('heading', {name: /Questions between the leads/}).waitFor({state: 'detached'});
+    assert.equal(await tab.getByRole('button', {name: 'Answer it yourself'}).count(), 0);
+  }, /status of 409/));
+
+test('a change emptied on a goal’s page keeps its field while the person is in it, though the hub lists the card no more (#3114)', () =>
+  at(goal, COMPUTER, async tab => {
+    const ask = {by: agent('checkout-lead'), question: 'Keep the old address form?'};
+    page = {...goalPage(), between: [{...ask, id: 'b1', to: agent('shop-lead'), since: new Date().toISOString()}]};
+    board = {...board, inbox: [{id: 'b1', ask: ask as never, answer: {answer: 'Until spring'}}]};
+    await tab.clock.runFor(11_000);
+    await tab.getByText('What the agents wrote to each other', {exact: false}).click();
+    await tab.locator('[data-card="b1"]').getByRole('button', {name: 'Change', exact: true}).click();
+    const field = tab.locator('.astryx-card').filter({hasText: 'Goes to checkout-lead'}).last().getByRole('textbox', {name: 'Your answer'});
+    await field.fill('Until summer');
+    board = {...board, inbox: []};
+    page = {...page, between: []};
+    await tab.clock.runFor(11_000);
+    await field.fill('');
+    await tab.clock.runFor(11_000);
+    await field.pressSequentially('anew');
+    assert.equal(await field.inputValue(), 'anew');
+    await field.fill('');
+    await field.blur();
+    await field.waitFor({state: 'detached'});
+  }));
+
 const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
   test(`decisions that cannot be read are said on the goal’s page, on ${name}`, () =>

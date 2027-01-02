@@ -2351,9 +2351,8 @@ fn order_to_decide(by: &str, question: &str, answer: &str, asker: Option<&str>) 
     )
 }
 
-/// How long a held answer waits for an Undo before the hub sends it (#1269). The page keeps an
-/// answered card at least this long, so there is one clock (#1350).
-const HOLD: chrono::Duration = chrono::Duration::seconds(5);
+/// How long a held answer waits for an Undo before the hub sends it (#1269).
+const HOLD: chrono::Duration = crate::state::UNDO_TIME;
 
 /// How long the one who has an answer may leave it unread before it goes one higher (#1350).
 const HAND_ON: chrono::Duration = chrono::Duration::minutes(3);
@@ -3505,10 +3504,15 @@ struct Board {
     due: Option<Instant>,
 }
 
-/// The board as it is now. With `every`, a body built less than that ago stands for now, so kept
-/// requests build no more often.
-fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Board, Reject> {
-    let now = chrono::Utc::now();
+/// The board as it is at `now`. With `every`, a body built less than that ago stands for now, so
+/// kept requests build no more often.
+fn current_board(
+    hub: &Shared,
+    all: bool,
+    every: Option<Duration>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Board, Reject> {
+    // Time alone changes a board (a finding, a card that is long over): each minute builds anew.
     let minute = now.timestamp() as u64 / 60;
     let (scan_dirs, rest_files) = {
         let hub = hub.lock().unwrap();
@@ -3604,7 +3608,7 @@ async fn get_board(
     let until = tokio::time::Instant::now() + asked.unwrap_or_default();
     let (etag, body) = loop {
         let every = kept.is_some().then_some(wait::BUILD_EVERY);
-        let board = match current_board(&hub, all, every) {
+        let board = match current_board(&hub, all, every, chrono::Utc::now()) {
             Ok(board) => board,
             Err(r) => return reject(r),
         };
@@ -3822,7 +3826,9 @@ fn board_json(
         .iter()
         .filter_map(|(id, a)| Some((id, crate::state::worktree_of(s, a)?.0)))
         .collect();
-    let inbox = hub.inbox_shown(s.inbox());
+    let mut inbox = s.inbox();
+    inbox.retain(|i| !i.is_long_over(now));
+    let inbox = hub.inbox_shown(inbox);
     let mut projected = s.board_projection(now, all_tasks);
     // The newest event's id is another with every event, and the page never reads it.
     projected.last = None;
@@ -9849,6 +9855,52 @@ console.log("ok");
         let id = h.submit(&serde_json::to_value(ask).unwrap()).unwrap().id;
         h.answer(&id, "b", false, None).unwrap();
         id
+    }
+
+    /// #3114: an answered card that is long over leaves `/board`. Time alone does it: no event,
+    /// and the next build, a kept request's too, has another body and another `ETag`.
+    #[test]
+    fn a_long_over_card_leaves_the_board_with_time_alone() {
+        let mut h = hub();
+        let id = answered_under_a_lead(&mut h);
+        let answered = h.state.asks[&id].answered().unwrap();
+        let ack = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: None,
+                ack: false,
+                session: None,
+                taken: false,
+            }),
+        )
+        .re(answered.msg.clone());
+        h.submit(&serde_json::to_value(ack).unwrap()).unwrap();
+        assert!(h.state.asks[&id].answered().unwrap().acked.is_some());
+        let events = h.events;
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let board = |later: i64| {
+            let now = chrono::Utc::now() + chrono::Duration::minutes(later);
+            let built = current_board(&shared, false, None, now).ok().unwrap();
+            let body: Value = serde_json::from_slice(&built.body).unwrap();
+            (built.etag, body["inbox"].clone())
+        };
+        let (etag, inbox) = board(0);
+        assert_eq!(inbox[0]["id"], id.as_str());
+        // The question is there once, on the item.
+        assert!(inbox[0]["ask"]["question"].is_string());
+        assert_eq!(inbox[0]["answer"]["answer"], "b");
+        assert!(inbox[0]["answer"].get("ask").is_none());
+        let (later, inbox) = board(11);
+        assert_eq!(inbox, json!([]));
+        assert_ne!(later, etag);
+        assert_eq!(shared.lock().unwrap().events, events);
     }
 
     /// Its host's word on `id`: up in `state`, or with `None` gone.

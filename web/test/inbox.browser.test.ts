@@ -466,6 +466,13 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await polled(page);
       assert.equal(await words(page), 'yearly, but say the monthly price too');
       await card(page, 'first').getByRole('textbox').fill('');
+      // With the caret still in it the card stays, over a board read too.
+      await polled(page);
+      assert.equal(await words(page), '');
+      await card(page, 'first').getByRole('textbox').pressSequentially('anew');
+      assert.equal(await words(page), 'anew');
+      await card(page, 'first').getByRole('textbox').fill('');
+      await card(page, 'first').getByRole('textbox').blur();
       await card(page, 'first').waitFor({state: 'detached'});
     }));
 
@@ -487,6 +494,25 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await typeThenDrop(page, hub);
       await settle(page);
       await card(page, 'first').getByRole('button', {name: 'Send my words'}).click();
+      await card(page, 'first').waitFor({state: 'detached'});
+    }));
+
+  test('#3114: a first answer that did not reach the hub keeps its card though the board lists it no longer', () =>
+    open(async (page, hub) => {
+      await page.route('**/board/answer', route => route.abort());
+      await settle(page);
+      await card(page, 'first').getByRole('button', {name: /Monthly first/}).click();
+      await card(page, 'first').getByText('Not saved: The hub is unreachable.').waitFor();
+      // Answered elsewhere, and long over before this page's next read.
+      hub.change(items => items.filter(item => item.id !== 'first'));
+      await polled(page);
+      await card(page, 'first').getByText('Your choice is kept:').waitFor();
+      // The two open ones.
+      await page.waitForFunction(() => document.title.startsWith('(2) '));
+      await page.reload();
+      await card(page, 'first').getByText('Not saved: The hub is unreachable.').waitFor();
+      await polled(page);
+      await card(page, 'first').getByRole('button', {name: 'Discard'}).click();
       await card(page, 'first').waitFor({state: 'detached'});
     }));
 

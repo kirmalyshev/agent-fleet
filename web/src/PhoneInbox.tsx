@@ -124,7 +124,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
   const heading = (item: Item) => headingFor(item, board).heading;
   const {now, later, gone} = inboxOrder(live);
   const isEmpty = !!board.given && !live.length && !sent.length && !onGoals.count;
-  const open = (items: Item[]) => items.filter(i => !folded(i, mine[i.id]));
+  const open = (items: Item[]) => items.filter(i => !i.isKept && !folded(i, mine[i.id]));
   const waiting = open(live).length;
   const rows = (items: Item[]) =>
     items.map(item => (

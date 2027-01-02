@@ -414,7 +414,7 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, topped}: {
   const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id));
   for (const {id, holds} of isMobile ? goal.asks : []) {
     const item = board.inbox?.find(i => i.id === id);
-    if (!item || item.answer || id === topped?.ask) continue;
+    if (!item || item.answer || item.isKept || id === topped?.ask) continue;
     rows.push(
       <ListItem
         key={id}

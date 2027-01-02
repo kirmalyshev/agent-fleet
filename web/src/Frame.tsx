@@ -358,7 +358,7 @@ export function Frame({
   useTaskTruth(live.data, live.askedAt);
   let count = live.data ? inboxCount(live.data) : undefined;
   // A question with an answer on its way no longer waits for the person.
-  const open = (live.data?.inbox ?? []).filter(i => !i.answer);
+  const open = (live.data?.inbox ?? []).filter(i => !i.answer && !i.isKept);
   if (count !== undefined) count -= open.filter(i => folded(i, mine[i.id])).length;
   const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
   const {filter, cards} = useKept();
