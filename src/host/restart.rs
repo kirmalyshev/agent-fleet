@@ -2052,6 +2052,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_heavy_section_with_no_load_ceiling_holds_no_return() {
+        let busy = || crate::heavy::Measure {
+            load_per_core: 1.0,
+            ..roomy()
+        };
+        let full = || crate::heavy::Measure {
+            memory_free: Some(1 << 20),
+            ..roomy()
+        };
+        let set = |f: &Fx, heavy: &str| {
+            let file = f.host.cfg.config_dir.as_ref().unwrap().join("fleet.toml");
+            let text = format!("[comeback]\nstart = true\n[heavy]\n{heavy}\n");
+            std::fs::write(file, text).unwrap();
+        };
+        let waits = |f: &Fx| on_list(f)["waiting"]["why"].to_string();
+
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        set(&f, "min_battery_percent = 5");
+        f.host.comeback_step(full, chrono::Utc::now()).await;
+        assert!(waits(&f).contains("memory"), "{}", waits(&f));
+        assert!(f.fake.lock().unwrap().starts.is_empty());
+        f.host.comeback_step(busy, chrono::Utc::now()).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1, "{}", waits(&f));
+
+        // A ceiling that is set holds it as before.
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        set(&f, "max_load_per_core = 0.5");
+        f.host.comeback_step(busy, chrono::Utc::now()).await;
+        assert!(waits(&f).contains("load"), "{}", waits(&f));
+        assert!(f.fake.lock().unwrap().starts.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_coordinator_is_not_started_beside_another_or_at_once_with_the_hub_away() {
         let coordinator = |f: &Fx| {
             let read = crate::starts::read(&f.host.cfg.data_dir, AGENT);

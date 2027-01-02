@@ -118,13 +118,19 @@ impl Host {
     fn heavy_rule(&self) -> crate::heavy::Rule {
         let dir = self.cfg.config_dir.as_deref();
         let set = dir.and_then(|d| crate::fleet_config::heavy_config(d).ok().flatten());
-        set.unwrap_or(crate::heavy::Rule {
+        let mut rule = set.unwrap_or(crate::heavy::Rule {
             update_last: false,
             max_load_per_core: f64::INFINITY,
             min_memory_free: crate::state::Limits::default().min_memory_free,
             // A return never waits for the battery.
             min_battery: 0,
-        })
+        });
+        // 0 lets the queue's jobs run one at a time. The return starts one at a time anyway, and
+        // no load is under 0.
+        if rule.max_load_per_core == 0.0 {
+            rule.max_load_per_core = f64::INFINITY;
+        }
+        rule
     }
 
     /// Why the coordinator `agent` is not to be started beside another: a root coordinator
