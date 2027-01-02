@@ -3623,6 +3623,23 @@ proposed the new ones, and it writes that with `agent-fleet goal answer <goal> -
 "<your words>"`. It takes its own proposal back with `goal return <goal>`. Accepting new words, and
 answering what a lead proposed, are still your press.
 
+You can also dictate new words in the coordinator's pane and have it propose and accept them on that
+line. The new words stand in it as whole sentences, each from the start of a line or after the end of
+a sentence (not after a colon), and the line is newer than the goal's current words and than your
+last no to new words. After you press **Ask me first**, only words you write later let the
+coordinator skip the questions.
+
+A few things about what counts as your words:
+
+- A pressed option is the asker's wording. It proves nothing; a note typed behind it does.
+- A short text pasted into the coordinator's pane looks like a line you typed: Claude Code marks only
+  a paste of four lines or more, or of more than 800 characters. So a sentence that an agent wrote in
+  the last 14 days, before you ever said it, does not count from the pane. Say it on the board then.
+  **Any other short text pasted from elsewhere passes as yours.**
+- The fleet notes what it types itself, and that never counts. If the note could not be written (a
+  full disk) it counts for nothing until it is; if the program ended first, the line passes as yours.
+- A line you typed in the coordinator's pane in an earlier turn cannot be quoted yet. Say it again.
+
 ### The order of projects
 
 Projects have an order too; the coordinator writes it with `agent-fleet priority before <project>

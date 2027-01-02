@@ -130,6 +130,7 @@ pub(super) fn event(by: &str, minutes: i64, body: Known, task: Option<&str>) -> 
 
 pub(super) fn ask(question: &str, options: &[&str]) -> AskRaised {
     AskRaised {
+        goal_yes: None,
         addressee: None,
         passes: vec![],
         merge_yes: None,
@@ -1799,6 +1800,7 @@ async fn a_card_that_was_sent_back_says_so() {
         "prices-lead",
         1,
         Known::AskAnswered(AskAnswered {
+            said: None,
             answer: "Decide this yourself".into(),
             approve: false,
             approves: None,

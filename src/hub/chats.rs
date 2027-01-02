@@ -193,6 +193,7 @@ fn again(ask: &Ask, owner: &str, now: DateTime<Utc>) -> event::Envelope<Known> {
         None => AGAIN.into(),
     };
     let body = Known::AskRaised(event::AskRaised {
+        goal_yes: None,
         question: ask.question.clone(),
         options: ask.options.clone(),
         recommendation: ask.recommendation.clone(),

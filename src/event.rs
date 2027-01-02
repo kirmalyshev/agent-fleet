@@ -671,6 +671,10 @@ pub struct ProjectOrdered {
     pub project: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
+    /// The person's words the coordinator quoted (#3306). Read now, written once every host
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// What a link is to its goal or task: where it came from, or anything else that belongs to it.
@@ -740,6 +744,10 @@ pub struct ProposalAccepted {
     pub goal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// The person's words the coordinator quoted (#3306). Read now, written once every host
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -848,6 +856,10 @@ pub struct GoalChangeRefused {
 pub struct GoalAccepted {
     pub goal: String,
     pub version: u32,
+    /// The person's words the coordinator quoted (#3306). Read now, written once every host
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// Who answers for the goal from now on.
@@ -1094,6 +1106,10 @@ pub struct GoalPaused {
 #[serde(deny_unknown_fields)]
 pub struct GoalResumed {
     pub goal: String,
+    /// The person's words the coordinator quoted (#3306). Read now, written once every host
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// `goal.no_questions`: the person's "Start without questions" at a Start new text. A goal
@@ -1112,6 +1128,10 @@ pub struct GoalOrdered {
     pub goal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
+    /// The person's words the coordinator quoted (#3306). Read now, written once every host
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// `task.ordered`: the same for the envelope's task, among the tasks of its goal.
@@ -1223,7 +1243,12 @@ pub struct DecisionNoted {
 /// The person strikes out the note `re` names. It is not deleted.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DecisionStruck {}
+pub struct DecisionStruck {
+    /// The person's words the coordinator quoted (#3306). Read now, written once every host
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
+}
 
 /// The person takes back the strike `re` names.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2675,7 +2700,11 @@ pub struct AskRaised {
     /// `State::refuses_builds` says which the hub takes. Read now, written once every host
     /// reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub builds: Option<Builds>,
+    pub builds: Option<Box<Builds>>,
+    /// The one option that is a yes to a goal or to new words of it, and to which (#3306).
+    /// Built like `merge_yes`. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_yes: Option<Box<GoalYes>>,
 }
 
 /// Work the operator is asked for: `option`, alone or with a note behind it, agrees to each of
@@ -2697,6 +2726,18 @@ pub struct MergeYes {
     /// The text of one of the card's options.
     pub option: String,
     pub merges: Vec<MergeAsked>,
+}
+
+/// What a yes on a card accepts (#3306).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalYes {
+    /// The text of one of the card's options.
+    pub option: String,
+    pub goal: String,
+    /// The `goal.change_proposed` whose words it takes; none: the proposed goal itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<String>,
 }
 
 /// One merge the operator is asked for.
@@ -2738,6 +2779,10 @@ pub struct AskAnswered {
     /// One sentence: why that rule (#2823). Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The person's words the coordinator quoted (#3306). Read now, written once every host
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so
@@ -5353,6 +5398,7 @@ mod tests {
             human.clone(),
             "p",
             Known::AskAnswered(AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,
@@ -5657,5 +5703,24 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    /// #3306: what an older program wrote of these events still reads, and a new field left out
+    /// is not written.
+    #[test]
+    fn events_from_before_said_and_goal_yes_read_and_are_written_as_they_were() {
+        fn old<T: serde::de::DeserializeOwned + serde::Serialize>(data: serde_json::Value) {
+            let read: T = serde_json::from_value(data.clone()).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), data);
+        }
+        let goal = serde_json::json!({"goal": "goal:a"});
+        old::<AskAnswered>(serde_json::json!({"answer": "yes", "msg": "m"}));
+        old::<GoalAccepted>(serde_json::json!({"goal": "goal:a", "version": 1}));
+        old::<GoalResumed>(goal.clone());
+        old::<GoalOrdered>(goal);
+        old::<ProjectOrdered>(serde_json::json!({"project": "p"}));
+        old::<ProposalAccepted>(serde_json::json!({"proposal": "x"}));
+        old::<DecisionStruck>(serde_json::json!({}));
+        old::<AskRaised>(serde_json::json!({"question": "?"}));
     }
 }

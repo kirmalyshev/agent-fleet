@@ -215,12 +215,29 @@ fn confirmed_by(state: &State, goal: &str, agent: &str, version: u32) -> bool {
     })
 }
 
-/// The proposal to close that `goal return` answers.
-fn returns(state: &State, goal: &str) -> Result<String> {
-    match open_goal(state, goal)?.phase() {
-        GoalPhase::Closing(c) => Ok(c.id.clone()),
+/// The proposal to close that `goal return` of `me` answers.
+fn returns(state: &State, goal: &str, me: &Actor) -> Result<String> {
+    let g = open_goal(state, goal)?;
+    let agent = me.kind == ActorKind::Agent;
+    match (g.phase(), g.asked()) {
+        (GoalPhase::Closing(c), _) if agent && c.by != me.id => bail!(
+            "the close of {goal} is {}'s proposal: only they take it back, or the person answers \
+             it on the board",
+            c.by
+        ),
+        (GoalPhase::Closing(c), _) => Ok(c.id.clone()),
+        (_, Asked::Waiting(p)) => bail!(
+            "new words of {goal} wait, written by {}, not by you: only they take them back, or \
+             the person answers them",
+            p.by
+        ),
         _ => bail!("{goal} does not ask to be closed"),
     }
+}
+
+/// The lead to tell of a goal, if that is not the writer.
+fn lead_to_tell<'a>(g: &'a crate::state::Goal, me: &str) -> Option<&'a str> {
+    g.answers().lead().filter(|lead| *lead != me)
 }
 
 /// The project of a new goal where `--project` was not typed: of `me`'s own open work, else
@@ -499,7 +516,11 @@ fn stage_command(state: &State, cmd: &GoalCmd) -> Result<Option<(String, Known, 
         }
         GoalCmd::Resume { goal } => {
             let goal = goal_id(goal);
-            (goal.clone(), Known::GoalResumed(GoalResumed { goal }), None)
+            (
+                goal.clone(),
+                Known::GoalResumed(GoalResumed { said: None, goal }),
+                None,
+            )
         }
         GoalCmd::Skip { goal, said } => {
             let goal = goal_id(goal);
@@ -651,6 +672,7 @@ async fn refuse_words(
         goal: goal.into(),
         words: said,
     });
+    let tells = lead_to_tell(g, &me.id).map(str::to_string);
     let mut e = Envelope::new(me, g.project.clone(), body);
     e.re = Some(p.id.clone());
     if let Some(why) = too_long(&e.body) {
@@ -658,7 +680,7 @@ async fn refuse_words(
     }
     client.write_exclusive(&e).await?;
     println!("goal.change_refused {goal}");
-    if let Some(lead) = g.answers().lead() {
+    if let Some(lead) = tells {
         println!("tell its lead: {lead}");
     }
     Ok(())
@@ -763,6 +785,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     }
     if let GoalCmd::Before { goal, before } = cmd {
         let body = Known::GoalOrdered(GoalOrdered {
+            said: None,
             goal: goal_id(goal),
             before: before.as_deref().map(goal_id),
         });
@@ -989,7 +1012,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     match cmd {
         GoalCmd::Add { re, .. } => e.re = re.clone(),
         GoalCmd::Waited { wait } => e.re = Some(wait.clone()),
-        GoalCmd::Return { .. } => e.re = Some(returns(&state, &goal)?),
+        GoalCmd::Return { .. } => e.re = Some(returns(&state, &goal, &e.actor)?),
         _ => {}
     }
     if let Some(why) = too_long(&e.body) {
@@ -1216,11 +1239,46 @@ mod tests {
             id: lead.into(),
         };
         let mut e = Envelope::new(actor, "p", back);
-        e.re = Some(returns(&s, "goal:a").unwrap());
+        // #3328: another agent, the coordinator too, is told whose proposal it is.
+        let root = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/coordinator".into(),
+        };
+        let why = returns(&s, "goal:a", &root).unwrap_err().to_string();
+        assert!(why.contains(&format!("is {lead}'s proposal")), "{why}");
+        // A lead is not told to tell itself.
+        assert_eq!(lead_to_tell(&s.goals["goal:a"], lead), None);
+        assert_eq!(lead_to_tell(&s.goals["goal:a"], &root.id), Some(lead));
+        e.re = Some(returns(&s, "goal:a", &e.actor).unwrap());
         taken(&s, &e, "goal:a").unwrap();
+        let by_lead = e.actor.clone();
         s.apply(&e.into_event());
         assert_eq!(*s.goals["goal:a"].phase(), GoalPhase::Open);
-        assert!(returns(&s, "goal:a").is_err());
+        assert!(returns(&s, "goal:a", &by_lead).is_err());
+        // Another's new words wait: that is what is said, not that nothing asks to be closed.
+        // The person's yes makes the words theirs, so a change of them waits for one.
+        let yes = Known::GoalAccepted(crate::event::GoalAccepted {
+            said: None,
+            goal: "goal:a".into(),
+            version: 1,
+        });
+        let person = Actor {
+            kind: ActorKind::Human,
+            id: crate::event::BOARD_ACTOR.into(),
+        };
+        let yes = Envelope::new(person, "p", yes);
+        s.apply(&yes.into_event());
+        let words = Known::GoalChangeProposed(GoalChangeProposed {
+            goal: "goal:a".into(),
+            on: 1,
+            text: Some("u".into()),
+            known: None,
+            again: None,
+            why: "it moved".into(),
+        });
+        says(&mut s, lead, words, None);
+        let why = returns(&s, "goal:a", &root).unwrap_err().to_string();
+        assert!(why.contains(&format!("written by {lead}")), "{why}");
     }
 
     #[test]

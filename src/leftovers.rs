@@ -923,6 +923,7 @@ async fn raise(host: Arc<Host>, paths: Vec<String>) {
         Err(err) => return eprintln!("agent-fleet host: replica: {err}"),
     };
     let card = host.presence(Known::AskRaised(AskRaised {
+        goal_yes: None,
         question: question(&view.state, name, &paths, &walked),
         options: options(paths.len()),
         recommendation: None,
@@ -2202,6 +2203,7 @@ pub(crate) mod tests {
         let mut s = State::default();
         let raised = |id: &str, mins, host: &str| {
             let body = Known::AskRaised(AskRaised {
+                goal_yes: None,
                 question: text.clone(),
                 cause: Some(cause(host)),
                 options: options(2),
@@ -2244,6 +2246,7 @@ pub(crate) mod tests {
         assert_eq!((got.open, got.pending), (false, true));
 
         let answered = Known::AskAnswered(AskAnswered {
+            said: None,
             rule: None,
             why: None,
             answer: "keep all".into(),

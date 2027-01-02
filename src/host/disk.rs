@@ -1903,6 +1903,7 @@ impl Host {
                         let card = card(reason, &seen, host);
                         is_asked = self
                             .publish(self.presence(Known::AskRaised(crate::event::AskRaised {
+                                goal_yes: None,
                                 addressee: None,
                                 passes: vec![],
                                 merge_yes: None,

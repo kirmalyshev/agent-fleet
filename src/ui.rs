@@ -1902,6 +1902,7 @@ mod tests {
         let asker = "agent:h/s/w";
         let raised = |question: &str| {
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 question: question.into(),
                 options: vec!["keep".into(), "remove\u{202e}".into()],
                 recommendation: Some("keep".into()),
@@ -1950,6 +1951,7 @@ mod tests {
         assert!(!text.chars().any(raw) && !json.to_string().chars().any(raw));
 
         let answer = Known::AskAnswered(AskAnswered {
+            said: None,
             rule: None,
             why: None,
             avoidable: None,

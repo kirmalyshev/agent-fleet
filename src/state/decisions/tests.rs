@@ -117,6 +117,7 @@ impl Log {
 
 fn raised() -> Known {
     Known::AskRaised(AskRaised {
+        goal_yes: None,
         question: "ship?".into(),
         options: vec![],
         recommendation: None,
@@ -137,6 +138,7 @@ fn raised() -> Known {
 
 fn answer_of(answer: &str) -> Known {
     Known::AskAnswered(AskAnswered {
+        said: None,
         rule: None,
         why: None,
         answer: answer.into(),
@@ -188,7 +190,7 @@ fn correcting(words: &str, corrects: &str) -> Known {
 }
 
 fn struck() -> Known {
-    Known::DecisionStruck(DecisionStruck {})
+    Known::DecisionStruck(DecisionStruck { said: None })
 }
 
 fn restored() -> Known {

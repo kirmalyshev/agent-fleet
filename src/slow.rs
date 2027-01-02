@@ -1405,6 +1405,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                 ..
             } => {
                 host.publish(host.presence(Known::AskRaised(crate::event::AskRaised {
+                    goal_yes: None,
                     addressee: None,
                     passes: vec![],
                     merge_yes: None,
@@ -2320,6 +2321,7 @@ mod tests {
             mins,
             "r",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -3176,6 +3178,7 @@ mod tests {
             30,
             "s",
             Known::AskAnswered(AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,
@@ -3338,6 +3341,7 @@ mod tests {
             mins,
             "s",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -4104,6 +4108,7 @@ mod tests {
             actor(),
             "s",
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -4221,6 +4226,7 @@ mod tests {
             20,
             "s",
             Known::AskAnswered(AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,

@@ -961,39 +961,39 @@ impl State {
                     })
                 })
         };
-        let has_command = |ask: &Ask| {
-            let lines = ask.context.iter().flat_map(|c| c.lines());
-            lines.into_iter().any(|l| parse_command_line(l).is_some())
-        };
-        let rule = card.rule.as_deref().map(str::trim).unwrap_or_default();
-        let allowed = crate::decide::chat_may_close;
-        // A question passed on needs no rule; one it does name is read as the card's is.
-        let bad_rule = |ask: &Ask| {
-            let rule = ask.rule.as_deref().map(str::trim).unwrap_or_default();
-            !rule.is_empty() && !allowed(rule)
-        };
-        let of_a_pr = |ask: &Ask| {
-            let reference = ask.reference.as_deref();
-            reference.is_some_and(|r| self.prs.contains_key(&r.to_ascii_lowercase()))
-        };
         if answer.is_none_or(|a| a.trim().is_empty()) {
             Some("a chat closes a question only with the person's words")
         } else if !of_task(card) && !passed.iter().any(|a| of_task(a)) {
             Some("it is not a question of a task this chat handed in")
         } else if self.answerer(card).is_some() {
             Some("it waits on an agent, not on the person")
-        } else if card.by.starts_with("host:") || card.cause.is_some() {
-            Some("it comes from a host")
-        } else if has_command(card) || passed.iter().any(|a| has_command(a)) {
-            Some("it has a command to run")
-        } else if !card.note_options.is_empty() {
-            Some("it has a choice that needs a note on the board")
-        } else if of_a_pr(card) || passed.iter().any(|a| of_a_pr(a)) {
-            Some("it is about a pull request")
-        } else if !allowed(rule) || passed.iter().any(|a| bad_rule(a)) {
-            Some("its rule is not one a chat may answer under")
         } else {
-            None
+            crate::decide::words_refuse(&self.wordable(card, &passed))
+        }
+    }
+
+    /// What of `card` and of the questions passed on to it words are judged by.
+    fn wordable<'a>(&self, card: &'a Ask, passed: &[&'a Ask]) -> crate::decide::Wordable<'a> {
+        let has_command = |ask: &Ask| {
+            let lines = ask.context.iter().flat_map(|c| c.lines());
+            lines.into_iter().any(|l| parse_command_line(l).is_some())
+        };
+        // A question passed on needs no rule; one it does name is read as the card's is.
+        let rule = |ask: &'a Ask| ask.rule.as_deref().map(str::trim).unwrap_or_default();
+        let of_a_pr = |ask: &Ask| {
+            let reference = ask.reference.as_deref();
+            reference.is_some_and(|r| self.prs.contains_key(&r.to_ascii_lowercase()))
+        };
+        let all = || std::iter::once(card).chain(passed.iter().copied());
+        crate::decide::Wordable {
+            rule: rule(card),
+            passed: passed.iter().map(|a| rule(a)).collect(),
+            from_host: card.by.starts_with("host:") || card.cause.is_some(),
+            command: all().any(has_command),
+            note_choice: !card.note_options.is_empty(),
+            of_pr: all().any(of_a_pr),
+            merges: all().any(|a| a.merge_yes.is_some()),
+            builds: all().any(|a| a.builds.is_some()),
         }
     }
 
@@ -1679,7 +1679,7 @@ impl State {
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
                         merge_yes: d.merge_yes.clone(),
-                        builds: d.builds.clone(),
+                        builds: d.builds.as_deref().cloned(),
                         reminder: Reminder::default(),
                         since: ts,
                     }),
@@ -1851,6 +1851,7 @@ mod tests {
 
     fn raised(question: &str) -> AskRaised {
         AskRaised {
+            goal_yes: None,
             addressee: None,
             passes: vec![],
             merge_yes: None,
@@ -1888,6 +1889,7 @@ mod tests {
         let mut answer = ev(
             ActorKind::Agent,
             Known::AskAnswered(AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,
@@ -2150,6 +2152,7 @@ mod tests {
             let mut answer = ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     avoidable: None,
@@ -2461,6 +2464,7 @@ mod tests {
             let mut e = by(
                 who,
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     avoidable: None,
@@ -3004,6 +3008,7 @@ mod tests {
         let bid = b.id.clone();
         s.apply(&b.into_event());
         let ask = agent_ev(Known::AskRaised(AskRaised {
+            goal_yes: None,
             addressee: None,
             passes: vec![],
             merge_yes: None,
@@ -3148,6 +3153,7 @@ mod tests {
         let mut e = ev(
             ActorKind::Agent,
             Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: None,
                 passes: vec![],
                 merge_yes: None,
@@ -3294,6 +3300,7 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,
@@ -3361,6 +3368,7 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                said: None,
                 rule: None,
                 why: None,
                 avoidable: None,
@@ -3395,6 +3403,7 @@ mod tests {
             ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     avoidable: None,
@@ -3590,6 +3599,7 @@ mod tests {
             until,
         };
         let answered = |answer: &str| AskAnswered {
+            said: None,
             rule: None,
             why: None,
             avoidable: None,
@@ -3781,6 +3791,7 @@ mod tests {
             &ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     avoidable: None,
@@ -3862,6 +3873,7 @@ mod tests {
         let sent = |answer: &str, avoidable: bool| {
             human(
                 Known::AskAnswered(AskAnswered {
+                    said: None,
                     rule: None,
                     why: None,
                     answer: answer.into(),

@@ -1121,6 +1121,7 @@ where
                 return Ok(());
             }
             let body = Known::AskRaised(AskRaised {
+                goal_yes: None,
                 question: crate::state::retire_question(&agent, state.standing_lead(&agent)),
                 options: vec![crate::state::YES.into(), "no".into()],
                 context: Some(why.clone()),
@@ -1160,6 +1161,7 @@ where
                 bail!("a person answers on the board");
             }
             let body = Known::AskAnswered(AskAnswered {
+                said: None,
                 rule,
                 why,
                 avoidable: None,
@@ -1414,6 +1416,7 @@ where
                 }
             };
             let body = Known::AskRaised(AskRaised {
+                goal_yes: None,
                 addressee: addressee.clone(),
                 passes: passes.clone(),
                 merge_yes: mark.clone(),

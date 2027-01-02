@@ -131,6 +131,7 @@ fn card(f: &Facts) -> AskRaised {
         says += ". If it was ended on purpose, nothing need be done";
     }
     AskRaised {
+        goal_yes: None,
         question,
         options: Vec::new(),
         recommendation: Some(says + "."),

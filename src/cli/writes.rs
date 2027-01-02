@@ -373,6 +373,7 @@ fn project_placed(
     repos: &[String],
 ) -> Result<ProjectOrdered> {
     let body = ProjectOrdered {
+        said: None,
         project: project.into(),
         before: before.map(Into::into),
     };
@@ -643,6 +644,7 @@ fn accepted(
         None => None,
     };
     let body = ProposalAccepted {
+        said: None,
         proposal: name.into(),
         goal,
         task,

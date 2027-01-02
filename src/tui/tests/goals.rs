@@ -36,6 +36,7 @@ impl Log {
         };
         self.say("coordinator", minutes, Known::GoalCreated(created), None);
         let yes = GoalAccepted {
+            said: None,
             goal: goal.clone(),
             version: 1,
         };

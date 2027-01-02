@@ -244,6 +244,7 @@ pub(crate) fn card(about: &About, host: &str, trees: &[Tree]) -> AskRaised {
         context += &format!("\n- {}{project}: {}", name(&t.path), t.path);
     }
     AskRaised {
+        goal_yes: None,
         question,
         options: old_trees::options(trees.len()).to_vec(),
         recommendation: None,
@@ -1732,6 +1733,7 @@ mod tests {
                 let mut ask = Envelope::new(by(ActorKind::Host, "host:h"), "p", ask);
                 ask.id = raised.id.clone();
                 let yes = Known::AskAnswered(AskAnswered {
+                    said: None,
                     answer: raised.delete.clone(),
                     approve: false,
                     approves: None,
@@ -1854,6 +1856,7 @@ mod tests {
             id: "human:op".into(),
         };
         let yes = Known::AskAnswered(AskAnswered {
+            said: None,
             answer,
             approve: false,
             approves: None,

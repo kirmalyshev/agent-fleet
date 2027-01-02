@@ -791,6 +791,7 @@ impl Host {
             step: Step::Starting { tries: 1 },
         };
         rotate::update_rotation(dir, &starting).await?;
+        crate::typed::note_openings(&self.cfg.data_dir, &ready.argv);
         let skip = ready.argv.iter().position(|a| a == "--");
         let args = &ready.argv[skip.map_or(0, |i| i + 1)..];
         let params = json!({ "name": ready.name, "kind": ready.kind, "pane_id": pane,

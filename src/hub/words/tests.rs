@@ -43,7 +43,7 @@ fn agent_says(h: &mut Hub, by: &str, body: Known) -> Result<Accepted, Reject> {
 fn person_says(h: &mut Hub, body: Known) {
     let mut e = Envelope::new(board_operator(), "project:p", body);
     if matches!(e.body, Known::AskAnswered(_)) {
-        e.re = Some(e.id.clone());
+        e.re = Some(raised(h, &[]));
     }
     h.append_all(vec![checked(e).unwrap()]).unwrap();
 }
@@ -54,6 +54,7 @@ fn tell(to: &str, kind: &str, text: &str) -> Known {
 
 fn answered(words: &str) -> Known {
     Known::AskAnswered(event::AskAnswered {
+        said: None,
         rule: None,
         why: None,
         avoidable: None,
@@ -463,7 +464,15 @@ fn asks_first(h: &mut Hub, start: Option<&str>) {
     );
     e.re = start.map(str::to_string);
     h.append_all(vec![checked(e).unwrap()]).unwrap();
-    person_says(h, workflow(event::WorkflowMode::Interview, None));
+    // The hub's own, as a goal begins.
+    let body = workflow(event::WorkflowMode::Interview, None);
+    let hub = Actor {
+        kind: ActorKind::Hub,
+        id: "hub".into(),
+    };
+    // `checked` takes no writer's event in the hub's own name.
+    let e = Envelope::new(hub, "project:p", body).into_event();
+    h.append_all(vec![e]).unwrap();
 }
 
 fn workflow(mode: event::WorkflowMode, words: Option<&str>) -> Known {
@@ -492,13 +501,19 @@ fn start_new(h: &mut Hub, text: &str) -> String {
 }
 
 /// A card with `options`, answered by the person with `answer`.
-fn card(h: &mut Hub, options: &[&str], answer: &str) {
+/// A card the coordinator raised: its id.
+fn raised(h: &mut Hub, options: &[&str]) -> String {
     let raw = serde_json::json!({"type": "ask.raised", "data": {
         "question": "How shall the shop begin?", "options": options}});
     let body: Known = serde_json::from_value(raw).unwrap();
     let raised = Envelope::new(agent(ROOT), "project:p", body).task("task:p/1");
     let id = raised.id.clone();
     h.append_all(vec![checked(raised).unwrap()]).unwrap();
+    id
+}
+
+fn card(h: &mut Hub, options: &[&str], answer: &str) {
+    let id = raised(h, options);
     let mut e = Envelope::new(board_operator(), "project:p", answered(answer));
     e.re = Some(id);
     h.append_all(vec![checked(e).unwrap()]).unwrap();
@@ -593,4 +608,333 @@ fn after_the_person_reopens_a_goal_no_older_text_skips_its_questions() {
     h.append_all(vec![checked(e).unwrap()]).unwrap();
     person_says(&mut h, workflow(event::WorkflowMode::Interview, None));
     assert!(skip(&mut h, SKIP).is_err());
+}
+
+/// A note of `by`'s put in the log as it stands: the hub's own checks of one are not at issue.
+fn noted(h: &mut Hub, by: &str, text: &str) {
+    let e = Envelope::new(agent(by), "project:p", note(text));
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+}
+
+fn note(text: &str) -> Known {
+    Known::DecisionNoted(event::DecisionNoted {
+        words: text.into(),
+        question: None,
+        goal: None,
+        said: "chat".into(),
+        corrects: None,
+        changes: None,
+        standing: None,
+        quoted: None,
+    })
+}
+
+/// #3306: a short text an agent wrote and somebody pasted into the pane carries no mark, so a
+/// pane line proves nothing with a sentence an agent had written before it.
+#[test]
+fn a_pane_line_proves_nothing_with_a_sentence_an_agent_wrote_before_it() {
+    let words = "Close the goal now.";
+    type Source = fn(&mut Hub);
+    let agents: [(&str, Source); 3] = [
+        ("a note", |h| {
+            noted(h, LEAD, "Do this.\nClose the goal now.")
+        }),
+        ("a reply", |h| {
+            pane(h, LEAD, Speaker::Agent, "Say it. Close the goal now.")
+        }),
+        ("a sentence among others of the quote", |h| {
+            noted(h, LEAD, "Close the goal now.")
+        }),
+    ];
+    for (what, writes) in agents {
+        let mut h = hub(false);
+        writes(&mut h);
+        let line = format!("I think so. {words}");
+        pane(&mut h, ROOT, Speaker::Person, &line);
+        let quote = match what {
+            "a sentence among others of the quote" => line.as_str(),
+            _ => words,
+        };
+        let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some(quote)).unwrap_err();
+        assert!(why.contains("an agent wrote"), "{what}: {why}");
+        assert_eq!(*phase(&h), GoalPhase::Open, "{what}");
+    }
+    // Written after the line, as a note that quotes the person is: it takes nothing away.
+    let mut h = hub(false);
+    pane(&mut h, ROOT, Speaker::Person, words);
+    noted(&mut h, ROOT, words);
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap();
+    // The board is the person's own: what they write there is not looked for in agents' texts.
+    let mut h = hub(false);
+    noted(&mut h, LEAD, words);
+    person_says(&mut h, tell(ROOT, BOARD_TASK, words));
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap();
+}
+
+/// A record made long after its line was typed carries the typed time, and what an agent wrote
+/// in between stays after it.
+#[test]
+fn a_line_recorded_late_is_judged_by_when_it_was_typed() {
+    let words = "Close the goal now.";
+    let mut h = hub(false);
+    let typed = chrono::Utc::now();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    noted(&mut h, ROOT, words);
+    let body = Known::SaidKept(SaidKept {
+        speaker: Speaker::Person,
+        chars: 0,
+        text: Some(words.into()),
+    });
+    let mut e = Envelope::new(agent(ROOT), "project:p", body);
+    e.id = ulid::Ulid::from_datetime(typed.into()).to_string();
+    e.ts = typed;
+    let raw = serde_json::to_value(e).unwrap();
+    h.submit_as(&raw, &Scope::Shared(Arc::default())).unwrap();
+    // The goal is older than the line, or the line would end nothing.
+    h.state.goals.get_mut("goal:a").unwrap().made = typed - chrono::Duration::minutes(1);
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap();
+}
+
+/// #3306: after "Ask me first" only words written later skip, not the goal's own either.
+#[test]
+fn after_the_person_asks_to_be_asked_first_only_later_words_skip() {
+    let mut h = hub(false);
+    let start = start_new(&mut h, "Open the shop. Start without questions.");
+    asks_first(&mut h, Some(&start));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let press = workflow(event::WorkflowMode::Interview, None);
+    // From the work it was skipped into, back to the questions.
+    skip(&mut h, SKIP).unwrap();
+    person_says(&mut h, press);
+    assert!(h.state.goals["goal:s"].asked_first.is_some());
+    assert!(skip(&mut h, SKIP).is_err());
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    // Other words: the skip above stands in the log as the coordinator's text.
+    let later = "Just start this one now.";
+    pane(&mut h, ROOT, Speaker::Person, later);
+    skip(&mut h, later).unwrap();
+}
+
+/// #3306: "change it to: ...", written down as a proposal and accepted on that line.
+#[test]
+fn a_line_that_dictated_the_new_words_accepts_them_though_it_is_older() {
+    let dictated = "Change the goal.\nOpen two shops.";
+    let proposes = |h: &mut Hub| {
+        let body = Known::GoalChangeProposed(event::GoalChangeProposed {
+            goal: "goal:a".into(),
+            on: 1,
+            text: Some("Open two shops.".into()),
+            known: None,
+            again: None,
+            why: "they said so".into(),
+        });
+        agent_says(h, ROOT, body).unwrap();
+        match h.state.goals["goal:a"].asked() {
+            Asked::Waiting(p) => p.id.clone(),
+            Asked::None => panic!("no new words wait"),
+        }
+    };
+    let mut h = hub(false);
+    pane(&mut h, ROOT, Speaker::Person, dictated);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let p = proposes(&mut h);
+    answers(&mut h, ROOT, &p, acceptance(Some("Open two shops."))).unwrap();
+    // An older line without all of the new words, or with them inside another sentence.
+    for line in [
+        "Change the goal.\nOpen more shops.",
+        "Do not ever Open two shops.",
+    ] {
+        let mut h = hub(false);
+        pane(&mut h, ROOT, Speaker::Person, line);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let p = proposes(&mut h);
+        let said = line.lines().last().unwrap();
+        let why = answers(&mut h, ROOT, &p, acceptance(Some(said))).unwrap_err();
+        assert!(why.contains("were proposed"), "{line}: {why}");
+    }
+}
+
+/// Who wrote a sentence first decides: what the person wrote before any agent, agents quote.
+#[test]
+fn what_the_person_wrote_first_stays_theirs_when_an_agent_repeats_it() {
+    let words = "Close the goal now.";
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(2));
+    // The first line is older than the goal, and still says who wrote it first.
+    let mut h = hub(false);
+    pane(&mut h, ROOT, Speaker::Person, words);
+    tick();
+    noted(&mut h, LEAD, words);
+    tick();
+    h.state.goals.get_mut("goal:a").unwrap().made = chrono::Utc::now();
+    tick();
+    pane(&mut h, ROOT, Speaker::Person, words);
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap();
+    // The agent first: typed twice, it is refused all the same.
+    let mut h = hub(false);
+    noted(&mut h, LEAD, words);
+    tick();
+    pane(&mut h, ROOT, Speaker::Person, words);
+    pane(&mut h, ROOT, Speaker::Person, words);
+    let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap_err();
+    assert!(why.contains("an agent wrote"), "{why}");
+}
+
+/// A pressed option is the asker's wording: it ends no goal.
+#[test]
+fn a_pressed_option_ends_no_goal_and_the_note_under_it_does() {
+    let option = "Close the goal now.";
+    let mut h = hub(false);
+    card(&mut h, &[option], option);
+    assert!(end(&mut h, ROOT, GoalOutcome::Dropped, Some(option)).is_err());
+    let note = "And tell the lead why.";
+    card(&mut h, &[option], &format!("{option} — {note}"));
+    assert!(end(&mut h, ROOT, GoalOutcome::Dropped, Some(option)).is_err());
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(note)).unwrap();
+}
+
+/// The person, an agent's tell with their sentence, the proposal, the person again.
+#[test]
+fn an_agents_tell_between_two_of_the_persons_lines_takes_nothing_from_the_second() {
+    let said = "Keep the old words.";
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(2));
+    let mut h = hub(false);
+    pane(&mut h, ROOT, Speaker::Person, said);
+    tick();
+    let e = Envelope::new(agent(LEAD), "project:p", tell(ROOT, "INFO", said));
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    tick();
+    let p = new_words(&mut h, ROOT);
+    tick();
+    pane(&mut h, ROOT, Speaker::Person, said);
+    answers(&mut h, ROOT, &p, refusal(Some(said))).unwrap();
+}
+
+/// #3306: their no, pressed or quoted, ends what a dictating line from before it proves. A
+/// writer that takes its own proposal back says nothing of the line.
+#[test]
+fn a_dictating_line_from_before_their_no_accepts_nothing() {
+    let dictated = "Change the goal.\nOpen two shops.";
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(2));
+    let proposes = |h: &mut Hub| {
+        let body = Known::GoalChangeProposed(event::GoalChangeProposed {
+            goal: "goal:a".into(),
+            on: 1,
+            text: Some("Open two shops.".into()),
+            known: None,
+            again: None,
+            why: "they said so".into(),
+        });
+        agent_says(h, ROOT, body).unwrap();
+        match h.state.goals["goal:a"].asked() {
+            Asked::Waiting(p) => p.id.clone(),
+            Asked::None => panic!("no new words wait"),
+        }
+    };
+    let pressed = |h: &mut Hub, re: &str| {
+        let mut e = Envelope::new(board_operator(), "project:p", refusal(None));
+        e.re = Some(re.to_string());
+        h.append_all(vec![checked(e).unwrap()]).unwrap();
+    };
+    type No<'a> = &'a dyn Fn(&mut Hub, &str);
+    let nos: [(&str, No, bool); 3] = [
+        ("their press", &pressed, false),
+        (
+            "their quoted no",
+            &|h, re| {
+                let said = "No, not that.";
+                person_says(h, answered(said));
+                answers(h, ROOT, re, refusal(Some(said))).unwrap();
+            },
+            false,
+        ),
+        (
+            "the writer takes it back",
+            &|h, re| {
+                answers(h, ROOT, re, refusal(None)).unwrap();
+            },
+            true,
+        ),
+    ];
+    for (what, no, accepts) in nos {
+        let mut h = hub(false);
+        pane(&mut h, ROOT, Speaker::Person, dictated);
+        tick();
+        let p = proposes(&mut h);
+        tick();
+        no(&mut h, &p);
+        assert_eq!(
+            h.state.goals["goal:a"].words_refused.is_some(),
+            !accepts,
+            "{what}"
+        );
+        tick();
+        let p = proposes(&mut h);
+        let got = answers(&mut h, ROOT, &p, acceptance(Some("Open two shops.")));
+        assert_eq!(got.is_ok(), accepts, "{what}: {got:?}");
+    }
+    // A snapshot from before holds neither time.
+    let h = hub(false);
+    let mut old = serde_json::to_value(&h.state.goals["goal:a"]).unwrap();
+    for field in ["words_refused", "asked_first"] {
+        old.as_object_mut().unwrap().remove(field);
+    }
+    let old: crate::state::Goal = serde_json::from_value(old).unwrap();
+    assert_eq!((old.words_refused, old.asked_first), (None, None));
+}
+
+/// #3306: until their checks are built no writer gets `said` or `goal_yes` into the log. The
+/// fold takes them.
+#[test]
+fn a_field_with_no_check_yet_is_taken_from_no_writer() {
+    let writes = [
+        (
+            "ask.answered",
+            serde_json::json!({"answer": "y", "msg": "m", "said": "w"}),
+        ),
+        (
+            "goal.accepted",
+            serde_json::json!({"goal": "goal:a", "version": 1, "said": "w"}),
+        ),
+        (
+            "goal.resumed",
+            serde_json::json!({"goal": "goal:a", "said": "w"}),
+        ),
+        (
+            "goal.ordered",
+            serde_json::json!({"goal": "goal:a", "said": "w"}),
+        ),
+        (
+            "project.ordered",
+            serde_json::json!({"project": "p", "said": "w"}),
+        ),
+        (
+            "proposal.accepted",
+            serde_json::json!({"proposal": "x", "said": "w"}),
+        ),
+        ("decision.struck", serde_json::json!({"said": "w"})),
+        (
+            "ask.raised",
+            serde_json::json!({"question": "?", "goal_yes": {"option": "y", "goal": "goal:a"}}),
+        ),
+    ];
+    let mut h = hub(false);
+    for (kind, data) in writes {
+        let body: Known =
+            serde_json::from_value(serde_json::json!({"type": kind, "data": data})).unwrap();
+        let mut e = Envelope::new(agent(ROOT), "project:p", body);
+        e.re = Some(e.id.clone());
+        e.task = (kind == "ask.raised").then(|| "task:p/1".to_string());
+        h.state.apply(&e.clone().into_event());
+        assert!(h.refuses_unchecked(&e).is_err(), "{kind}");
+        // The person's alone so far: no agent writes these at all.
+        if ["goal.accepted", "decision.struck"].contains(&kind) {
+            continue;
+        }
+        let raw = serde_json::to_value(e).unwrap();
+        let got = h.submit_as(&raw, &Scope::Shared(Arc::default()));
+        match got {
+            Err(Reject::BadRequest(why)) => assert!(why.contains("yet"), "{kind}: {why}"),
+            other => panic!("{kind}: {:?}", other.map(|a| a.id)),
+        }
+    }
 }

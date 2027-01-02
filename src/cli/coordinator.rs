@@ -257,6 +257,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                     Err(e) => eprintln!("agent-fleet: no record of this start: {e:#}"),
                 }
             }
+            crate::typed::note_openings(&data, &argv);
             let Some(pane) = pane else {
                 use std::os::unix::process::CommandExt;
                 let mut start = std::process::Command::new(&argv[0]);
@@ -1530,6 +1531,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             }
         }
 
+        crate::typed::note_openings(&ctx.paths.dir, &argv);
         let (late_tx, mut late_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<rotate::StepWrite>();
         let step_dir = dir.clone();

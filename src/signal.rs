@@ -239,29 +239,48 @@ fn queue_said(
         let _ = std::fs::write(heard, "");
         let client = only_spools(paths);
         let reply = input["last_assistant_message"].as_str().unwrap_or_default();
-        let typed = unsent.iter().map(|t| (Speaker::Person, t.as_str()));
-        let reply = (!reply.trim().is_empty()).then_some((Speaker::Agent, reply));
-        for (speaker, text) in typed.chain(reply) {
+        let typed = unsent
+            .iter()
+            .map(|t| (Speaker::Person, t.text.as_str(), t.at));
+        let reply = (!reply.trim().is_empty()).then_some((Speaker::Agent, reply, None));
+        for (speaker, text, typed_at) in typed.chain(reply) {
             let most = match speaker {
                 Speaker::Person => PROMPT_KEPT,
                 Speaker::Agent => REPLY_KEPT,
             };
-            let text = kept(text, most);
-            let body = Known::SaidKept(SaidKept {
-                speaker,
-                chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
-                text: Some(text),
-            });
-            let actor = Actor {
-                kind: ActorKind::Agent,
-                id: agent.to_string(),
-            };
-            if client.queue(&Envelope::new(actor, project, body)).is_err() {
+            let kept = said_kept(agent, project, speaker, kept(text, most), typed_at);
+            if client.queue(&kept).is_err() {
                 return;
             }
         }
     }
     crate::typed::save_read(&cursor, transcript, at);
+}
+
+/// A `said.kept` of `agent`'s pane. A typed line has the id and the time of the moment it was
+/// typed, not of this record, which is made when an agent may long have quoted the line (#3306).
+fn said_kept(
+    agent: &str,
+    project: &str,
+    speaker: Speaker,
+    text: String,
+    typed_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Envelope<Known> {
+    let body = Known::SaidKept(SaidKept {
+        speaker,
+        chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+        text: Some(text),
+    });
+    let actor = Actor {
+        kind: ActorKind::Agent,
+        id: agent.to_string(),
+    };
+    let mut e = Envelope::new(actor, project, body);
+    if let Some(at) = typed_at {
+        e.id = ulid::Ulid::from_datetime(at.into()).to_string();
+        e.ts = at;
+    }
+    e
 }
 
 /// A client that only appends to the spool: it is given no address.
@@ -351,17 +370,9 @@ pub(crate) async fn keep_typed_now(
         return Ok(());
     };
     for line in typed {
-        let text = kept(&line, PROMPT_KEPT);
-        let body = Known::SaidKept(SaidKept {
-            speaker: Speaker::Person,
-            chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
-            text: Some(text),
-        });
-        let actor = Actor {
-            kind: ActorKind::Agent,
-            id: agent.to_string(),
-        };
-        client.write(&Envelope::new(actor, project, body)).await?;
+        let text = kept(&line.text, PROMPT_KEPT);
+        let kept = said_kept(agent, project, Speaker::Person, text, line.at);
+        client.write(&kept).await?;
     }
     crate::typed::save_read(&early_file(&cursor), transcript, at);
     Ok(())
@@ -375,7 +386,7 @@ fn unsent(
     cursor: &Path,
     read: crate::typed::Since,
     transcript: &Path,
-) -> Option<(Vec<String>, u64)> {
+) -> Option<(Vec<crate::typed::Typed>, u64)> {
     let from = crate::typed::read_up_to(cursor, transcript);
     let all = read(&paths.dir, transcript, from)?;
     let early = crate::typed::read_up_to(&early_file(cursor), transcript);
@@ -1144,6 +1155,37 @@ mod tests {
         turn_end(true);
         turn_end(true);
         assert_eq!(spooled()[3..], ["Ended."]);
+    }
+
+    /// #3306: a line is kept under the moment it was typed, however late it is sent; the reply
+    /// under the moment it is kept.
+    #[test]
+    fn a_typed_line_sent_late_keeps_the_time_it_was_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().into(),
+        };
+        let transcript = dir.path().join("t.jsonl");
+        let mut line: Value =
+            serde_json::from_str(&crate::typed::tests::prompt("close the goal")).unwrap();
+        line["timestamp"] = "2026-12-30T10:00:00.250Z".into();
+        std::fs::write(&transcript, format!("{line}\n")).unwrap();
+        let input = json!({ "transcript_path": transcript, "last_assistant_message": "Ended." });
+        let before = chrono::Utc::now();
+        queue_said(&paths, "p", "agent:h/s/a", "claude", &input, |k| match k {
+            "HERDR_ENV" => Some("1".into()),
+            "AGENT_FLEET_PROJECT" => Some("p".into()),
+            _ => None,
+        });
+        let spooled = std::fs::read_to_string(paths.spool()).unwrap();
+        let kept: Vec<Envelope<Known>> = (spooled.lines())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let typed: chrono::DateTime<chrono::Utc> = "2026-12-30T10:00:00.250Z".parse().unwrap();
+        let id = ulid::Ulid::from_string(&kept[0].id).unwrap();
+        assert_eq!(kept[0].ts, typed);
+        assert_eq!(id.timestamp_ms(), typed.timestamp_millis() as u64);
+        assert!(kept[1].ts >= before, "the reply is of now");
     }
 
     #[test]

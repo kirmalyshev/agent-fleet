@@ -893,6 +893,7 @@ fn pressed(
         e
     };
     let raised = AskRaised {
+        goal_yes: None,
         question: question.clone(),
         options: Vec::new(),
         recommendation: None,
@@ -925,6 +926,7 @@ fn pressed(
     });
     let tell = envelope(board_operator(), tell);
     let answered = AskAnswered {
+        said: None,
         answer: if approve { "yes" } else { "no" }.into(),
         approve,
         approves: approve.then_some(question),
