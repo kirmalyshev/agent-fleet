@@ -3,7 +3,7 @@
 //! person wrote, spacing aside.
 
 use super::*;
-use crate::event::{BOARD_ACTOR, GoalOutcome, Speaker};
+use crate::event::{BOARD_ACTOR, GoalOutcome, Speaker, WorkflowMode};
 use crate::state::{Asked, GoalPhase, OPERATOR, PhaseEvent};
 
 /// The newest records of the person's that a quote is looked for in, and how old one may be.
@@ -131,6 +131,27 @@ fn persons_words(e: &event::Event, text: Option<&str>, pane: &str) -> Option<Str
     }
 }
 
+/// What an answer on a card says in the person's own words: a pressed option is the asker's
+/// wording, whole or by its label, and only the note typed behind it is theirs.
+fn typed_answer(options: &[String], answer: &str) -> Option<String> {
+    let pressed = |option: &String| {
+        let label = option
+            .split_once(" — ")
+            .map_or(&**option, |(label, _)| label);
+        [option.as_str(), label].into_iter().find_map(|o| {
+            let rest = answer.trim().strip_prefix(o.trim())?;
+            match rest.is_empty() {
+                true => Some(""),
+                false => rest.strip_prefix(" — "),
+            }
+        })
+    };
+    // The longest option that fits wins, so it leaves the shortest note.
+    let note = options.iter().filter_map(pressed).min_by_key(|n| n.len());
+    let typed = note.unwrap_or(answer);
+    (!typed.is_empty()).then(|| typed.to_string())
+}
+
 impl Hub {
     /// A goal an agent ends: the coordinator alone, on words the person wrote. A proposed goal
     /// may be dropped without any, as before.
@@ -186,6 +207,7 @@ impl Hub {
             &format!("{goal} was made or reopened"),
             "its lead asks the person with a card (`agent-fleet goal close`), or quote the \
              sentence they wrote",
+            |r, text| persons_words(r, text, by),
         )
     }
 
@@ -243,10 +265,63 @@ impl Hub {
             proposed,
             &format!("the new words of {goal} were proposed"),
             "quote the sentence they wrote, or ask with a card",
+            |r, text| persons_words(r, text, by),
         )
     }
 
-    /// Whether `words` are the person's, written after `from`, which `after` names.
+    /// The coordinator's skip of a goal's questions (#3306): on words the person wrote since the
+    /// goal was made, or beside the goal's own words, where "start without questions" mostly
+    /// stands. Their own press needs none.
+    pub(super) fn refuses_skip(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
+        let Known::GoalWorkflow(d) = &e.body else {
+            return Ok(());
+        };
+        if e.actor.kind != ActorKind::Agent || d.mode != WorkflowMode::None {
+            return Ok(());
+        }
+        let goal = &d.goal;
+        let (Some(g), Some(words)) = (self.state.goals.get(goal), d.words.as_deref()) else {
+            return Ok(()); // The stages' table refuses both.
+        };
+        let by = e.actor.id.as_str();
+        let from = g.reopened.map_or(g.made, |at| at.max(g.made));
+        let theirs = |r: &event::Event, text: Option<&str>| {
+            let mut said = persons_words(r, text, by)?;
+            if let event::Body::Known(Known::AskAnswered(_)) = r.body {
+                // An ask that cannot be read leaves no telling whose the wording is.
+                let asked = self.store.event(r.re.as_deref()?).ok()??;
+                let event::Body::Known(Known::AskRaised(ask)) = asked.body else {
+                    return None;
+                };
+                said = typed_answer(&ask.options, &said)?;
+            }
+            // Words from before a reopen count for nothing, wherever they stand.
+            let beside = g.reopened.is_none()
+                && (g.start.as_deref() == Some(r.id.as_str()) || whole_in(&said, &g.words.text));
+            (r.ts > from || beside).then_some(said)
+        };
+        let instead = "quote the sentence they wrote";
+        self.quoted(
+            by,
+            goal,
+            words,
+            chrono::DateTime::<chrono::Utc>::MIN_UTC,
+            &format!("{goal} was made, or beside its own words"),
+            instead,
+            theirs,
+        )
+        .map_err(|why| match why {
+            Reject::Conflict(why) => Reject::Conflict(format!(
+                "{why} Or they press \"Start without questions\" on the goal's page, or you ask \
+                 with a card that they answer in words: a pressed option is the asker's."
+            )),
+            other => other,
+        })
+    }
+
+    /// Whether `words` are the person's: in what `theirs` gives of a record of theirs written
+    /// after `from`, which `after` names.
+    #[allow(clippy::too_many_arguments)]
     fn quoted(
         &self,
         by: &str,
@@ -255,6 +330,7 @@ impl Hub {
         from: chrono::DateTime<chrono::Utc>,
         after: &str,
         instead: &str,
+        theirs: impl Fn(&event::Event, Option<&str>) -> Option<String>,
     ) -> Result<(), Reject> {
         let count = words.split_whitespace().count();
         if count < LEAST {
@@ -270,7 +346,7 @@ impl Hub {
         let mut records = records.iter().filter(|(r, _)| r.ts > since);
         if count < FEW {
             let all = records.any(|(r, text)| {
-                persons_words(r, text.as_deref(), by).is_some_and(|said| is_all_of(&said, words))
+                theirs(r, text.as_deref()).is_some_and(|said| is_all_of(&said, words))
             });
             return match all {
                 true => Ok(()),
@@ -283,9 +359,8 @@ impl Hub {
                 ))),
             };
         }
-        let found = records.any(|(r, text)| {
-            persons_words(r, text.as_deref(), by).is_some_and(|said| whole_in(&said, words))
-        });
+        let found = records
+            .any(|(r, text)| theirs(r, text.as_deref()).is_some_and(|said| whole_in(&said, words)));
         match found {
             true => Ok(()),
             false => Err(Reject::Conflict(format!(

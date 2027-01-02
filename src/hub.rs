@@ -751,6 +751,7 @@ impl Hub {
         self.refuses_start_text(&e)?;
         self.refuses_close(&e)?;
         self.refuses_answer(&e)?;
+        self.refuses_skip(&e)?;
         self.refuses_mark(&e)?;
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
