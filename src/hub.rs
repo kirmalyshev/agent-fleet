@@ -36,6 +36,7 @@ use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
 mod app;
+mod board_fields;
 mod book;
 mod chats;
 mod commit;
@@ -3883,7 +3884,10 @@ fn board_json(
     if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks, &hub.prices) {
         put(&mut body, b",\"tokens\":", &tokens)?;
     }
-    put(&mut body, b",\"state\":", &projected)?;
+    let mut state =
+        serde_json::to_value(&projected).map_err(|e| Reject::Internal(e.to_string()))?;
+    board_fields::leave_out(&mut state);
+    put(&mut body, b",\"state\":", &state)?;
     body.extend_from_slice(b"}");
     Ok(body)
 }
@@ -7984,7 +7988,8 @@ mod tests {
         assert!(state["mail"].get("sent").is_some(), "{}", state["mail"]);
         assert!(state["mail"].get("read").is_none(), "{}", state["mail"]);
         assert_eq!(state["spawns"], json!({}));
-        assert_eq!(state["rotations"], json!({}));
+        // No page reads it (#2405).
+        assert!(state.get("rotations").is_none());
         assert!(state["roles"].get("agent:h/s/up").is_some());
         assert!(state["roles"].get("agent:h/s/gone").is_none());
 
@@ -8701,6 +8706,10 @@ console.log("ok");
         assert!(!p.queued.contains_key("queued-left"));
         assert!(p.episodes.contains_key("agent:h/s/up"));
         assert!(!p.episodes.contains_key("agent:h/s/down"));
+
+        let board = super::board_json(&h, false, now).ok().unwrap();
+        let board: Value = serde_json::from_slice(&board).unwrap();
+        super::board_fields::tests::all_listed(&board);
     }
 
     fn agent(id: &str) -> Actor {

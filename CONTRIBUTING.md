@@ -196,6 +196,7 @@ installers goes there.
 | `src/shipped/take.rs`, `src/cli/rules.rs` | `agent-fleet rules --take` and `--undo` (#2823): what of an edited copy is the person's, the move to `rules.md` and the way back; and the command's words. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/commit.rs` | One commit for all that waits (#2649): the writes are held in `store`'s list and a thread commits them outside the hub's lock; what a write request waits for, and what a failed commit takes back. |
+| `src/hub/board_fields.rs`, `web/test/boardFields.txt` | What `/board` leaves out of the state because no page reads it, and the list of the keys that go out (#2405). |
 | `src/hub/delta.rs` | `/board?since=` (#3117): which entries of the board changed since the one the asker holds, and when only the whole board will do. |
 | `src/hub/differs.rs` | `POST /board/differs` (#3117): a page says which entries of the board it merged are not the hub's (`web/src/delta.ts`); the log line, and the hub's one tell to the coordinator. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
