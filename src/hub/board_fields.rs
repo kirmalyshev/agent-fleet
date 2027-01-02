@@ -40,6 +40,7 @@ const STATE: &[&str] = &[
     "stalls",
     "standing_leads",
     "sweeps",
+    "tools",
     "tree_claims",
     "turns",
     "untaken",
@@ -61,6 +62,7 @@ const PHASE: &[&str] = &["assigned_at", "assignment", "by", "terminal"];
 const AGENT: &[&str] = &["bg_job", "worked"];
 const HOST: &[&str] = &[
     "claude_untrusted",
+    "gives",
     "heavy_running",
     "scanned_at",
     "succeeds",
