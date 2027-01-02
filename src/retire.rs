@@ -9141,11 +9141,14 @@ mod tests {
             sh(&f.wt, &["commit", "-qam", "ours"]);
             std::fs::write(f.co.join("a.txt"), "theirs\n").unwrap();
             sh(&f.co, &["commit", "-qam", "theirs"]);
+            // With a name: git merges nothing for nobody, and that is no conflict.
             let merge = Command::new("git")
-                .args(["merge", "main"])
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "merge", "main"])
                 .current_dir(&f.wt)
                 .output();
             assert!(!merge.unwrap().status.success());
+            let torn = git(&f.wt, &["ls-files", "-u"]).unwrap();
+            assert!(!torn.is_empty(), "a conflict");
         };
         let forced = |f: &Fx| {
             f.dirty();
