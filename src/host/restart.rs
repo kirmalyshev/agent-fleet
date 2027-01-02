@@ -2642,7 +2642,9 @@ mod tests {
             let told = told().await;
             assert_eq!(told.len(), 1);
             assert!(
-                told[0].text.contains("starts it within about 6 minutes"),
+                told[0]
+                    .text
+                    .contains("usually within about 6 minutes, later while there is no room"),
                 "{told:?}"
             );
         }

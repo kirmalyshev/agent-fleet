@@ -727,8 +727,8 @@ impl Host {
                 Return::GivenUp(why) => format!("{why}, in pane {}", e.pane),
                 // Nobody hears that it is back, so who hears that it is held must know to wait.
                 Return::Held(why) if now - list.at >= held_for => format!(
-                    "{why}. The host looks again by itself, and starts it within about 6 minutes \
-                     once this is over: do not start it anew or hand its task on before, unless \
+                    "{why}. The host looks again by itself, and starts it once this is over, \
+                     usually within about 6 minutes, later while there is no room: do not start it anew or hand its task on before, unless \
                      you see that this will not end"
                 ),
                 Return::Wanted => match &list.waiting {
