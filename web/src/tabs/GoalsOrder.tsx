@@ -19,7 +19,7 @@ import {goalAddress, matches, short} from '../goalsView.ts';
 import {taskAddress} from '../taskView.ts';
 import {Dim, TALL} from './goalParts.tsx';
 import {needsPerson, type Need} from '../needs.ts';
-import {ofGoal, outsideLine, stands, taskWords, withSteps} from '../orderWords.ts';
+import {ofGoal, outsideLine, stands, taskWords} from '../orderWords.ts';
 import {Folder, Group, LINE, OpenWork, Outside} from './OrderGroups.tsx';
 import {Bar} from './Way.tsx';
 
@@ -112,9 +112,8 @@ function OneGoal({needs, onNeed, now, token, skew, row, goal, outside, number, b
   const goalMove = (up: boolean, past?: string): Move | undefined => (past ? {id: goal.id, isTask: false, up, past} : undefined);
   const needsYou = needs.length + steps.length > 0;
   // What waits for the person is said above, in its own words; here stands what goes on beside it.
-  const isAbove = steps.length > 0 || (row?.holds?.line === 'operator' && (needsYou || goal.beside));
-  const holds = isAbove ? goal.beside : row?.holds;
-  const bar = <Bar way={row?.way && withSteps(row.way, steps.length)} isHeldGrey width={isMobile ? '100%' : undefined} />;
+  const holds = row?.holds?.line === 'operator' && (needsYou || goal.beside) ? goal.beside : row?.holds;
+  const bar = <Bar way={row?.way} isHeldGrey width={isMobile ? '100%' : undefined} />;
   const end = {paddingInlineStart: INDENT, paddingInlineEnd: isMobile ? 0 : 64} as const;
   return (
     <div data-goal={goal.id} style={{borderBlockStart: LINE, paddingBlock: 14}}>

@@ -108,16 +108,11 @@ test('what waits outside is said over all goals, and a press fills the field abo
 
 test('a step of the person with no card is said in the goal\'s row, and the top does not count it', () => {
   const list = goals();
-  list[0] = {...list[0]!, steps: ['Turn on card payments'], beside: {line: 'moves', text: '1 agent at work'}};
+  list[0] = {...list[0]!, steps: ['Turn on card payments']};
   board = ordered(list);
-  const row = {...board.goals!.rows[0]!, id: 'goal:bread', way: {done: 1, working: 1, yours: 0, held: 2, todo: 0}, holds: {line: 'stuck' as const, text: 'Held: Turn on card payments'}};
-  board.goals!.rows = [row, ...board.goals!.rows.slice(1)];
   return at('goals/order', COMPUTER, async tab => {
     await tab.getByText('Needs you: Turn on card payments').waitFor();
     assert.equal(await tab.getByRole('link', {name: /Turn on card payments/}).count(), 0);
-    await tab.getByText('1 agent is at work.').waitFor();
-    assert.equal(await tab.getByText('Held: Turn on').count(), 0, 'not said twice');
-    await tab.getByRole('img', {name: 'Tasks: 1 done, 1 with an agent, 1 for you, 1 held'}).waitFor();
   });
 });
 

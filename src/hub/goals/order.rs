@@ -42,8 +42,7 @@ struct Goal {
     /// Where it stands beside what waits for the person: work may go on.
     #[serde(skip_serializing_if = "Option::is_none")]
     beside: Option<Holds>,
-    /// What waits for the person with no card of its own, a task each (#3299): only here. Its tasks
-    /// are `held` in the row's `way`.
+    /// What waits for the person with no card of its own (#3299).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steps: Vec<String>,
     /// Under way and blocked, in the order: for a page opened before `work` and `own` (#3299).
@@ -126,7 +125,6 @@ pub(super) fn in_order(state: &State, now: DateTime<Utc>) -> InOrder {
         let beside = |other: Option<&(&str, Vec<&str>)>| {
             other.is_some_and(|(other, _)| place(other) == place(id))
         };
-        let steps = groups::steps(state, all.iter().copied());
         goals.push(Goal {
             id: id.to_string(),
             project: g.project.clone(),
@@ -136,8 +134,8 @@ pub(super) fn in_order(state: &State, now: DateTime<Utc>) -> InOrder {
             person: state.goal_order.iter().any(|p| p.id == *id && p.person),
             up: beside(at.checked_sub(1).and_then(|i| queue.get(i))),
             down: beside(queue.get(at + 1)),
-            beside: stands_beside(state, id, !steps.is_empty(), now),
-            steps,
+            beside: stands_beside(state, id, now),
+            steps: groups::steps(state, all.iter().copied(), now),
             begun,
             work,
             own: groups::own(state, all.iter().copied(), now),
