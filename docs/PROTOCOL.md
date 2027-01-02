@@ -3772,14 +3772,17 @@ agent is made per crash, and it types the line up to 3 times while no program co
 a hit of the search between two tries ends it, and the agent is given up. A start the host died in
 is typed again only if its line never was. An agent
 is back on the pane's own proof (the right program, that session, the fleet's settings, in its
-pane), never on the search. A start that typed nothing is held for 5 minutes. After three starts of an agent that each ended before it had run 30 minutes, it is given up; a
+pane), never on the search. One given up while its program runs there is back only once it is also seen
+working or at rest with its input box on the screen, for a kind whose start waits for that box (#2548). A start that typed nothing is held for 5 minutes. After three starts of an agent that each ended before it had run 30 minutes, it is given up; a
 start that typed nothing is none of them. Once up, an agent gets its still unowned open tasks and its open blockers back (one the hub
 refuses is said once and not sent again), and one `BACK` if it has a task it can
 go on with, whatever unread tells it has; the others stand quietly. A `BACK` is a tell of the host
-that rings at once, unlike its `INFO`, and only once (#2548). Leads get one message a pass naming who
-is not brought back and why, once each. If neither the coordinator nor a lead of those agents is
-up, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and withdraws it once no entry
-of that list is open, the switch is off, or another crash has made another list.
+that rings at once, unlike its `INFO`, and only once (#2548). Of each agent not brought back one that is up hears, with why
+and once: its lead, else the coordinator, in one message a pass; one that is itself held or given up does not count as up.
+Where nobody is, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and makes it anew when
+one more agent belongs on it. A coordinator that is not back while its program is there, at a dialog say, goes on that card
+whoever is up, and no lead is told; one that is gone has the card `comeback:coordinator@<host>`, and the two never stand
+together. The card is withdrawn once no open entry of the list needs it, the switch is off, or another crash has made another list.
 
 An agent whose name the multiplexer would not start a program under (herdr: the pane id that names a
 pane it has no name for, #2512) is not started. It is held, with the commands that resume it by hand,

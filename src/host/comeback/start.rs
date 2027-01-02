@@ -658,31 +658,53 @@ impl Host {
         )
     }
 
-    /// The agents the return does not bring back, into what this pass tells the leads; and a
-    /// card for the person while the coordinator is among them and no lead is up to hear it.
+    /// The agents the return does not bring back, into what this pass tells, and who hears of
+    /// each: one that is up, or nobody and it is on the card for the person. So is a coordinator
+    /// that is not back though its program is there, whoever is up: it counts as up for the card
+    /// that there is none (#3163), and what it waits for, a dialog say, is a person's.
     pub(in crate::host) async fn comeback_unreturned(
         &self,
         state: &State,
         cannot: &mut BTreeMap<String, String>,
-    ) {
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut heard = BTreeMap::new();
         let on = self.comeback_switch();
-        let list = load::<List>(&self.cfg.data_dir, LIST);
-        let open =
-            |e: &Entry| !matches!(e.state, Return::Unlisted | Return::Back | Return::Left(_));
-        // The card this host's list may have now: none without the switch or an open entry.
-        let current = list
-            .as_ref()
-            .filter(|l| on && l.agents.values().any(open))
-            .map(|l| format!("comeback:{}@{}", l.at.timestamp(), self.cfg.host));
-        self.comeback_withdraw(state, current.as_deref()).await;
-        let (Some(list), Some(cause)) = (list, current) else {
-            return;
+        let list = load::<List>(&self.cfg.data_dir, LIST).filter(|_| on);
+        let Some(list) = list else {
+            self.comeback_withdraw(state, None).await;
+            return heard;
+        };
+        let root =
+            |a: &str| (state.roles.get(a)).is_some_and(|r| r.level == Level::RootCoordinator);
+        // One not back itself hears nothing, though its program may be there.
+        let stuck = |a: &str| {
+            let e = list.agents.get(a);
+            e.is_some_and(|e| matches!(e.state, Return::GivenUp(_) | Return::Held(_)))
+        };
+        let up = |a: &String| state.agents.contains_key(a) && !stuck(a);
+        let first_root = state.roles.keys().find(|a| root(a) && up(a));
+        // Who hears of `agent`; `None` leaves it to the rule for any coordinator that is gone.
+        let hearer = |agent: &str| match root(agent) {
+            true => state.agents.contains_key(agent).then(Vec::new),
+            false => {
+                let lead = self.at_shell_leads(agent).into_iter().find(|l| up(l));
+                Some(lead.or(first_root.cloned()).into_iter().collect())
+            }
         };
         let now = Utc::now();
-        let mut held = Vec::new();
-        for (agent, e) in list.agents.iter().filter(|_| list.said) {
+        let mut for_card = Vec::new();
+        // While one that may need it is on its way, the card stays.
+        let mut keep = false;
+        for (agent, e) in &list.agents {
+            if matches!(e.state, Return::Unlisted | Return::Back | Return::Left(_)) {
+                continue;
+            }
+            let hears = hearer(agent);
+            let nobody = hears.as_ref().is_some_and(Vec::is_empty);
+            keep |= nobody;
             let why = match &e.state {
-                Return::GivenUp(why) => why.clone(),
+                _ if !list.said => continue,
+                Return::GivenUp(why) => format!("{why}, in pane {}", e.pane),
                 Return::Held(why) if now - list.at >= TELL_AFTER => why.clone(),
                 Return::Wanted => match &list.waiting {
                     Some(w) if now - w.since >= TELL_AFTER => format!("waits for {}", w.why),
@@ -690,20 +712,22 @@ impl Host {
                 },
                 _ => continue,
             };
-            held.push((agent.clone(), why.clone()));
+            if nobody {
+                for_card.push(format!("{agent}: {why}"));
+            }
             cannot.insert(
                 agent.clone(),
                 format!("not brought back after a crash: {why}"),
             );
+            heard.extend(hears.map(|h| (agent.clone(), h)));
         }
-        // No coordinator has a card of its own (#3163).
-        held.retain(|(agent, _)| {
-            let root = state.roles.get(agent);
-            root.is_none_or(|r| r.level != Level::RootCoordinator)
-        });
-        if !held.is_empty() && !list.carded {
-            self.comeback_card(state, cause, held).await;
+        let cause = format!("comeback:{}@{}", list.at.timestamp(), self.cfg.host);
+        self.comeback_withdraw(state, keep.then_some(&*cause)).await;
+        if !for_card.is_empty() {
+            self.comeback_card(state, cause, list.carded, for_card)
+                .await;
         }
+        heard
     }
 
     /// Takes back every open card of this host's returns but `current`: the slow pass leaves
@@ -721,7 +745,8 @@ impl Host {
         for (id, _) in stale {
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
-                reason: "that return after a crash is over".into(),
+                reason: "no agent of that crash is left to a person, or a newer card says it"
+                    .into(),
                 standing: None,
                 quoted: None,
             });
@@ -729,25 +754,31 @@ impl Host {
         }
     }
 
-    /// One card for a crash, by the host's own way for what only a person can clear, while some
-    /// are not brought back and neither the coordinator nor a lead of theirs is up to hear it.
-    async fn comeback_card(&self, state: &State, cause: String, held: Vec<(String, String)>) {
-        let root_up = state
-            .roles
+    /// One card for a crash, by the host's own way for what only a person can clear: those that
+    /// are not back and of whom nobody up hears. One more of them makes it anew, with all.
+    async fn comeback_card(&self, state: &State, cause: String, said: bool, lines: Vec<String>) {
+        let mine = Some(cause.as_str());
+        let all = state.asks.values();
+        let cards: Vec<_> = all.filter(|a| a.ask().cause.as_deref() == mine).collect();
+        let agent = |line: &str| line.split(": ").next().map(str::to_string);
+        let named: Vec<_> = cards
             .iter()
-            .any(|(id, r)| r.level == Level::RootCoordinator && state.agents.contains_key(id));
-        let heard = root_up
-            || held.iter().any(|(agent, _)| {
-                let leads = self.at_shell_leads(agent);
-                leads.iter().any(|l| state.agents.contains_key(l))
-            });
-        if heard {
+            .filter(|a| !matches!(a, AskState::Withdrawn(_)))
+            .flat_map(|a| a.ask().context.iter().flat_map(|c| c.lines()))
+            .map(agent)
+            .collect();
+        let all_named = lines.iter().all(|l| named.contains(&agent(l)));
+        // One raised that the log does not show yet is not raised again, and the card that no
+        // coordinator is up goes first.
+        let unseen = said && cards.is_empty();
+        let other = state.asks.values().filter_map(AskState::open);
+        let other = other
+            .filter_map(|a| a.cause.as_deref())
+            .any(crate::host::vacancy::is_ours);
+        if all_named || unseen || other {
             return;
         }
-        let lines: Vec<String> = held
-            .iter()
-            .map(|(agent, why)| format!("{agent}: {why}"))
-            .collect();
+        self.comeback_withdraw(state, None).await;
         let card = Known::AskRaised(AskRaised {
             addressee: None,
             passes: vec![],
@@ -756,17 +787,19 @@ impl Host {
             note_options: vec![],
             not_urgent: false,
             rule: Some("only a person can clear it".into()),
-            why: Some("No coordinator or lead is up to hear of it.".into()),
+            why: Some("Nobody else who is up hears of it.".into()),
             lead: None,
             reference: None,
             question: format!(
                 "{} agents are not back on {} after a crash",
-                held.len(),
+                lines.len(),
                 self.cfg.host
             ),
             options: Vec::new(),
             recommendation: Some(
-                "see `agent-fleet doctor --comeback` there and start what you need".into(),
+                "look in the pane a line names, its program may wait at a dialog; see \
+                 `agent-fleet doctor --comeback` there and start what else you need"
+                    .into(),
             ),
             context: Some(lines.join("\n")),
             cause: Some(cause),
