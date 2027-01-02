@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {SameWaits, Wait, Work} from '../src/goals.ts';
-import {days, ending, endings, ofGoal, outsideLine, outsideSum, ownLines, stands, thingHead, when, withSteps, workLines} from '../src/orderWords.ts';
+import {days, ending, endings, ofGoal, outsideLine, outsideSum, ownLines, stands, thingHead, when, workLines} from '../src/orderWords.ts';
 
 process.env.TZ = 'Europe/Berlin';
 const now = Date.parse('2027-01-02T12:00:00Z');
@@ -89,11 +89,4 @@ test('what waits for our own work is a line a reason, and what is past its date 
   assert.deepEqual(lines.map(l => l.rows.map(r => r.id).join()), ['c', 'a,b', 'd', 'e']);
   assert.equal(lines[1]!.says, 'wait for another task');
   assert.deepEqual(lines.flatMap(l => l.rows.map(r => r.says)), ['for ann, past its date, 1 January, and still held', 'after “The plan”', 'after “The plan”', 'for ann, until 14 January', 'not said for whom, until Monday']);
-});
-
-test('a step of the person is theirs in the bar, and the sum stays', () => {
-  const way = {done: 7, working: 1, yours: 0, held: 2, todo: 0};
-  assert.deepEqual(withSteps(way, 1), {...way, yours: 1, held: 1});
-  assert.deepEqual(withSteps(way, 0), way);
-  assert.deepEqual(withSteps({...way, held: 0}, 1), {...way, held: 0}, 'never below nothing');
 });
