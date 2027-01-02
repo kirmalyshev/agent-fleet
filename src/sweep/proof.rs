@@ -27,6 +27,9 @@ const MAX_FILES: usize = 20_000;
 const MAX_BYTES: u64 = 1 << 30;
 /// How many commits on no remote one proof of a clone asks GitHub about.
 const MAX_LOOKUPS: usize = 20;
+const NO_ANSWER: &str = "GitHub could not be asked about a commit";
+const NOT_ASKED: &str =
+    "GitHub was not asked about a commit: this host's questions of the hour are used up";
 /// How many names one line says.
 const NAMED: usize = 10;
 
@@ -371,8 +374,10 @@ impl Prover {
 
     /// Takes out of `missing` what is under a `tips` commit that GitHub has as the head of a merged
     /// or closed pull request. After a no the next tip is asked: its yes can cover the earlier one.
-    /// An error, GitHub's hourly limit too, ends the asking. A remembered yes costs no question,
-    /// but counts only beside a live answer about that repository in this very proof (#2567).
+    /// An error, GitHub's hourly limit too, ends the asking, and so does this host's own ceiling. A
+    /// remembered yes costs no question, but counts only after a live yes about one of them in this
+    /// very proof: a merged head cannot stop being one, so a no there means that another repository
+    /// is behind the address now, and all of them are forgotten (#2567).
     async fn under_a_pr(
         &self,
         dir: &Path,
@@ -387,26 +392,29 @@ impl Prover {
             known = asked::known(file, repo);
         }
         let mut left = MAX_LOOKUPS;
-        let (mut new, mut gone) = (Vec::new(), None);
-        let mut failed = false;
+        let (mut new, mut forget) = (Vec::new(), false);
+        let mut stop = None;
         if let Some(repo) = &repo
             && let Some(first) = tips.iter().find(|t| known.contains(**t))
         {
             left -= 1;
-            match (asks.headed)(repo, first).await {
-                Ok(Headed::Merged) => {}
-                Ok(_) => {
-                    known.remove(*first);
-                    gone = Some(*first);
-                }
-                Err(_) => failed = true,
+            match (asks.may)(1) {
+                true => match (asks.headed)(repo, first).await {
+                    Ok(Headed::Merged) => {}
+                    Ok(_) => {
+                        known.clear();
+                        forget = true;
+                    }
+                    Err(_) => stop = Some(NO_ANSWER),
+                },
+                false => stop = Some(NOT_ASKED),
             }
         }
         // The question in the clone's own folder ends at its first no: there it also asks for the
         // pull requests of the clone's branch.
         let mut own = true;
         for &tip in tips {
-            if failed {
+            if stop.is_some() {
                 break;
             }
             if !missing.contains(tip) {
@@ -419,6 +427,10 @@ impl Prover {
                 }
                 left -= 1;
                 if let Some(repo) = &repo {
+                    if !(asks.may)(1) {
+                        stop = Some(NOT_ASKED);
+                        break;
+                    }
                     match (asks.headed)(repo, tip).await {
                         Ok(Headed::Merged) => {
                             new.push(tip.to_string());
@@ -427,16 +439,21 @@ impl Prover {
                         Ok(Headed::Closed) => yes = true,
                         Ok(Headed::No) => {}
                         Err(_) => {
-                            failed = true;
-                            continue;
+                            stop = Some(NO_ANSWER);
+                            break;
                         }
                     }
                 }
                 if !yes && own {
+                    // Of the commit, and of the pull requests of the clone's branch.
+                    if !(asks.may)(2) {
+                        stop = Some(NOT_ASKED);
+                        break;
+                    }
                     match (asks.pr_head)(dir, tip).await {
                         Ok(true) => yes = true,
                         Ok(false) => own = false,
-                        Err(_) => failed = true,
+                        Err(_) => stop = Some(NO_ANSWER),
                     }
                 }
             }
@@ -448,14 +465,11 @@ impl Prover {
             }
         }
         if let (Some(repo), Some(file)) = (&repo, &asks.file)
-            && let Err(e) = asked::remember(file, repo, &new, gone)
+            && let Err(e) = asked::remember(file, repo, &new, forget)
         {
             eprintln!("agent-fleet host: {}: {e}", file.display());
         }
-        match failed {
-            true => Err("GitHub could not be asked about a commit".into()),
-            false => Ok(()),
-        }
+        stop.map_or(Ok(()), |why| Err(why.into()))
     }
 
     async fn upstream(&mut self, checkout: &Path) -> Option<HashSet<String>> {
@@ -2045,6 +2059,12 @@ mod tests {
                 pr_head: no_pr,
                 address: made_up,
                 headed: answers,
+                may: |n| {
+                    let left = LEFT.get();
+                    let may = n <= left;
+                    LEFT.set(if may { left - n } else { left });
+                    may
+                },
                 file: Some(self.file.clone()),
             };
             let checkouts = std::slice::from_ref(&self.f.checkout);
@@ -2058,8 +2078,6 @@ mod tests {
             asked::known(&self.file, self.hub.to_str().unwrap()).len()
         }
     }
-
-    const ERROR: &str = "GitHub could not be asked about a commit";
 
     /// #2567: a clone of the checkout has no address of its own: the checkout's is asked.
     #[tokio::test]
@@ -2092,20 +2110,47 @@ mod tests {
     async fn a_clone_goes_by_remembered_answers_only_beside_a_live_one() {
         let t = Tips::new(2, false);
         let hub = t.hub.to_str().unwrap();
-        asked::remember(&t.file, hub, &t.tips, None).unwrap();
+        asked::remember(&t.file, hub, &t.tips, false).unwrap();
         t.says(0, "limit");
         t.says(1, "limit");
         let (gone, said, asked) = t.pass().await;
-        assert!(!gone && said.contains(ERROR), "{said}");
+        assert!(!gone && said.contains(NO_ANSWER), "{said}");
         assert_eq!((asked, t.known()), (1, 2));
-        // GitHub says no of one it once said yes of: that one is forgotten.
-        std::fs::remove_file(t.hub.join(&t.tips[0])).unwrap();
-        t.says(1, "merged");
-        let (gone, said, _) = t.pass().await;
-        assert!(!gone && said.contains("holds 1 commit"), "{said}");
-        assert_eq!(t.known(), 1);
+        // A no where there was a yes: another repository has the address now, and nothing
+        // remembered of it counts.
+        for tip in &t.tips {
+            std::fs::remove_file(t.hub.join(tip)).unwrap();
+        }
+        let (gone, said, asked) = t.pass().await;
+        assert!(!gone && said.contains("holds 2 commits"), "{said}");
+        assert_eq!((asked, t.known()), (1 + 2, 0));
         t.says(0, "merged");
+        t.says(1, "merged");
         assert!(t.pass().await.0);
+    }
+
+    thread_local! {
+        static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+
+    /// #2567: the ceiling is one for all clones; what is over it stays as not asked, and a
+    /// remembered yes does not pass it by.
+    #[tokio::test]
+    async fn past_the_hours_questions_a_clone_stays_as_not_asked() {
+        let (a, b) = (Tips::new(3, false), Tips::new(3, false));
+        for t in [&a, &b] {
+            (0..3).for_each(|i| t.says(i, "merged"));
+        }
+        // Three, and one again before the removal; one is left for the other clone.
+        LEFT.set(3 + 1 + 1);
+        assert!(a.pass().await.0);
+        let (gone, said, asked) = b.pass().await;
+        assert!(!gone && said.contains(NOT_ASKED), "{said}");
+        assert_eq!((asked, b.known()), (1, 1));
+        let (gone, said, asked) = b.pass().await;
+        assert!(!gone && said.contains(NOT_ASKED) && asked == 0, "{said}");
+        LEFT.set(usize::MAX);
+        assert!(b.pass().await.0);
     }
 
     #[tokio::test]
@@ -2124,7 +2169,7 @@ mod tests {
             t.says(i, a);
         }
         let (gone, said, asked) = t.pass().await;
-        assert!(!gone && said.contains(ERROR), "{said}");
+        assert!(!gone && said.contains(NO_ANSWER), "{said}");
         assert_eq!((asked, t.known()), (3, 1), "a closed one is not remembered");
         t.says(2, "closed");
         let (gone, said, _) = t.pass().await;
@@ -2135,7 +2180,7 @@ mod tests {
     #[tokio::test]
     async fn a_yes_for_another_repository_or_from_a_torn_file_counts_for_nothing() {
         let t = Tips::new(1, false);
-        asked::remember(&t.file, "o/r", &t.tips, None).unwrap();
+        asked::remember(&t.file, "o/r", &t.tips, false).unwrap();
         let (gone, said, _) = t.pass().await;
         assert!(!gone && said.contains("holds 1 commit"), "{said}");
         let torn = format!("{} {}", t.hub.display(), &t.tips[0][..30]);
@@ -2150,7 +2195,7 @@ mod tests {
         let t = Tips::new(1, false);
         t.says(0, "merged");
         let hub = t.hub.to_str().unwrap();
-        asked::remember(&t.file, hub, &t.tips, None).unwrap();
+        asked::remember(&t.file, hub, &t.tips, false).unwrap();
         let copy = t.held.join("copy");
         put(&copy.join(".gitignore"), "mine\n");
         let (gone, _, asked) = t.pass().await;
