@@ -830,7 +830,7 @@ impl State {
                     id.clone(),
                     MsgSent {
                         to: heir
-                            .or_else(|| self.back_to_writer(m).filter(|_| gone))
+                            .or_else(|| self.back_to_writer(m, to).filter(|_| gone))
                             .unwrap_or_else(|| COORDINATOR.into()),
                         kind: DEADLETTER.into(),
                         reference: m.reference.clone(),
@@ -844,10 +844,12 @@ impl State {
             .collect()
     }
 
-    /// The agent a tell its reader never read goes back to (#2822): who wrote it, or who runs its
-    /// work now, if up. Not a STOP or HOLD, whose letter brakes a merge until it is read, nor what
+    /// The agent a tell the reviewer `to` never read goes back to (#2822): who wrote it, or who runs
+    /// its work now, if up. Only a reviewer's, spawned for a pull request: the work of any other
+    /// agent that is down has nobody to take it up but the coordinator. Not a STOP or HOLD, whose letter brakes a merge until it is read, nor what
     /// was meant for the coordinator.
-    fn back_to_writer(&self, m: &Msg) -> Option<String> {
+    fn back_to_writer(&self, m: &Msg, to: &str) -> Option<String> {
+        made_parts(&self.spawn_of(to)?.request.why)?;
         let writer = self.running_now(&m.from);
         let back = self.agents.contains_key(&writer)
             && self.coordinator() != Some(writer.as_str())
@@ -3243,37 +3245,68 @@ mod tests {
         assert!(!of("x#rung").contains("digest"), "{lines:?}");
     }
 
-    /// #2822: what nobody read goes back to who wrote it, when that one is up.
+    /// #2822: what a reviewer never read goes back to who wrote it, when that one is up. What any
+    /// other agent that is down never read is the coordinator's, as its work is.
     #[test]
-    fn a_tell_to_an_agent_that_is_down_goes_to_its_writer_if_up_else_to_the_coordinator() {
+    fn a_tell_to_a_gone_reviewer_goes_to_its_writer_if_up_and_to_a_gone_lead_to_the_coordinator() {
+        const REVIEWER: &str = "agent:h/s/rv";
+        const LEAD: &str = "agent:h/s/lead";
         let now = Utc::now();
         let mut s = State::default();
         let up = serde_json::json!({"host": "h", "state": "idle", "since": now});
-        let up = serde_json::from_value(up).unwrap();
-        s.agents.insert("agent:h/s/up".into(), up);
+        let up: Agent = serde_json::from_value(up).unwrap();
+        s.agents.insert(LEAD.into(), up.clone());
+        s.agents.insert("agent:h/s/other".into(), up);
         let down = now - chrono::Duration::minutes(11);
-        s.agents.insert_away("agent:h/s/gone".into(), down);
-        for (id, from) in [
-            ("1", "agent:h/s/up"),
-            ("2", "agent:h/s/down"),
-            ("3", "host:h"),
+        for gone in [REVIEWER, "agent:h/s/old-lead"] {
+            s.agents.insert_away(gone.into(), down);
+        }
+        // Its own lead, and the reviewer it has spawned for a pull request.
+        s.apply(&role_led(REVIEWER, Level::Implementer, Some(LEAD)));
+        for (id, agent, why) in [
+            (
+                "sp1",
+                REVIEWER,
+                "agent:h/s/w READY o/r#7 at 01234567; profile p has review",
+            ),
+            ("sp2", "agent:h/s/old-lead", "a lead"),
         ] {
+            let req = serde_json::from_value(serde_json::json!({
+                "agent": agent, "name": "a", "host": "h", "session": "s", "profile": "p",
+                "repo": "o/r", "branch": "b", "brief": "x", "why": why
+            }))
+            .unwrap();
+            let sp = Spawn::requested(req, LEAD.into(), "p".into(), down);
+            s.spawns.insert(id.into(), sp);
+        }
+        let to = |s: &mut State, from: &str, to: &str, kind: &str| {
             let msg = Msg {
                 from: from.into(),
-                to: "agent:h/s/gone".into(),
-                kind: "ASK".into(),
+                to: to.into(),
+                kind: kind.into(),
                 reference: "x#1".into(),
                 text: "which?".into(),
                 since: now - chrono::Duration::minutes(12),
             };
-            s.mail.insert(id.into(), crate::tell::Mail::sent(msg));
+            s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
+            let got = s.dead_letters("h", now);
+            assert_eq!(got.len(), 1, "{from} {kind}");
+            got[0].1.to.clone()
+        };
+        for kind in ["ASK", "READY", "HANDOFF", "INFO"] {
+            assert_eq!(to(&mut s, LEAD, REVIEWER, kind), LEAD, "its own lead");
+            assert_eq!(
+                to(&mut s, "agent:h/s/other", REVIEWER, kind),
+                "agent:h/s/other"
+            );
+            for from in [LEAD, "agent:h/s/other"] {
+                assert_eq!(to(&mut s, from, "agent:h/s/old-lead", kind), COORDINATOR);
+            }
         }
-        let got = s.dead_letters("h", now);
-        let to: Vec<&str> = got.iter().map(|(_, m)| m.to.as_str()).collect();
-        assert_eq!(to, ["agent:h/s/up", COORDINATOR, COORDINATOR]);
-        // A STOP brakes a merge through its letter, which is the coordinator's to read.
-        s.mail.get_mut("1").unwrap().msg.kind = "STOP".into();
-        assert_eq!(s.dead_letters("h", now)[0].1.to, COORDINATOR);
+        assert_eq!(to(&mut s, "agent:h/s/down", REVIEWER, "ASK"), COORDINATOR);
+        assert_eq!(to(&mut s, "host:h", REVIEWER, "ASK"), COORDINATOR);
+        // It brakes a merge through its letter, which is the coordinator's to read.
+        assert_eq!(to(&mut s, LEAD, REVIEWER, "STOP"), COORDINATOR);
     }
 
     /// #2822: the writer gone too, its letter goes on once to the coordinator, and there it stays.

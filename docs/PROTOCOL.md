@@ -1621,7 +1621,7 @@ agent, or of the one that replaced it, stays refused until the letter is read. A
 down (`agent.down`) for 10 min (a listing flap that comes back up is not), is a **dead letter**:
 the recipient's host (for an expired one, also the coordinator's host, so a tell to an agent whose
 host is gone still arrives) writes one
-`msg.sent` to `coordinator` (or the writer, below) with kind `DEADLETTER`, `re` = the tell, the tell's ref, and the text
+`msg.sent` to `coordinator` (or a reviewer's writer, below) with kind `DEADLETTER`, `re` = the tell, the tell's ref, and the text
 `[expired|recipient gone, queued <age> ago from <sender> to <recipient>, sent <time>] <text>`. That
 one event takes the tell off its recipient's queue (only a host's `DEADLETTER` does; one for a tell
 already read or handed over is ignored), and its id is
@@ -1648,10 +1648,11 @@ is still up (#1390). The text says so when the old session was rung and may have
 goes on the same way when its holder is replaced, but for one a STOP or HOLD brakes through.
 Nothing moves while a successor has still to take the name: those tells are the name's.
 
-A tell to an agent that is down and was not replaced goes, as such a letter, back to its writer,
-or to who runs the writer's work now, when that one is up; else to the coordinator (#2822). The
-coordinator keeps getting the letters of a STOP or HOLD, which brake a merge, of a tell that was
-meant for it, and of what a host wrote. A letter whose holder goes down with no successor goes on
+A tell to a reviewer (spawned for a pull request's review) that is down and was not replaced goes,
+as such a letter, back to its writer, or to who runs the writer's work now, when that one is up;
+else to the coordinator (#2822). The coordinator keeps getting the letters of a STOP or HOLD, which
+brake a merge, of a tell that was meant for it, of what a host wrote, and of every tell to any
+other agent that is down: that one's work has nobody else to take it up. A letter whose holder goes down with no successor goes on
 once to the coordinator and no further. A host from before this leaves it with the holder.
 
 Nothing is closed unrung either, with one exception (#456): a `MERGED` to the root coordinator
