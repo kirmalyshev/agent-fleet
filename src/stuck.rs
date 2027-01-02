@@ -909,18 +909,74 @@ pub(crate) enum InBox {
 /// What on `target`'s screen forbids typing into it, read once, right before; `None` when
 /// nothing does.
 pub(crate) async fn in_box(sock: &Mux, target: &str, kind: &str) -> anyhow::Result<Option<InBox>> {
+    Ok(forbids(kind, &styled(sock, target).await?))
+}
+
+/// `target`'s visible screen with its styles.
+async fn styled(sock: &Mux, target: &str) -> anyhow::Result<String> {
     let params = json!({ "target": target, "source": "visible", "format": "ansi",
         "strip_ansi": false });
     let got = herdr_call(sock, "agent.read", params).await?;
-    let Some(screen) = got["read"]["text"].as_str() else {
-        anyhow::bail!("no read.text in the reply to agent.read");
-    };
+    match got["read"]["text"].as_str() {
+        Some(screen) => Ok(screen.to_string()),
+        None => anyhow::bail!("no read.text in the reply to agent.read"),
+    }
+}
+
+fn forbids(kind: &str, screen: &str) -> Option<InBox> {
     use crate::program::screen;
     if screen::session_list(Some(kind), &screen::plain(screen)) {
-        return Ok(Some(InBox::SessionList));
+        return Some(InBox::SessionList);
     }
     let text = screen::box_text(kind, screen).filter(|t| !t.is_empty());
-    Ok(text.map(InBox::Text))
+    text.map(InBox::Text)
+}
+
+/// How often the box is looked at for the keys that emptied it, and how long between.
+const EMPTIED_LOOKS: (u32, std::time::Duration) = (10, std::time::Duration::from_millis(100));
+
+/// `in_box` for who types next, under the typing lock and at no agent in a turn: the left-over of
+/// a terminal's answers, which nobody typed, is taken out of the box first (#2822). Only what was
+/// read twice is, and a box that is not empty after it is left as it is: it forbids the typing.
+pub(crate) async fn box_to_type(
+    sock: &Mux,
+    target: &str,
+    kind: &str,
+) -> anyhow::Result<Option<InBox>> {
+    use crate::program::screen::{plain, state_on_screen, stray_answer};
+    let first = styled(sock, target).await?;
+    let Some(stray) = stray_answer(kind, &first) else {
+        return Ok(forbids(kind, &first));
+    };
+    let again = styled(sock, target).await?;
+    if stray_answer(kind, &again).as_ref() != Some(&stray) {
+        return Ok(forbids(kind, &again));
+    }
+    if state_on_screen(kind, &plain(&again)) == Some(AgentState::Working) {
+        return Ok(Some(InBox::Text(stray)));
+    }
+    let keys = vec!["backspace"; stray.chars().count()];
+    herdr_call(
+        sock,
+        "agent.send_keys",
+        json!({ "target": target, "keys": keys }),
+    )
+    .await?;
+    let (looks, pause) = EMPTIED_LOOKS;
+    for _ in 0..looks {
+        tokio::time::sleep(pause).await;
+        let screen = styled(sock, target).await?;
+        if Program::of(kind).and_then(|p| p.screen.typed?(&screen)) == Some(String::new()) {
+            eprintln!(
+                "agent-fleet: {target}: `{stray}`, the left-over of a terminal's answer, is taken out of its input box"
+            );
+            return Ok(forbids(kind, &screen));
+        }
+    }
+    eprintln!(
+        "agent-fleet: {target}: its input box is not empty after `{stray}`, the left-over of a terminal's answer, was taken out: nothing is typed"
+    );
+    Ok(Some(InBox::Text(stray)))
 }
 
 /// herdr's `agent.read` of `target`'s visible screen, ANSI stripped; the text is `read.text`.

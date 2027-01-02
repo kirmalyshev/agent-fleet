@@ -229,7 +229,8 @@ impl Host {
             && let Some(held) = crate::stuck::in_box(&self.cfg.mux, &pane, kind)
                 .await
                 .ok()?
-            && !matches!(&held, InBox::Text(t) if our_ring(state, t))
+            && !matches!(&held, InBox::Text(t) if our_ring(state, t)
+                || crate::program::screen::terminal_answer(t))
         {
             return None;
         }

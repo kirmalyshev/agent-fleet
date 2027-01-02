@@ -628,6 +628,7 @@ impl Host {
                     // Right before `/exit`, not as it was at the scan.
                     let start = self.right_proof(agent, pane).await?;
                     self.restart_screen(pane, &kind).await?;
+                    self.restart_box(pane, &kind).await?;
                     let Some(shell) = self.shell_pid(pane).await else {
                         return refuse("herdr does not say which shell its pane has");
                     };

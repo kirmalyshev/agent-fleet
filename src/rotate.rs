@@ -1772,7 +1772,10 @@ async fn swap(
             let _typing = typing(data)
                 .await
                 .context("the old session was not told to exit; it is still the coordinator")?;
-            if crate::stuck::in_box(sock, pane, &kind).await?.is_some() {
+            if crate::stuck::box_to_type(sock, pane, &kind)
+                .await?
+                .is_some()
+            {
                 bail!(
                     "its input box holds unsent text in {pane}; the old session was not told \
                      to exit and is still the coordinator"
@@ -2226,7 +2229,7 @@ async fn clear_box(
 ) -> Result<()> {
     // Held over the look and the Enter, never over the turn that follows.
     let lock = typing(data).await?;
-    let text = match crate::stuck::in_box(sock, pane, kind).await? {
+    let text = match crate::stuck::box_to_type(sock, pane, kind).await? {
         None => return Ok(()),
         Some(InBox::SessionList) => bail!("{pane} shows the program's list of sessions"),
         Some(InBox::Text(text)) => text,
@@ -3883,7 +3886,14 @@ mod tests {
     async fn exit_is_typed_only_into_an_empty_box() {
         let ours = "[fleet lead→coordinator] OK r#1: go (ack 01A)";
         let list = "x\n  Needs input\n  Working\n  Completed";
-        for (boxed, exits) in [("half a thought", false), (list, false), (ours, true)] {
+        for (boxed, exits) in [
+            ("half a thought", false),
+            (list, false),
+            (ours, true),
+            // #2822: the left-over of a terminal's answer is taken out first.
+            ("84;3R", true),
+            ("84;3R wait", false),
+        ] {
             let pane = Pane {
                 boxed: Mutex::new(Some(boxed.into())),
                 ..Pane::default()
@@ -4266,6 +4276,11 @@ mod tests {
                             let k = k.as_str().unwrap().to_string();
                             if k == "enter" {
                                 fake.boxed.lock().unwrap().take();
+                            }
+                            if k == "backspace"
+                                && let Some(text) = fake.boxed.lock().unwrap().as_mut()
+                            {
+                                text.pop();
                             }
                             if k == "enter" && !fake.deaf {
                                 *fake.answered.lock().unwrap() = true;

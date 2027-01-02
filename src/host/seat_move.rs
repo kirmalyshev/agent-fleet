@@ -377,7 +377,13 @@ impl super::Host {
             // nothing typed.
             let resting = matches!(self.holds(pane).await,
                 InPane::Coordinator(status) if matches!(status.as_str(), "idle" | "done"));
-            if !resting || self.hold_exit(pane, program).await.is_some() {
+            if !resting
+                || self.hold_exit(pane, program).await.is_some()
+                || !matches!(
+                    crate::stuck::box_to_type(sock, pane, program).await,
+                    Ok(None)
+                )
+            {
                 return Ok(());
             }
             // What tells its session apart, while the pane still holds it (#2409).
@@ -1306,6 +1312,12 @@ mod tests {
         assert!(why.contains("list of sessions"), "{why}");
         host.end_old(&seat, "w:1").await.unwrap();
         assert!(fake.prompts.lock().unwrap().is_empty());
+        // #2822: nor behind the left-over of a terminal's answer that stays in the box.
+        *fake.screen.lock().unwrap() = prompt_box("8;3R");
+        *fake.deaf.lock().unwrap() = true;
+        host.end_old(&seat, "w:1").await.unwrap();
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(fake.keys.lock().unwrap().len(), 1, "one try to clear it");
         *fake.screen.lock().unwrap() = prompt_box("");
         assert_eq!(host.hold_exit("w:1", "claude").await, None);
     }

@@ -563,6 +563,15 @@ impl Host {
             .map_err(|e| Stop::Refuse(format!("{e:#}. Nothing was closed")))
     }
 
+    /// An empty prompt line for `/exit`. The caller holds the typing lock.
+    pub(super) async fn restart_box(&self, pane: &str, kind: &str) -> Result<(), Stop> {
+        match crate::stuck::box_to_type(&self.cfg.mux, pane, kind).await {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => refuse("its prompt line holds an unsent draft"),
+            Err(_) => refuse("its screen cannot be read"),
+        }
+    }
+
     /// Why the prompt line or the screen forbids `/exit` now.
     pub(super) async fn restart_screen(&self, pane: &str, kind: &str) -> Result<(), Stop> {
         let params = json!({ "target": pane, "source": "visible", "format": "ansi",
@@ -630,6 +639,7 @@ impl Host {
                     let mut plan = self.restart_plan(agent, pane, &mcp).await?;
                     plan.args.extend(more);
                     self.restart_screen(pane, &plan.kind).await?;
+                    self.restart_box(pane, &plan.kind).await?;
                     // Before `/exit`, so a failed write leaves the agent as it is; claude reads
                     // the file only as it starts.
                     if let Some((file, servers)) = &plan.mcp
@@ -1259,6 +1269,10 @@ mod tests {
                 }
                 "agent.send_keys" => {
                     self.keys.push(p["keys"].clone());
+                    let keys = p["keys"].as_array().into_iter().flatten();
+                    for _ in keys.filter(|k| *k == "backspace") {
+                        self.typed.pop();
+                    }
                     self.dialog = false;
                     json!({})
                 }
@@ -4143,6 +4157,17 @@ mod tests {
             let fake = f.fake.lock().unwrap();
             assert!(fake.prompts.is_empty() && fake.starts.is_empty(), "{why}");
         }
+    }
+
+    /// #2822: `/exit` is typed into a box the left-over of a terminal's answer was taken out of.
+    #[tokio::test]
+    async fn a_restart_takes_the_left_over_of_a_terminals_answer_out_first() {
+        let f = fx(|f| f.typed = "9;3R".into()).await;
+        let r = f.restart().await;
+        assert_eq!(r.outcome, RestartOutcome::Restarted, "{}", r.text);
+        let fake = f.fake.lock().unwrap();
+        assert_eq!(fake.typed, "");
+        assert_eq!(fake.keys, [json!(vec!["backspace"; 4])]);
     }
 
     #[tokio::test]

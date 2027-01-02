@@ -837,7 +837,12 @@ impl Host {
                 let kind = view.state.agents.get(to).and_then(|a| a.kind.as_deref());
                 let why = match kind {
                     Some(kind) => {
-                        match crate::stuck::in_box(&self.cfg.mux, &pane, kind).await {
+                        // In a turn nothing is taken out of its box.
+                        let held = match queue {
+                            true => crate::stuck::in_box(&self.cfg.mux, &pane, kind).await,
+                            false => crate::stuck::box_to_type(&self.cfg.mux, &pane, kind).await,
+                        };
+                        match held {
                             Ok(Some(InBox::SessionList)) => {
                                 Some("its pane shows the program's list of sessions")
                             }
@@ -3277,6 +3282,112 @@ mod tests {
             let (_host, fake) = told_with_a_box(dir.path(), false, inside).await;
             assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
         }
+    }
+
+    use futures_util::future::join_all;
+
+    /// #2822: what is left of a terminal's answers, each form as it was seen in a box.
+    const STRAY: [&str; 6] = ["8;3R", "84;3R", "9;3R", "[69;3R", "3Rc", "8;3R84;3R"];
+
+    /// #2822: nobody typed them, so they hold no ring, and are taken out before it is typed.
+    #[tokio::test]
+    async fn the_left_over_of_a_terminals_answer_is_cleared_before_the_ring() {
+        let held = join_all(STRAY.map(async |stray| {
+            let dir = tempfile::tempdir().unwrap();
+            let (_host, fake) = told_with_a_box(dir.path(), false, |_| stray.into()).await;
+            let rung = until(|| !fake.prompts.lock().unwrap().is_empty()).await;
+            let screen = crate::program::screen::plain(&fake.screen.lock().unwrap());
+            (!rung || screen.contains(stray)).then_some((stray, rung))
+        }));
+        let held: Vec<_> = held.await.into_iter().flatten().collect();
+        assert!(held.is_empty(), "held, or typed behind it: {held:?}");
+    }
+
+    /// #2822: nor do they keep a pane from being closed.
+    #[tokio::test]
+    async fn the_left_over_of_a_terminals_answer_is_no_unsent_draft() {
+        let kept = join_all(STRAY.map(async |stray| {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+            *fake.screen.lock().unwrap() = box_holding(stray);
+            let mut a = host.view().unwrap().state.agents["agent:h/s/a"].clone();
+            a.state = AgentState::Idle;
+            a.kind = Some("claude".into());
+            let quiet = crate::retire::pane_quiet(&host.cfg.mux, &a, "w:1").await;
+            quiet.err().map(|why| (stray, why))
+        }));
+        let kept: Vec<_> = kept.await.into_iter().flatten().collect();
+        assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    /// #2822: a lone letter, and an answer with anything more, are a person's: kept as they are.
+    #[tokio::test]
+    async fn a_lone_letter_or_an_answer_with_a_word_more_is_a_persons_text() {
+        let texts = [
+            "R",
+            "c",
+            "Rc",
+            "8;3Rx",
+            "8;3R wait",
+            "see 8;3R",
+            "8;3",
+            "12",
+        ];
+        join_all(texts.map(async |text| {
+            let dir = tempfile::tempdir().unwrap();
+            let (_host, fake) = told_with_a_box(dir.path(), false, |_| text.into()).await;
+            tokio::time::sleep(RETRY_AFTER * 2).await;
+            assert!(
+                !fake.reads.lock().unwrap().is_empty(),
+                "never looked: {text}"
+            );
+            assert!(fake.prompts.lock().unwrap().is_empty(), "typed over {text}");
+            assert!(fake.keys.lock().unwrap().is_empty(), "touched {text}");
+        }))
+        .await;
+    }
+
+    /// #2822: what the box holds right before the keys decides: other text by then is kept.
+    #[tokio::test]
+    async fn a_word_typed_beside_the_left_over_between_the_two_looks_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        *fake.screen.lock().unwrap() = box_holding("8;3R");
+        // The screen of a read is taken as it is asked for.
+        *fake.delay.lock().unwrap() = 400;
+        let look = crate::stuck::box_to_type(&host.cfg.mux, "w:1", "claude");
+        let person = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            *fake.screen.lock().unwrap() = box_holding("8;3R wait");
+        };
+        let (held, ()) = tokio::join!(look, person);
+        assert!(matches!(held, Ok(Some(InBox::Text(t))) if t == "8;3Rwait"));
+        assert!(fake.keys.lock().unwrap().is_empty(), "touched");
+    }
+
+    /// #2822: nothing is taken out of the box of an agent in a turn, and nothing is typed there.
+    #[tokio::test]
+    async fn the_left_over_in_the_box_of_a_working_agent_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        *fake.screen.lock().unwrap() =
+            box_holding("8;3R").replace("? for shortcuts", "esc to interrupt");
+        let held = crate::stuck::box_to_type(&host.cfg.mux, "w:1", "claude").await;
+        assert!(matches!(held, Ok(Some(InBox::Text(_)))));
+        assert!(fake.keys.lock().unwrap().is_empty(), "touched");
+    }
+
+    /// #2822: a box that is not empty after the keys gets no ring, and no more keys in that try.
+    #[tokio::test]
+    async fn a_box_the_keys_did_not_empty_is_not_typed_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        *fake.screen.lock().unwrap() = box_holding("8;3R");
+        *fake.deaf.lock().unwrap() = true;
+        let held = crate::stuck::box_to_type(&host.cfg.mux, "w:1", "claude").await;
+        assert!(matches!(held, Ok(Some(InBox::Text(_)))));
+        let keys = fake.keys.lock().unwrap().clone();
+        assert_eq!(keys, [("w:1".to_string(), json!(vec!["backspace"; 4]))]);
     }
 
     /// #3045: the same words as a person's draft are held as a draft, not as a dialog.

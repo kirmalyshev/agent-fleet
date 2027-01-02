@@ -4818,6 +4818,20 @@ async fn close_up(state: &crate::state::State, agent: &str, pane: &str, sock: &M
     }
 }
 
+/// The left-over of a terminal's answer in the input box of `pane`, for the log (#2822).
+async fn stray_in(
+    state: &crate::state::State,
+    agent: &str,
+    pane: &str,
+    sock: &Mux,
+) -> Option<String> {
+    let kind = state.agents.get(agent)?.kind.as_deref()?;
+    let params = serde_json::json!({ "target": pane, "source": "visible", "format": "ansi",
+        "strip_ansi": false });
+    let got = crate::mux::herdr_call(sock, "agent.read", params).await;
+    crate::program::screen::stray_answer(kind, got.ok()?["read"]["text"].as_str()?)
+}
+
 /// `agent` is down but its spawn result recorded `pane`, which may still be open at a shell —
 /// the leftover a handoff could not close (#699). herdr reuses pane ids, so only a pane
 /// `agent.get` still names for `agent` is closed: a pane another agent took, a holder it
@@ -4851,8 +4865,15 @@ async fn close_leftover(
         }
         Err(e) => return Err(e),
     }
+    let stray = stray_in(state, agent, pane, sock).await;
     match crate::mux::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": pane })).await {
-        Ok(_) => {}
+        Ok(_) => {
+            if let Some(stray) = stray {
+                eprintln!(
+                    "agent-fleet: {agent}: pane {pane} closed with `{stray}`, the left-over of a terminal's answer, in its input box"
+                );
+            }
+        }
         Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
             return Ok(format!("no pane to close: {pane} is gone"));
         }
@@ -8319,7 +8340,13 @@ mod tests {
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert_eq!(
             *calls.lock().unwrap(),
-            ["agent.get", "agent.read", "agent.get", "pane.close"]
+            [
+                "agent.get",
+                "agent.read",
+                "agent.get",
+                "agent.read",
+                "pane.close"
+            ]
         );
         assert!(f.wt.exists(), "the tree is the author's");
 

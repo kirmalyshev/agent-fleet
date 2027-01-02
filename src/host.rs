@@ -4776,6 +4776,8 @@ pub(crate) mod tests {
         pub(super) names: Mutex<HashMap<String, String>>,
         /// The `(target, keys)` of each `agent.send_keys`.
         pub(super) keys: Mutex<Vec<(String, Value)>>,
+        /// Keys change nothing on the screen.
+        pub(super) deaf: Mutex<bool>,
         /// `agent.rename` answers with an error.
         pub(super) refuse_rename: Mutex<bool>,
         /// The panes `pane.get` no longer has.
@@ -4963,6 +4965,34 @@ pub(crate) mod tests {
             })
         }
 
+        /// A backspace takes the last character its box holds.
+        fn erase(&self, keys: &Value) {
+            let keys = keys.as_array().into_iter().flatten();
+            let mut screen = self.screen.lock().unwrap();
+            if *self.deaf.lock().unwrap() {
+                return;
+            }
+            for _ in keys.filter(|k| *k == "backspace") {
+                let Some(glyph) = screen.rfind('❯') else {
+                    return;
+                };
+                // The glyph and the space after it, of either kind.
+                let start = glyph
+                    + screen[glyph..]
+                        .chars()
+                        .take(2)
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                let end = screen[start..]
+                    .find('\n')
+                    .map_or(screen.len(), |n| start + n);
+                let last = screen[start..end].char_indices().next_back();
+                if let Some((at, _)) = last {
+                    screen.remove(start + at);
+                }
+            }
+        }
+
         pub(super) async fn set(&self, status: &str) {
             *self.status.lock().unwrap() = status.into();
             let ev = json!({ "event": "pane.agent_status_changed", "data": {
@@ -5113,6 +5143,7 @@ pub(crate) mod tests {
                                 .lock()
                                 .unwrap()
                                 .push((p["target"].as_str().unwrap().into(), p["keys"].clone()));
+                            fake.erase(&p["keys"]);
                             wr.answer(reply(json!({})).as_bytes()).await;
                         }
                         "agent.rename" => {
