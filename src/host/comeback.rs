@@ -384,9 +384,11 @@ impl Host {
                     (Runs::Unknown("server not known".into()), Spot::Taken)
                 };
                 let unknown = matches!(runs, Runs::Unknown(_));
+                // One given up runs at a dialog, say: back only once its prompt is seen.
+                let away = given && (runs != Runs::Yes || self.comeback_no_prompt(&e.pane).await);
                 if again {
                     match runs {
-                        Runs::Yes => later.push(format!("{agent}: runs after all")),
+                        Runs::Yes if !away => later.push(format!("{agent}: runs after all")),
                         Runs::No if e.unknown => {
                             later.push(format!("{agent}: known now not to run"))
                         }
@@ -394,9 +396,7 @@ impl Host {
                     }
                 }
                 let verdict = match &e.state {
-                    Return::GivenUp(why) if runs != Runs::Yes => {
-                        Verdict::Cannot(format!("given up: {why}"))
-                    }
+                    Return::GivenUp(why) if away => Verdict::Cannot(format!("given up: {why}")),
                     _ => self.would_come_back(&state, agent, runs, spot),
                 };
                 let to = match &verdict {
@@ -454,6 +454,16 @@ impl Host {
             *last = Some(now);
         }
         due
+    }
+
+    /// Whether an agent's program is in `pane` and not seen at its prompt, or the pane does not
+    /// say. One that runs in another pane is not asked.
+    async fn comeback_no_prompt(&self, pane: &str) -> bool {
+        match self.in_pane(pane).await {
+            Ok(Some(run)) => !self.prompt_shows(pane, &run.kind).await,
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 
     /// The pane's program resumes the record's session with the fleet's settings.

@@ -125,8 +125,8 @@ impl Host {
             }
         }
         self.right_given_up(&view.state, &mut cannot);
-        self.comeback_unreturned(&view.state, &mut cannot).await;
-        self.tell_unrecorded(&view.state, looked, cannot, &fine)
+        let heard = self.comeback_unreturned(&view.state, &mut cannot).await;
+        self.tell_unrecorded(&view.state, looked, cannot, &heard, &fine)
             .await;
     }
 
@@ -233,6 +233,7 @@ impl Host {
         state: &State,
         looked: &mut Looked,
         cannot: BTreeMap<String, String>,
+        heard: &BTreeMap<String, Vec<String>>,
         fine: &BTreeSet<String>,
     ) {
         let data = &self.cfg.data_dir;
@@ -281,7 +282,8 @@ impl Host {
             if told.contains(agent) {
                 continue;
             }
-            for lead in self.at_shell_leads(agent) {
+            let leads = heard.get(agent).cloned();
+            for lead in leads.unwrap_or_else(|| self.at_shell_leads(agent)) {
                 by_lead.entry(lead).or_default().push((agent, why));
             }
         }

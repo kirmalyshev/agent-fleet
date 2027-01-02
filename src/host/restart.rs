@@ -842,17 +842,9 @@ impl Host {
                             shown = Some(first);
                         }
                         "with a session herdr reports, or at its prompt (a dialog?)"
-                    } else if got["agent_status"] == "working" {
+                    } else if self.at_prompt(pane, &plan.kind, &got).await {
                         break named;
                     } else {
-                        let screen = crate::stuck::screen_of(self, pane).await;
-                        let ready = screen.is_some_and(|s| {
-                            before_brief(&plan.kind) != BeforeBrief::InputBox
-                                || crate::program::screen::input_box_shows(&plan.kind, &s)
-                        });
-                        if resting(&got) && ready {
-                            break named;
-                        }
                         "at its prompt (a dialog?)"
                     }
                 }
@@ -864,6 +856,30 @@ impl Host {
             tokio::time::sleep(WAITS.poll).await;
         };
         Ok(named)
+    }
+
+    /// Whether the program in `pane`, `got` by herdr's word, works, or rests with its input box on
+    /// the screen where its kind's start waits for one.
+    async fn at_prompt(&self, pane: &str, kind: &str, got: &Value) -> bool {
+        if got["agent_status"] == "working" {
+            return true;
+        }
+        let screen = crate::stuck::screen_of(self, pane).await;
+        resting(got)
+            && screen.is_some_and(|s| {
+                before_brief(kind) != BeforeBrief::InputBox
+                    || crate::program::screen::input_box_shows(kind, &s)
+            })
+    }
+
+    /// The same of what is in `pane` now. A kind whose start waits for no input box is past
+    /// asking; a pane that cannot be read shows none.
+    pub(super) async fn prompt_shows(&self, pane: &str, kind: &str) -> bool {
+        before_brief(kind) != BeforeBrief::InputBox
+            || match self.restart_agent(pane).await {
+                Ok(got) => self.at_prompt(pane, kind, &got).await,
+                Err(_) => false,
+            }
     }
 
     /// The program's input line is on the screen with nothing in it, and no dialog is: read as
@@ -1048,6 +1064,8 @@ mod tests {
         /// `/exit` leaves the program there: with `dialog` it shows claude's exit dialog.
         stays: bool,
         dialog: bool,
+        /// herdr cannot read a screen.
+        unread: bool,
         start_fails: bool,
         /// This many starts answer `agent_name_taken`, listing `holder` as the panes.
         taken: u32,
@@ -1204,6 +1222,7 @@ mod tests {
                     }
                     json!({ "agent": self.agent() })
                 }
+                "agent.read" if self.unread => return Err("pane_unreadable"),
                 "agent.read" => json!({ "read": { "text": self.screen() } }),
                 "pane.process_info" if self.no_info && !self.starts.is_empty() => {
                     return Err("unknown_method");
@@ -1419,6 +1438,7 @@ mod tests {
             gets: 0,
             stays: false,
             dialog: false,
+            unread: false,
             start_fails: false,
             taken: 0,
             holder: vec!["w:1"],
@@ -2332,6 +2352,224 @@ mod tests {
         write(&f, &list);
         pass(&f).await;
         assert_eq!(cards(&f), 0);
+    }
+
+    /// Its program runs in its pane, and its start was given up as it never came to its prompt.
+    async fn at_a_dialog() -> (Fx, tempfile::TempDir) {
+        let (f, repo, _) = listed(|_| {}, json!({})).await;
+        step(&f).await;
+        give_up(&f);
+        f.fake.lock().unwrap().dialog = true;
+        (f, repo)
+    }
+
+    fn give_up(f: &Fx) {
+        let mut list = on_list(f);
+        let why = "it did not come back at its prompt (a dialog?)";
+        list["agents"][AGENT]["state"] = json!({ "name": "given_up", "why": why });
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_given_up_at_a_dialog_is_back_once_its_prompt_or_a_turn_is_seen() {
+        let (f, _repo) = at_a_dialog().await;
+        let mut looked = Default::default();
+        let look = async || {
+            f.host.comeback_due(chrono::Utc::now()).await;
+            let name = on_list(&f)["agents"][AGENT]["state"]["name"].clone();
+            // The next listing makes the one of the other.
+            match name == "unlisted" {
+                true => "back".into(),
+                false => name,
+            }
+        };
+        for unread in [false, true] {
+            f.fake.lock().unwrap().unread = unread;
+            for _ in 0..2 {
+                assert_eq!(look().await, "given_up", "unread {unread}");
+                passes(&f, &mut looked, 1).await;
+            }
+        }
+        // Nobody is up to hear of it here: one card, with the place and nothing of the screen.
+        let said: Vec<_> = (f.events().into_iter())
+            .filter_map(|k| match k {
+                Known::AskRaised(a) => a.context,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("at its prompt (a dialog?), in pane w:1"));
+        assert!(!said[0].contains("Background work"), "{said:?}");
+
+        // Its prompt is there, and cannot be read: that proves nothing.
+        f.fake.lock().unwrap().dialog = false;
+        assert_eq!(look().await, "given_up");
+        f.fake.lock().unwrap().unread = false;
+        assert_eq!(look().await, "back");
+
+        give_up(&f);
+        {
+            let mut fake = f.fake.lock().unwrap();
+            fake.dialog = true;
+            fake.status = "working".into();
+        }
+        assert_eq!(look().await, "back");
+    }
+
+    #[tokio::test]
+    async fn a_kind_whose_start_waits_for_no_input_box_is_not_asked_for_one() {
+        let (f, _repo) = at_a_dialog().await;
+        for (kind, shows) in [("claude", false), ("codex", true), ("devin", true)] {
+            assert_eq!(f.host.prompt_shows("w:1", kind).await, shows, "{kind}");
+        }
+    }
+
+    const ROOT: &str = "agent:h/s/coordinator";
+
+    fn by_host(f: &Fx, body: Known) -> String {
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let event = Envelope::new(by, "p", body).into_event();
+        let id = event.id.clone();
+        f.append(event);
+        id
+    }
+
+    /// `AGENT` leads under the coordinator `ROOT`, which is up only after `root_up`.
+    fn under_a_coordinator(f: &Fx) {
+        use crate::event::{AgentRole, Level};
+        for (agent, level, lead) in [
+            (ROOT, Level::RootCoordinator, None),
+            (AGENT, Level::DomainLead, Some(ROOT.to_string())),
+        ] {
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead,
+                domain: None,
+            });
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: agent.into(),
+            };
+            f.append(Envelope::new(actor, "p", role).into_event());
+        }
+    }
+
+    fn root_up(f: &Fx) {
+        let up = AgentUp {
+            agent: ROOT.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w:2".into()),
+        };
+        by_host(f, Known::AgentUp(up));
+    }
+
+    /// The card that no coordinator is up (#3163) holds back a coordinator's line alone.
+    #[tokio::test]
+    async fn the_card_that_no_coordinator_is_up_hides_no_other_agent() {
+        let (f, _repo) = at_a_dialog().await;
+        under_a_coordinator(&f);
+        let none_up = json!({ "question": "No coordinator runs", "options": [],
+            "cause": "comeback:coordinator@h" });
+        let none_up = by_host(
+            &f,
+            Known::AskRaised(serde_json::from_value(none_up).unwrap()),
+        );
+        let named = async || {
+            passes(&f, &mut Default::default(), 1).await;
+            let view = f.host.view().unwrap();
+            let open = view
+                .state
+                .asks
+                .values()
+                .filter_map(|a| a.open()?.context.clone());
+            let open: Vec<String> = open.collect();
+            assert_eq!(open.len(), 1, "{open:?}");
+            [ROOT, AGENT].map(|a| open[0].contains(&format!("{a}: ")))
+        };
+        // It is gone: that is the other card's.
+        let mut list = on_list(&f);
+        list["agents"][ROOT] = list["agents"][AGENT].clone();
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+        assert_eq!(named().await, [false, true]);
+        // Its program is there, at a dialog: its line comes once the other card is gone.
+        root_up(&f);
+        assert_eq!(named().await, [false, true]);
+        let over = json!({ "reason": "a coordinator is up" });
+        let over = Known::AskWithdrawn(serde_json::from_value(over).unwrap());
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        f.append(Envelope::new(by, "p", over).re(&none_up).into_event());
+        assert_eq!(named().await, [true, true]);
+    }
+
+    /// Exactly one that is up hears of one that is stuck, or the one card of the crash names it.
+    #[tokio::test]
+    async fn of_one_given_up_somebody_up_hears_or_the_card_names_it() {
+        let (f, _repo) = at_a_dialog().await;
+        under_a_coordinator(&f);
+        root_up(&f);
+        let entry = on_list(&f)["agents"][AGENT].clone();
+        let mut looked = Default::default();
+        // Who is stuck, whom the open card names, how many were told of `AGENT` by then, and how
+        // many cards were ever raised.
+        for (stuck, card, told, raised) in [
+            // Only the coordinator, with its lead up: a person's, and nobody is told.
+            (&[ROOT][..], Some(&[ROOT][..]), 0, 1),
+            // The lead too, later: the card is made anew with both.
+            (&[ROOT, AGENT], Some(&[ROOT, AGENT]), 0, 2),
+            // The coordinator is back: no card, and it hears of its lead.
+            (&[AGENT], None, 1, 2),
+            (&[], None, 1, 2),
+            // Both at once.
+            (&[ROOT, AGENT], Some(&[ROOT, AGENT]), 1, 3),
+            (&[], None, 1, 3),
+        ] {
+            let mut list = on_list(&f);
+            for agent in [ROOT, AGENT] {
+                let mut e = entry.clone();
+                if !stuck.contains(&agent) {
+                    e["state"] = json!({ "name": "back" });
+                }
+                list["agents"][agent] = e;
+            }
+            let file = f.host.cfg.data_dir.join("return.json");
+            std::fs::write(file, list.to_string()).unwrap();
+            // One pass does it, and the next on the same list changes nothing.
+            for _ in 0..2 {
+                passes(&f, &mut looked, 1).await;
+                let view = f.host.view().unwrap();
+                let open: Vec<String> = (view.state.asks.values())
+                    .filter_map(|a| a.open()?.context.clone())
+                    .collect();
+                assert_eq!(
+                    open.len(),
+                    usize::from(card.is_some()),
+                    "{stuck:?}: {open:?}"
+                );
+                for agent in [ROOT, AGENT] {
+                    let on = open.iter().any(|c| c.contains(&format!("{agent}: ")));
+                    let wanted = card.is_some_and(|c| c.contains(&agent));
+                    assert_eq!(on, wanted, "{stuck:?}: {open:?}");
+                }
+                let tells = f.told("BLOCKED");
+                assert_eq!(tells.len(), told, "{stuck:?}: {tells:?}");
+                let right = |m: &MsgSent| m.to == ROOT && m.text.contains("in pane w:1");
+                assert!(tells.iter().all(right), "{tells:?}");
+                let cards = f
+                    .events()
+                    .into_iter()
+                    .filter(|k| matches!(k, Known::AskRaised(_)));
+                assert_eq!(cards.count(), raised, "{stuck:?}");
+            }
+        }
     }
 
     #[tokio::test]
