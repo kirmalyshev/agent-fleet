@@ -28,7 +28,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The binary with this test's own home, and nothing of a fleet the test may run under.
 fn fleet(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    let mut cmd = common::agent_fleet();
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy().into_owned();
         let ours = ["AGENT_FLEET_", "HERDR_", "TMUX"];

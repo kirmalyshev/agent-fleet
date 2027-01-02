@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::forge::Via;
@@ -1532,14 +1533,18 @@ async fn gate_lock(
     say: &(dyn Fn(String) + Sync),
     on: &(dyn Fn(GateStep) + Sync),
 ) -> Result<Holding> {
-    let locked = line::take(lock, pr, place, GATE_MAX, say);
+    let stands = AtomicU32::new(0);
+    let locked = line::take(lock, pr, place, GATE_MAX, say, &stands);
     tokio::pin!(locked);
     let mut every = tokio::time::interval(Duration::from_secs(1));
     let held = loop {
         tokio::select! {
             biased;
             held = &mut locked => break held?,
-            _ = every.tick() => on(GateStep::Waits(holder(lock))),
+            _ = every.tick() => {
+                let why = in_line(holder(lock), stands.load(Ordering::Relaxed), place.at());
+                on(GateStep::Waits(why));
+            }
         }
     };
     // A note only: a lock no one can name is still a lock.
@@ -1548,6 +1553,24 @@ async fn gate_lock(
         lock: lock.to_path_buf(),
         _held: held,
     })
+}
+
+/// `why` with the place in the line of a merge asked for at `since`; `place` 0 is not known.
+/// Only a wait behind the gate of a named PR has one (#2979).
+fn in_line(
+    why: crate::event::MergeWait,
+    place: u32,
+    since: DateTime<Utc>,
+) -> crate::event::MergeWait {
+    use crate::event::MergeWait;
+    match why {
+        MergeWait::Gate { pr, .. } if place > 0 => MergeWait::Gate {
+            pr,
+            place: Some(place),
+            since: Some(since),
+        },
+        why => why,
+    }
 }
 
 /// A held `GATE_LOCK`.
@@ -2852,7 +2875,7 @@ pub fn done(repo: &str, pr: u64, m: Merged, skip_review: Option<&str>) -> crate:
 }
 
 /// How long a `merge.requested` waits for its host: a gate takes minutes.
-pub(crate) const WAIT: Duration = Duration::from_secs(75 * 60);
+pub(crate) const WAIT: Duration = crate::state::MERGE_WAIT;
 
 /// What holds `merge` back, when that is not what `said` holds already.
 fn news(
@@ -2867,12 +2890,29 @@ fn news(
     why
 }
 
+/// That the host says nothing of the merge (#1388), once, and again when what is known of the
+/// host changes; the minutes alone are no news.
+fn no_word(
+    said: &mut Option<crate::state::AskedHost>,
+    s: &crate::state::State,
+    id: &str,
+) -> Option<String> {
+    let untaken = s.untaken.get(id);
+    let host = untaken.map(crate::state::Untaken::host);
+    if *said == host {
+        return None;
+    }
+    *said = host;
+    Some(untaken?.says(s.merges.get(id)?))
+}
+
 /// Follows the hub until the request's `merge.result` arrives.
 pub async fn wait_result(
     client: &crate::client::Client,
     id: &str,
 ) -> Result<crate::event::MergeResult> {
     let mut waits = None;
+    let mut wordless = None;
     let mut left = Unanswered::default();
     let result = |s: crate::state::State| {
         let merge = s.merges.get(id);
@@ -2881,6 +2921,11 @@ pub async fn wait_result(
         // Said when it appears and when it changes, not at each poll.
         if done.is_none()
             && let Some(why) = news(&mut waits, merge)
+        {
+            eprintln!("waiting for the merge result: {why}");
+        }
+        if done.is_none()
+            && let Some(why) = no_word(&mut wordless, &s, id)
         {
             eprintln!("waiting for the merge result: {why}");
         }
@@ -3030,8 +3075,15 @@ mod tests {
                 .await
                 .is_err()
         );
-        let six = GateStep::Waits(MergeWait::gate(6));
-        assert_eq!(told.lock().unwrap().first(), Some(&six));
+        // The next in line behind the gate of #6.
+        assert!(matches!(
+            told.lock().unwrap().first(),
+            Some(GateStep::Waits(MergeWait::Gate {
+                pr: 6,
+                place: Some(1),
+                since: Some(_)
+            }))
+        ));
         drop(first);
         assert_eq!(
             std::fs::read_to_string(&lock).unwrap(),
@@ -3048,6 +3100,61 @@ mod tests {
         // A note left by a gate that died, over a holder that writes none.
         std::fs::write(&lock, "6 4294967294").unwrap();
         assert!(matches!(holder(&lock), MergeWait::Other { .. }));
+    }
+
+    /// #2979: three merges wait in the order they were asked for, and move up when one ends.
+    #[tokio::test(start_paused = true)]
+    async fn merges_that_wait_know_their_places_and_move_up_when_one_ends() {
+        use super::{GateStep, Place, gate_lock};
+        use crate::event::MergeWait;
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("gate.lock");
+        let _gate = crate::lock::try_lock(&lock).unwrap().unwrap();
+        std::fs::write(&lock, format!("5 {}", std::process::id())).unwrap();
+        let places = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let note = |pr: u64| {
+            let places = &places;
+            move |step: GateStep| {
+                if let GateStep::Waits(MergeWait::Gate { place, .. }) = step {
+                    places.lock().unwrap().insert(pr, place);
+                }
+            }
+        };
+        let asked = |ago, id| Place::asked(Utc::now() - chrono::Duration::seconds(ago), id);
+        let (p7, p8, p9) = (asked(30, "a"), asked(20, "b"), asked(10, "c"));
+        let (on7, on8, on9) = (note(7), note(8), note(9));
+        let say = |_: String| {};
+        let now = || {
+            places
+                .lock()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let look = Duration::from_secs(3);
+        let rest = async {
+            tokio::join!(
+                gate_lock(&lock, 9, &p9, &say, &on9),
+                gate_lock(&lock, 8, &p8, &say, &on8),
+            )
+        };
+        tokio::pin!(rest);
+        {
+            let first = gate_lock(&lock, 7, &p7, &say, &on7);
+            tokio::select! {
+                _ = first => panic!("the gate is held"),
+                _ = &mut rest => panic!("the gate is held"),
+                _ = tokio::time::sleep(look) => {}
+            }
+            assert_eq!(now(), [(7, Some(1)), (8, Some(2)), (9, Some(3))]);
+        }
+        places.lock().unwrap().clear();
+        tokio::select! {
+            _ = &mut rest => panic!("the gate is held"),
+            _ = tokio::time::sleep(look) => {}
+        }
+        assert_eq!(now(), [(8, Some(1)), (9, Some(2))]);
     }
 
     #[test]
@@ -3505,6 +3612,7 @@ esac
                     pane: None,
                     worktree: Some("/w/dv-7".into()),
                     error: None,
+                    model: None,
                 }),
                 Some(chrono::Utc::now()),
             ),
@@ -4457,6 +4565,7 @@ esac
             pane: Some("w:rv".into()),
             worktree: None,
             error: None,
+            model: None,
         }));
         sp
     }
@@ -4904,6 +5013,34 @@ esac
         }
     }
 
+    /// #1388: who waits reads once that the host is silent, and again once it is known to be off.
+    #[test]
+    fn who_waits_reads_once_that_the_host_says_nothing() {
+        let mut s = crate::state::State::default();
+        let merge = serde_json::from_value(json!({
+            "request": {"repo": "o/r", "pr": 7, "sha": "abcdef1", "host": "h"},
+            "by": "a", "project": "p", "since": Utc::now()}))
+        .unwrap();
+        s.merges.insert("m".into(), merge);
+        let mut said = None;
+        let mut at = |asked_s, heard_s| {
+            s.untaken.clear();
+            if let Some(asked_s) = asked_s {
+                let u = crate::state::Untaken {
+                    asked_s,
+                    heard_s: Some(heard_s),
+                };
+                s.untaken.insert("m".into(), u);
+            }
+            no_word(&mut said, &s, "m")
+        };
+        assert_eq!(at(None, 0), None, "under five minutes");
+        assert!(at(Some(300), 10).unwrap().contains("h is up"));
+        assert_eq!(at(Some(360), 20), None, "not at each poll");
+        assert!(at(Some(540), 200).unwrap().contains("h is off or cut off"));
+        assert_eq!(at(None, 0), None, "it took the merge up");
+    }
+
     /// #2830: when the asker's time ends first it reads what still runs, never a bare time-out.
     #[test]
     fn an_asker_whose_time_ends_reads_what_still_runs() {
@@ -4980,6 +5117,7 @@ esac
                 pane: Some("w:1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         );
         let task = crate::state::task_of(&sp);
@@ -5061,6 +5199,7 @@ esac
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn_id)
@@ -5097,6 +5236,7 @@ esac
             pane: None,
             worktree: None,
             error: Some("no pane".into()),
+            model: None,
         }));
         let state = with_spawn(sp);
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
@@ -5802,6 +5942,7 @@ review = \"sonnet\"
                 pane: Some("w:1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         );
         let mut state = with_spawn(sp);
@@ -5831,6 +5972,7 @@ review = \"sonnet\"
                 pane: Some("w:1".into()),
                 worktree: None,
                 error: None,
+                model: None,
             }),
         );
         let mut state = with_spawn(sp);

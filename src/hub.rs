@@ -732,6 +732,7 @@ impl Hub {
         }
         self.refuses_start_text(&e)?;
         self.refuses_close(&e)?;
+        self.refuses_answer(&e)?;
         self.refuses_mark(&e)?;
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
@@ -1372,6 +1373,21 @@ impl Hub {
         );
         e.ts = now;
         self.append(checked(e)?)
+    }
+
+    /// The merges whose host says nothing of them (#1388), counted by this hub's clock from when
+    /// its log took each.
+    fn untaken(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> BTreeMap<String, crate::state::Untaken> {
+        let arrived = |id: &str| {
+            self.store.arrived(id).unwrap_or_else(|e| {
+                eprintln!("agent-fleet hub: when {id} arrived cannot be read: {e:#}");
+                None
+            })
+        };
+        self.state.untaken_merges(&arrived, now)
     }
 
     /// What the board's task field shows: who would get a task now, and what became of the
@@ -4342,6 +4358,7 @@ async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Respons
         let hub = hub.lock().unwrap();
         let mut state = hub.state.clone();
         state.hub = hub.runs.clone();
+        state.untaken = hub.untaken(chrono::Utc::now());
         state
     };
     // For a caller that must run the same build as the hub (#2227).
@@ -6769,6 +6786,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&a2_spawn_id);
@@ -8198,6 +8216,50 @@ mod tests {
         );
     }
 
+    /// #1388: the hub counts from when its log took the request, whatever the asker's clock says,
+    /// and the state it answers with names the merge nobody took up.
+    #[tokio::test]
+    async fn a_merge_no_host_takes_up_is_said_by_the_hubs_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let store = Store::open(&db).unwrap();
+        let asker = event::Actor {
+            kind: ActorKind::Agent,
+            id: "agent:mac/s/me".into(),
+        };
+        let request = event::MergeRequested {
+            repo: "o/r".into(),
+            pr: 7,
+            sha: "abcdef1".into(),
+            host: "box".into(),
+            allow_pin_rewind: None,
+            skip_review: None,
+        };
+        let mut e = event::Envelope::new(asker, "p", Known::MergeRequested(request));
+        // The asker's clock is an hour behind.
+        e.ts = chrono::Utc::now() - chrono::Duration::hours(1);
+        let id = e.id.clone();
+        store.bulk(&[e.into_event()]).unwrap();
+        let (base, http) = board_server(Hub::new(store).unwrap()).await;
+        let get = async |path: &str| {
+            let r = http.get(format!("{base}{path}")).bearer_auth("tok");
+            r.send().await.unwrap().json::<Value>().await.unwrap()
+        };
+        assert!(get("/state").await["untaken"].is_null(), "asked just now");
+
+        let before = (chrono::Utc::now() - chrono::Duration::minutes(6)).timestamp_millis();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE events SET at = ?1 WHERE id = ?2", (before, &id))
+            .unwrap();
+        let untaken = get("/state").await["untaken"][&id].clone();
+        assert!(untaken["asked_s"].as_i64().unwrap() >= 360, "{untaken}");
+        assert!(
+            untaken["heard_s"].is_null(),
+            "no host of that name: {untaken}"
+        );
+    }
+
     /// #1664: `/state` compresses for a client that asks, and is the same state.
     #[tokio::test]
     async fn the_state_compresses_only_when_the_client_accepts_gzip() {
@@ -8468,6 +8530,7 @@ console.log("ok");
                 started: None,
                 by: "agent:h/s/up".into(),
                 since: now,
+                woken: None,
             },
         );
         h.state.asks.insert(
@@ -9259,6 +9322,7 @@ console.log("ok");
             answer: Some("do it".into()),
             reason: "answered in chat".into(),
             standing: None,
+            quoted: None,
         });
         post(&mut h, lead, chat, Some(&card)).unwrap();
         assert_eq!(
@@ -9315,6 +9379,7 @@ console.log("ok");
                 answer: answer.map(Into::into),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -9390,6 +9455,7 @@ console.log("ok");
                 answer: answer.map(Into::into),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(id);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -9504,6 +9570,7 @@ console.log("ok");
             answer: Some("yes".into()),
             reason: "r".into(),
             standing: None,
+            quoted: None,
         });
         let e = Envelope::new(agent(new), "p", body).re(&card);
         h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -9519,6 +9586,7 @@ console.log("ok");
                 answer: None,
                 reason: "stale".into(),
                 standing: None,
+                quoted: None,
             }),
         )
         .re(ask);
@@ -11226,6 +11294,7 @@ console.log("ok");
                 answer: answer.map(str::to_string),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(by), "p", body).re(ask);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -11478,6 +11547,7 @@ console.log("ok");
                 answer: Some("blue".into()),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(chat), "p", words).re(&card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();

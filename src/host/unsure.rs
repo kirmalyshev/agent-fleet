@@ -79,6 +79,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             reason: "the fleet can tell again since when it is there".into(),
             answer: None,
             standing: None,
+            quoted: None,
         });
         host.publish(host.presence(done).re(&id)).await;
     }

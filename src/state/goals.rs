@@ -7,8 +7,9 @@
 
 use super::*;
 use crate::event::{
-    Actor, BOARD_ACTOR, GoalChangeProposed, GoalChanged, GoalClosed, GoalCreated, GoalOutcome,
-    LinkRole, LookOutcome, PrPhase, PrState, TaskLooked, is_goal_id, over_goal_limit,
+    Actor, BOARD_ACTOR, GoalChangeAccepted, GoalChangeProposed, GoalChanged, GoalClosed,
+    GoalCreated, GoalOutcome, LinkRole, LookOutcome, PrPhase, PrState, TaskLooked, is_goal_id,
+    over_goal_limit,
 };
 
 mod course;
@@ -508,6 +509,9 @@ pub enum AskedEvent<'a> {
     Propose(Proposal),
     Accept {
         re: &'a str,
+        actor: &'a str,
+        /// The event carries the person's words (#3306).
+        quoted: bool,
     },
     Refuse {
         re: &'a str,
@@ -527,7 +531,16 @@ impl Asked {
         use AskedEvent as E;
         Some(match (self, e) {
             (Self::None, E::Propose(p)) => Self::Waiting(p.clone()),
-            (Self::Waiting(p), E::Accept { re }) if *re == p.id && by.person => Self::None,
+            (Self::Waiting(p), E::Accept { re, .. }) if *re == p.id && by.person => Self::None,
+            // The coordinator's own, on the person's words (#3306).
+            (
+                Self::Waiting(p),
+                E::Accept {
+                    re,
+                    actor,
+                    quoted: true,
+                },
+            ) if *re == p.id && by.root && *actor == p.by => Self::None,
             (Self::Waiting(p), E::Refuse { re, actor })
                 if *re == p.id && (by.person || *actor == p.by) =>
             {
@@ -688,12 +701,19 @@ impl Goal {
         }
     }
 
-    fn accept_change(&mut self, e: &Event, re: &str, by: By) {
+    fn accept_change(&mut self, e: &Event, d: &GoalChangeAccepted, re: &str, by: By) {
         let Asked::Waiting(p) = self.asked.clone() else {
             return;
         };
         let (Some(asked), Some(phase)) = (
-            self.asked.next(&AskedEvent::Accept { re }, by),
+            self.asked.next(
+                &AskedEvent::Accept {
+                    re,
+                    actor: &e.actor.id,
+                    quoted: d.said.as_deref().is_some_and(|w| !w.trim().is_empty()),
+                },
+                by,
+            ),
             self.phase.next(&PhaseEvent::NewWords, by),
         ) else {
             return;
@@ -1050,7 +1070,7 @@ impl State {
             }
             Known::GoalChangeAccepted(d) => {
                 if let Some(((g, by), re)) = self.goal_for(&d.goal, e).zip(re) {
-                    g.accept_change(e, re, by);
+                    g.accept_change(e, d, re, by);
                 }
             }
             Known::GoalChangeRefused(d) => {

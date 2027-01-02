@@ -20,6 +20,9 @@ use answer::answer;
 thread_local! {
     /// This test names a repository of GitHub, and must not ask GitHub about it.
     pub(crate) static NO_GH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The program this test has in the place of `gh`.
+    pub(crate) static GH_HERE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The `gh` to run: what `AGENT_FLEET_GH` names, else `gh` from the PATH.
@@ -27,6 +30,10 @@ pub fn bin() -> String {
     #[cfg(test)]
     if NO_GH.get() {
         return "/no/gh/in/this/test".into();
+    }
+    #[cfg(test)]
+    if let Some(gh) = GH_HERE.with_borrow(Clone::clone) {
+        return gh;
     }
     std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into())
 }

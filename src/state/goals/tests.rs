@@ -197,7 +197,10 @@ fn proposed_change(on: u32, text: &str) -> Known {
 }
 
 fn change_accepted() -> Known {
-    Known::GoalChangeAccepted(GoalChangeAccepted { goal: G.into() })
+    Known::GoalChangeAccepted(GoalChangeAccepted {
+        goal: G.into(),
+        said: None,
+    })
 }
 
 fn change_refused() -> Known {
@@ -531,11 +534,23 @@ fn the_asked_table_lists_every_legal_move_and_no_other() {
         why: "w".into(),
         by: LEAD.into(),
     };
+    let accept = |re| E::Accept {
+        re,
+        actor: OTHER,
+        quoted: false,
+    };
+    let quoted = |actor| E::Accept {
+        re: "p2",
+        actor,
+        quoted: true,
+    };
     let states = [Asked::None, Asked::Waiting(proposal("p2"))];
     let events = [
         ("propose", E::Propose(proposal("p3"))),
-        ("accept", E::Accept { re: "p2" }),
-        ("late accept", E::Accept { re: "p1" }),
+        ("accept", accept("p2")),
+        ("late accept", accept("p1")),
+        ("quoted, own", quoted(LEAD)),
+        ("quoted, another's", quoted(OTHER)),
         (
             "refuse",
             E::Refuse {
@@ -565,6 +580,8 @@ fn the_asked_table_lists_every_legal_move_and_no_other() {
                 let want = match (state, *event) {
                     (Asked::None, "propose") => Some(Asked::Waiting(proposal("p3"))),
                     (Asked::Waiting(_), "accept" | "refuse") if by.person => Some(Asked::None),
+                    (Asked::Waiting(_), "quoted, own") if by.person || by.root => Some(Asked::None),
+                    (Asked::Waiting(_), "quoted, another's") if by.person => Some(Asked::None),
                     (Asked::Waiting(_), "take back" | "fall") => Some(Asked::None),
                     _ => None,
                 };

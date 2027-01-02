@@ -518,6 +518,7 @@ pub(crate) mod tests {
                 pane: Some("1:1".into()),
                 worktree: Some("/w".into()),
                 error: None,
+                model: None,
             }),
             Some(Utc::now()),
         )
