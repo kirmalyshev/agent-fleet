@@ -217,6 +217,7 @@ fn a_step_of_the_operator_is_the_goals_line_and_no_number_of_the_inbox() {
         (&json!(1), &json!(0))
     );
     let b = l.board();
+    assert_eq!(b["sums"]["waiting"], 1);
     assert_eq!(b["inbox"], 0);
     assert!(b["inOrder"].get("outside").is_none());
     assert!(b["inOrder"]["goals"][0].get("own").is_none());

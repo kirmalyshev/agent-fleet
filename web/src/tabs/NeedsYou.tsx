@@ -18,7 +18,7 @@ import {Dim, TALL} from './goalParts.tsx';
 import {AskCard, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
 
 const LINE = '1px solid var(--color-border)';
-type Props = {board: Board; token: string; skew: number; askedAt: number};
+type Props = {board: Board; token: string; skew: number; askedAt: number; /** The goals with a step of the person that has no card. */ below: string[]; /** To that goal's row, drawn or not. */ onBelow: (goal: string) => void};
 
 /** The lines, and which one is open. A goal's own question is asked for anew only while it is open. */
 export function useNeeds(board: Board, token: string) {
@@ -50,7 +50,7 @@ function Act({need, isOpen, onToggle}: {need: Need; isOpen: boolean; onToggle: (
   return <Button size={size} variant={isOpen ? 'ghost' : 'primary'} label={isOpen ? 'Close' : label} aria-label={isOpen ? `Close: ${need.ask}` : `${label}: ${need.ask}`} aria-expanded={isOpen} onClick={onToggle} />;
 }
 
-export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt}: Props & ReturnType<typeof useNeeds>) {
+export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt, below, onBelow}: Props & ReturnType<typeof useNeeds>) {
   const {isMobile} = useAppShellMobile();
   const kept = useKept().cards;
   const mine = useAnswers();
@@ -72,7 +72,9 @@ export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt}: Pr
   const left = needs.filter(needsPerson).length;
   // Outside the number, as in the Inbox's. While there is one, "Nothing needs you" would be untrue.
   const fresh = board.goals?.counts.proposed ?? 0;
-  const title = left ? `Needs you: ${left}` : fresh ? null : needs.length ? 'Nothing else needs you' : 'Nothing needs you';
+  // So it would be while a goal below waits: the line that leads there stands in its place, with no number.
+  const waits = !left && !fresh ? below.length : 0;
+  const title = left ? `Needs you: ${left}` : fresh || waits ? null : needs.length ? 'Nothing else needs you' : 'Nothing needs you';
 
   // The open line went with its answer: the focus that was in it goes to the top, not to nowhere.
   const isThere = needs.some(n => n.key === open);
@@ -88,7 +90,7 @@ export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt}: Pr
       role="region"
       aria-label="Needs you"
       tabIndex={-1}
-      style={{outline: 'none', background: 'var(--color-background-card)', borderInlineStart: `3px solid var(${left ? '--color-text-orange' : fresh ? '--color-border-emphasized' : '--color-text-green'})`, padding: isMobile ? '14px 14px 4px' : '16px 20px 6px'}}
+      style={{outline: 'none', background: 'var(--color-background-card)', borderInlineStart: `3px solid var(${left ? '--color-text-orange' : fresh || waits ? '--color-border-emphasized' : '--color-text-green'})`, padding: isMobile ? '14px 14px 4px' : '16px 20px 6px'}}
     >
       <div style={{paddingBlockEnd: 10}} aria-live="polite">
         {title && (
@@ -99,6 +101,11 @@ export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt}: Pr
         {fresh > 0 && (
           <Link href="#goals" type="supporting" color="secondary" hasUnderline style={isMobile ? TALL : undefined}>
             <Text type="supporting" color="secondary">{`${plural(fresh, 'new goal')} ${fresh === 1 ? 'waits' : 'wait'} for your yes`}</Text>
+          </Link>
+        )}
+        {waits > 0 && (
+          <Link href="#goals/order" type="supporting" color="secondary" hasUnderline style={isMobile ? TALL : undefined} onClick={event => (event.preventDefault(), onBelow(below[0]!))}>
+            <Text type="supporting" color="secondary">{`${plural(waits, 'goal')} below ${waits === 1 ? 'waits' : 'wait'} for you`}</Text>
           </Link>
         )}
       </div>
@@ -139,6 +146,15 @@ export function NeedsYou({needs, open, setOpen, board, token, skew, askedAt}: Pr
       })}
     </div>
   );
+}
+
+/** From the top to a goal's row: the focus is on the line that opens it. */
+export function goToGoal(id: string) {
+  requestAnimationFrame(() => {
+    const row = document.querySelector<HTMLElement>(`[data-goal="${CSS.escape(id)}"]`);
+    row?.scrollIntoView({block: 'start'});
+    row?.querySelector('button')?.focus({preventScroll: true});
+  });
 }
 
 /** From a goal's line to the same thing on top, opened there. */

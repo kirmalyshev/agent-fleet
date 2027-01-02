@@ -33,7 +33,7 @@ import {WorkWithNoGoal} from './NoGoal.tsx';
 import {OneHistory} from './History.tsx';
 import {GoalsMap} from './GoalsMap.tsx';
 import {GoalsOrder} from './GoalsOrder.tsx';
-import {goToNeed, NeedsYou, useNeeds} from './NeedsYou.tsx';
+import {goToGoal, goToNeed, NeedsYou, useNeeds} from './NeedsYou.tsx';
 import {Bar, Holds} from './Way.tsx';
 import {OrderOfProjects} from './ProjectOrder.tsx';
 import {ProposalsPage} from './Proposals.tsx';
@@ -358,11 +358,17 @@ function summary({counts: c}: GoalsBoard): string {
 }
 
 /** What needs the person stands on top, over all goals and whatever the filter says. */
-function InOrder({board, goals, filter, token, now, skew, askedAt}: {board: Board; goals: GoalsBoard; filter: string; token: string; now: number; skew: number; askedAt: number}) {
+function InOrder({board, goals, filter, onFilter, token, now, skew, askedAt}: {board: Board; goals: GoalsBoard; filter: string; onFilter: (f: string) => void; token: string; now: number; skew: number; askedAt: number}) {
   const needs = useNeeds(board, token);
+  const below = goals.inOrder!.goals.filter(g => g.steps?.length).map(g => g.id);
+  const onBelow = (goal: string) => {
+    // Its row may be one that the filter hides.
+    if (filter) onFilter('');
+    goToGoal(goal);
+  };
   return (
     <VStack gap={5}>
-      <NeedsYou {...needs} board={board} token={token} skew={skew} askedAt={askedAt} />
+      <NeedsYou {...needs} below={below} onBelow={onBelow} board={board} token={token} skew={skew} askedAt={askedAt} />
       <GoalsOrder needs={needs.needs} onNeed={key => goToNeed(key, needs.setOpen)} order={goals.inOrder!} rows={goals.rows} filter={filter} token={token} now={now} skew={skew} />
     </VStack>
   );
@@ -406,7 +412,7 @@ function Lists({board, goals, token, filter, onFilter, view, now, skew, askedAt}
         </SegmentedControl>
         {goals.writes && (goals.order?.length ?? 0) > 1 && <OrderOfProjects order={goals.order!} token={token} />}
       </HStack>
-      {shown === 'order' ? <InOrder board={board} goals={goals} filter={filter} token={token} now={now} skew={skew} askedAt={askedAt} /> : shown === 'map' ? <GoalsMap goals={goals} filter={filter} onFilter={onFilter} /> : <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />}
+      {shown === 'order' ? <InOrder board={board} goals={goals} filter={filter} onFilter={onFilter} token={token} now={now} skew={skew} askedAt={askedAt} /> : shown === 'map' ? <GoalsMap goals={goals} filter={filter} onFilter={onFilter} /> : <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />}
     </Page>
   );
 }
