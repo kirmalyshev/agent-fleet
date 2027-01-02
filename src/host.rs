@@ -381,8 +381,8 @@ pub(crate) struct Host {
     /// What told the session of an agent being replaced apart, before its replacement started
     /// (`ended::in_the_way`), by its id.
     pub(crate) noted: Mutex<HashMap<String, crate::ended::Held>>,
-    /// Handoffs whose old pane was left up, and when each was last tried (`spawn.rs`).
-    pub(crate) kept_panes: Mutex<HashMap<String, Option<Instant>>>,
+    /// Handoffs whose old pane was left up, by the spawn of the successor.
+    pub(crate) kept_panes: Mutex<HashMap<String, crate::spawn::KeptPane>>,
     /// Requests whose failure notices this process already sent, so an answer retry does not
     /// ring the requester or lead again.
     pub(crate) reject_rings: Mutex<HashSet<String>>,

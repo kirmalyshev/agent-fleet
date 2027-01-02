@@ -759,7 +759,7 @@ impl State {
     /// recipient whose host is gone (both write the same event). A tell to a role nobody holds waits.
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
-            .filter(|(_, m)| m.msg.kind != DEADLETTER && m.msg.kind != TellKind::Card.wire())
+            .filter(|(_, m)| m.msg.kind != TellKind::Card.wire())
             // #456: a quiet tell dead anyway — moot, or expired — is the drop of
             // `quiet_drops`, never a relay.
             .filter(|(_, m)| {
@@ -776,6 +776,12 @@ impl State {
                 }
                 let to = self.recipient(&m.to)?;
                 let mine = agent_host(to) == Some(host);
+                let heir = self.heir(to).filter(|_| mine);
+                // A letter goes on only down a chain of handoffs. One that a STOP or HOLD brakes
+                // through brakes the successor where it is (`unread_brake`).
+                if m.kind == DEADLETTER && (heir.is_none() || self.brake_letter(id)) {
+                    return None;
+                }
                 let gone = !self.agents.contains_key(to)
                     && self
                         .agents
@@ -785,15 +791,15 @@ impl State {
                     return None;
                 }
                 // #456: a tell to an agent a handoff superseded goes once to its live
-                // replacement, not to the coordinator. The letter keeps the DEADLETTER kind
-                // (older readers fold it the same way) and is never itself rerouted.
-                let heir = self
-                    .superseded(to)
-                    .filter(|by| self.agents.contains_key(by));
+                // replacement, not to the coordinator, also while the old session is still up
+                // (#1390). The letter keeps the DEADLETTER kind: older readers fold it the same.
                 let why = if m.expired(now) && (mine || self.coordinator_on(host)) {
                     "expired"
-                } else if mine && heir.is_some() && !self.agents.contains_key(to) {
-                    "recipient replaced"
+                } else if heir.is_some() {
+                    match mail.state() {
+                        MailState::Sent => "recipient replaced",
+                        _ => "recipient replaced; its old session may have seen this",
+                    }
                 } else if mine && gone {
                     "recipient gone"
                 } else if mine
@@ -821,7 +827,7 @@ impl State {
                 Some((
                     id.clone(),
                     MsgSent {
-                        to: heir.unwrap_or(COORDINATOR).into(),
+                        to: heir.unwrap_or_else(|| COORDINATOR.into()),
                         kind: DEADLETTER.into(),
                         reference: m.reference.clone(),
                         text,
@@ -832,6 +838,22 @@ impl State {
                 ))
             })
             .collect()
+    }
+
+    /// Whether a tell after `since` gave `id` something to do. The last one does not count while
+    /// it is known that nobody read it, nor any before it: a replaced agent's go to its
+    /// successor (#1390).
+    pub(crate) fn told_work(&self, id: &str, since: DateTime<Utc>) -> bool {
+        let Some(last) = self.told.get(id).filter(|t| **t > since) else {
+            return false;
+        };
+        let mine = || {
+            let to = |m: &Msg| self.recipient(&m.to).unwrap_or(&m.to) == id;
+            self.mail.values().filter(move |m| to(&m.msg))
+        };
+        let read = |m: &Mail| matches!(m.state(), MailState::Read { .. });
+        mine().any(|m| m.msg.since > since && read(m))
+            || !mine().any(|m| m.msg.since == *last && !read(m))
     }
 
     /// Agents on `host` that asked (`BLOCKED`/`QUESTION`) at least `min` ago, sit not working, and
@@ -2542,6 +2564,137 @@ mod tests {
             "neither drops nor relays: {:?}",
             s.quiet_drops("h", now)
         );
+    }
+
+    /// #1390: down a chain of handoffs a tell goes to the agent at its end, with its words and
+    /// what the old session may have seen; one that was read, and one whose name is about to go
+    /// over, stay. The question stays owed, by whoever holds the letter.
+    #[test]
+    fn a_tell_follows_the_chain_of_handoffs_once() {
+        use crate::event::{Actor, ActorKind, Envelope};
+        let (a, b, c) = ("agent:h/s/a", "agent:h/s/b", "agent:h/s/c");
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        let host = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let by = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let known = |ty: &str, data: serde_json::Value| -> Known {
+            serde_json::from_value(serde_json::json!({ "type": ty, "data": data })).unwrap()
+        };
+        let up = |s: &mut State, id: &str| {
+            let up = known(
+                "agent.up",
+                serde_json::json!({"agent": id, "host": "h", "state": "idle"}),
+            );
+            s.apply(&Envelope::new(host(), "p", up).into_event());
+        };
+        // `new` is started in place of `old`, and answered ok.
+        let handed = |s: &mut State, new: &str, old: Option<&str>| {
+            let asked = known(
+                "spawn.requested",
+                serde_json::json!({
+                    "name": crate::agent_id::short(new), "agent": new, "host": "h",
+                    "session": "s", "repo": "o/r", "branch": "b", "profile": "p",
+                    "brief": "x", "why": "t", "replaces": old
+                }),
+            );
+            let asked = Envelope::new(by(lead), "p", asked).into_event();
+            s.apply(&asked);
+            let ok = known(
+                "spawn.result",
+                serde_json::json!({"agent": new, "ok": true}),
+            );
+            s.apply(&Envelope::new(host(), "p", ok).re(&asked.id).into_event());
+            up(s, new);
+        };
+        up(&mut s, lead);
+        handed(&mut s, a, None);
+        handed(&mut s, b, Some(a));
+        assert_eq!(s.heir(a).as_deref(), Some(b));
+        let tell = |s: &mut State, to: &str, text: &str| {
+            let ask = known(
+                "msg.sent",
+                serde_json::json!({
+                    "to": to, "kind": "ASK", "ref": "r", "text": text,
+                    "answer_by": Utc::now() + chrono::Duration::hours(1)
+                }),
+            );
+            let e = Envelope::new(by(lead), "p", ask).into_event();
+            s.apply(&e);
+            e.id
+        };
+        let read = |s: &mut State, who: &str, id: &str| {
+            let read = known("msg.read", serde_json::json!({}));
+            s.apply(&Envelope::new(by(who), "p", read).re(id).into_event());
+        };
+        let done = tell(&mut s, a, "read already");
+        read(&mut s, a, &done);
+        let quiet = tell(&mut s, a, "never rung");
+        let rung = tell(&mut s, a, "rung");
+        let ring = known(
+            "msg.delivered",
+            serde_json::json!({"to": a, "observed": "idle", "attempts": 1, "ack": true}),
+        );
+        s.apply(&Envelope::new(host(), "p", ring).re(&rung).into_event());
+        let hand_on = |s: &mut State| {
+            let letters = s.dead_letters("h", Utc::now());
+            let mut out = Vec::new();
+            for (id, m) in letters {
+                let (to, text) = (m.to.clone(), m.text.clone());
+                let e = Envelope::new(host(), "p", Known::MsgSent(m))
+                    .re(&id)
+                    .into_event();
+                s.apply(&e);
+                out.push((id, to, text, e.id));
+            }
+            out
+        };
+        let first = hand_on(&mut s);
+        let got = |id: &str| first.iter().find(|l| l.0 == id);
+        assert!(got(&done).is_none(), "{first:?}");
+        for (id, seen) in [(&quiet, false), (&rung, true)] {
+            let (_, to, text, _) = got(id).unwrap();
+            assert_eq!(to, b);
+            assert_eq!(text.contains("may have seen this"), seen, "{text}");
+        }
+        assert!(hand_on(&mut s).is_empty(), "once");
+        assert!(s.unread_for(a, Utc::now()).is_empty());
+        let owed = &s.owed[&quiet];
+        assert!(
+            owed.by.is_some() && s.still_owed(owed),
+            "the deadline stands"
+        );
+
+        // The next handoff takes the letters along, and a late tell to the first one.
+        handed(&mut s, c, Some(b));
+        let late = tell(&mut s, a, "late");
+        let second = hand_on(&mut s);
+        assert_eq!(second.len(), 3, "{second:?}");
+        assert!(second.iter().all(|l| l.1 == c), "{second:?}");
+        assert!(second.iter().any(|l| l.0 == late));
+        assert!(second.iter().any(|l| l.2.contains("never rung")));
+        // Its answer settles the question, whoever it was put to first.
+        let answer = known(
+            "msg.sent",
+            serde_json::json!({"to": lead, "kind": "DONE", "ref": quiet, "text": "yes"}),
+        );
+        s.apply(&Envelope::new(by(c), "p", answer).into_event());
+        assert!(!s.still_owed(&s.owed[&quiet]), "c answered it");
+
+        // A name that is about to go over keeps its tells.
+        let waits = tell(&mut s, a, "waits");
+        let of = s.spawns.values_mut().find(|sp| sp.request.agent == a);
+        of.unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: b.into(),
+            old_closed: false,
+            name: crate::handoff::NameMove::Due,
+        };
+        assert!(hand_on(&mut s).iter().all(|l| l.0 != waits));
     }
 
     /// #456: an unread tell to an agent a handoff superseded goes once to its live replacement,

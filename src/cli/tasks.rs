@@ -1110,6 +1110,9 @@ where
             if !state.roles.contains_key(&me) {
                 bail!("nothing was raised: {me} has no declared role; tell your lead, who asks");
             }
+            if let Some(closes) = crate::idle::replaced_closes(&state, &agent, now) {
+                bail!("nothing was raised: {closes}");
+            }
             let yes = crate::state::YES;
             if let Some(open) = state.open_retire_card(&agent) {
                 println!(

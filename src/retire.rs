@@ -4999,9 +4999,23 @@ async fn earlier_pane(
     Some(pane_quiet(mux, up, pane).await.map(|()| pane.to_string()))
 }
 
+/// Why a handoff leaves the pane of a session that is in a turn (#1390).
+pub(crate) const IN_TURN: &str = "it is still working";
+
 /// Why `pane`, in which a program of `kind` runs, is not to be closed for what may stand in its
 /// prompt line (#3075). Only the multiplexer's own word that it is gone means there is no draft.
-pub(crate) async fn unsent_in(mux: &Mux, kind: Option<&str>, pane: &str) -> Option<&'static str> {
+async fn unsent_in(mux: &Mux, kind: Option<&str>, pane: &str) -> Option<&'static str> {
+    held_by_screen(mux, kind, pane)
+        .await
+        .filter(|why| *why != IN_TURN)
+}
+
+/// As `unsent_in`, and `IN_TURN` where nothing is typed and the screen shows a turn.
+pub(crate) async fn held_by_screen(
+    mux: &Mux,
+    kind: Option<&str>,
+    pane: &str,
+) -> Option<&'static str> {
     const GONE: &[&str] = &["pane_not_found", "terminal_not_found", "agent_not_found"];
     let params = serde_json::json!({ "target": pane, "source": "visible", "format": "ansi",
         "strip_ansi": false });
@@ -5009,12 +5023,17 @@ pub(crate) async fn unsent_in(mux: &Mux, kind: Option<&str>, pane: &str) -> Opti
     if got.as_ref().is_err_and(|e| crate::mux::mux_gone(e, GONE)) {
         return None;
     }
-    let typed = got.ok().and_then(|v| {
-        let screen = v["read"]["text"].as_str()?;
-        crate::program::screen::typed(kind.unwrap_or_default(), screen)
-    });
+    let kind = kind.unwrap_or_default();
+    let screen = got.ok();
+    let screen = screen.as_ref().and_then(|v| v["read"]["text"].as_str());
+    let typed = screen.and_then(|s| crate::program::screen::typed(kind, s));
+    let in_turn = || {
+        let plain = crate::program::screen::plain(screen.unwrap_or_default());
+        crate::program::screen::state_on_screen(kind, &plain)
+            == Some(crate::event::AgentState::Working)
+    };
     match typed {
-        Some(false) => None,
+        Some(false) => in_turn().then_some(IN_TURN),
         Some(true) => Some("its prompt line holds text that was not sent"),
         None => Some("whether its prompt line holds unsent text could not be read"),
     }

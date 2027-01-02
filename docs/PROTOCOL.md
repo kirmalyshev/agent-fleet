@@ -827,19 +827,23 @@ are of the project the goal is in now.
   not the old one's and writes under its name: nothing was started, and the handoff can be asked
   again. Before the old pane closes, and before its name is taken, what the program moved out of
   the pane is ended; without proof of that the pane stays open, the name is not taken (it is asked
-  again), the tell says why, and the host closes the pane on a later pass, once the proof holds (a
-  host restart forgets that: then `retire --pane-only`). Records that cannot be read refuse only
+  again), the tell says why, and the host closes the pane on a later pass, once the proof holds. Records that cannot be read refuse only
   where a name goes over (the coordinator's, a lead's, `takes_name`): a plain agent is handed off
   as before, and the tell names what was not proved and why. A session that did not move ends with
   its pane. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
   go to the right agent. The pane stays open, too, while its prompt line holds text that was not
-  sent, or its screen cannot be read; a suggestion the program draws there is no text, and an
-  agent in a turn or with a background shell is no reason (#3075, #3085). The tell says why and
-  names `retire <old> --pane-only`. The host asks the line again on a later pass and closes the
-  pane once it is empty (a host restart forgets that, and asks once more only while the old agent
-  is up). It does not do so for the pane of an agent started by hand, which stays until it is
-  retired, nor for a forced handover's. A program whose prompt line the fleet cannot read at all
+  sent, or its screen cannot be read; a suggestion the program draws there is no text, nor are the
+  words Claude Code's list of sessions offers in its own empty box, and a background shell is no
+  reason (#3075, #3085). It stays open while the old session is in a turn, by its recorded state
+  or by its screen (#1390). The tell says why and names `retire <old> --pane-only`. The host asks
+  all of it again every 5 minutes, and after a close that failed, for as long as the successor is
+  up and the old agent was not started again, and closes the pane once nothing holds it. The lead
+  hears (`INFO`) only when the reason changes. After a host restart the handoff is taken up again
+  while the old agent is up and got no work since; a tell it never read is no work. Over what may
+  be a draft the host does not try again for the pane of an agent started by hand, which stays
+  until it is retired, nor ever for a forced handover's. No card is raised for a replaced agent:
+  `ask retire` refuses one and says what holds it. A program whose prompt line the fleet cannot read at all
   keeps only the pane of an agent started by hand. A pane or workspace already gone counts closed — herdr removes a
   workspace when its last pane goes, so its `*_not_found` answer is the goal met (#699). Only
   the call's own gone codes count — `pane_not_found`/`terminal_not_found` on a pane close,
@@ -1637,6 +1641,12 @@ hundreds of them in one digest. The recipient's host writes the drop; an expired
 the coordinator host's to write — the recipient's may be gone — the same event either way,
 and no other host's word counts. A quiet tell in flight to a live reader is none of these:
 delivered, or digested, as before.
+
+An unread tell to an agent a handoff replaced goes, as such a letter, to the agent that runs its
+work now (the end of the chain of handoffs) and not to the coordinator, also while the old session
+is still up (#1390). The text says so when the old session was rung and may have seen it. A letter
+goes on the same way when its holder is replaced, but for one a STOP or HOLD brakes through.
+Nothing moves while a successor has still to take the name: those tells are the name's.
 
 Nothing is closed unrung either, with one exception (#456): a `MERGED` to the root coordinator
 whose `<owner/repo>#<n>` (ref first, then text) the log already ended with `merge.done`, and whose

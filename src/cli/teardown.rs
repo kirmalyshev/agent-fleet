@@ -426,6 +426,14 @@ fn by_agent_may(
         }
         None => "an agent retires another only with the person's yes".into(),
     };
+    // #1390: the end of a replaced agent is its host's, never a question to the person.
+    if let Some(closes) = crate::idle::replaced_closes(state, agent, now) {
+        let why = match card.is_some() || above {
+            true => refused,
+            false => "an agent retires another only as its lead".into(),
+        };
+        return Err((why, format!("{closes}.")));
+    }
     let leaves = crate::idle::cleanup_leaves(state, agent, now);
     let next = if root && leaves {
         format!(

@@ -69,24 +69,23 @@ impl State {
     pub fn how_it_closes(&self, agent: &str, on: Option<bool>) -> String {
         let name = crate::agent_id::short(agent);
         let card = format!("by hand, the person's yes: agent-fleet ask retire {name} '<why>'");
+        let owes = |t: &Task| t.owner() == Some(agent) && !t.state().is_terminal();
+        // First: no setting and no start by hand makes its end a person's question (#1390).
+        if let Some(by) = self.superseded(agent)
+            && !self.tasks.values().any(owes)
+        {
+            let by = crate::agent_id::short(by);
+            return format!("{by} replaced it; its host closes it once nothing keeps it");
+        }
         if on == Some(false) || !self.spawn_of(agent).is_some_and(|sp| !sp.adopted) {
             return format!("the cleanup does not take it; {card}");
         }
-        let mut owed = self
-            .tasks
-            .iter()
-            .filter(|(_, t)| t.owner() == Some(agent) && !t.state().is_terminal());
+        let mut owed = self.tasks.iter().filter(|(_, t)| owes(t));
         let had = self
             .tasks
             .values()
             .any(|t| t.owner_or_finisher() == Some(agent));
         let next = owed.next();
-        if next.is_none()
-            && let Some(by) = self.superseded(agent)
-        {
-            let by = crate::agent_id::short(by);
-            return format!("{by} replaced it; the cleanup takes it once nothing keeps it");
-        }
         let done = match next {
             Some((id, _)) => match owed.count() {
                 0 => format!("still owed: {id}"),

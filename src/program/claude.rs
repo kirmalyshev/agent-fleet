@@ -201,12 +201,23 @@ fn list_box(screen: &str) -> bool {
             && up
                 .next()
                 .and_then(|l| l.strip_prefix('❯'))
-                .is_some_and(|l| l.trim() == "describe a task for a new session")
+                .is_some_and(|l| l.trim() == LIST_OFFER)
             && up.next().is_some_and(rule)
 }
 
-/// Its box: a rule, the prompt glyph, a rule below.
+/// What its list of sessions offers in its empty box.
+const LIST_OFFER: &str = "describe a task for a new session";
+
+/// Its box: a rule, the prompt glyph, a rule below. What the list of sessions offers in its own is
+/// no text, also in a read that lost its dim style (#1390).
 fn typed(ansi: &str) -> Option<String> {
+    let text = box_text(ansi)?;
+    let offer: String = LIST_OFFER.split_whitespace().collect();
+    let offered = text == offer && list_box(&crate::program::screen::plain(ansi));
+    Some(if offered { String::new() } else { text })
+}
+
+fn box_text(ansi: &str) -> Option<String> {
     let rule = |l: &str| {
         let t = l.trim();
         t.starts_with(&"─".repeat(10)) && t.ends_with('─')

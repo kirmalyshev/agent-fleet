@@ -74,6 +74,20 @@ impl State {
         self.renamed_to(id).map_or(id, String::as_str)
     }
 
+    /// The up agent that runs the work of `id`, which a handoff replaced: the end of the chain of
+    /// handoffs. `None` while that one has still to take the name of `id`, and with nobody up.
+    pub(crate) fn heir(&self, id: &str) -> Option<String> {
+        let by = match &self.spawn_of(id)?.handoff {
+            Handoff::Replaced {
+                name: NameMove::Due,
+                ..
+            } => return None,
+            Handoff::Replaced { by, .. } => by,
+            _ => return None,
+        };
+        Some(self.running_now(by)).filter(|now| now != id && self.agents.contains_key(now))
+    }
+
     /// The up agents called `name` for short; when there is none, those that were called so
     /// until a rename or a succession.
     pub fn agents_named(&self, name: &str) -> Vec<&String> {
