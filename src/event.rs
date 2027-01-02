@@ -1545,6 +1545,12 @@ impl TellKind {
         matches!(self, Self::Ask | Self::Question | Self::Blocked)
     }
 
+    /// An agent's kind that asks nothing of its reader: a word for information, or a report other
+    /// than READY. A kind not known may ask.
+    pub fn asks_nothing(self) -> bool {
+        self.ring() == TellRing::Waits || self.is_report() && self != Self::Ready
+    }
+
     /// The wire spelling of a named kind; `Other` has none, so naming it fails the build.
     pub const fn wire(self) -> &'static str {
         let mut i = 0;
