@@ -4812,6 +4812,8 @@ pub(crate) mod tests {
         pub(super) made: Mutex<usize>,
         /// What an `agent.start` does.
         pub(super) start: Mutex<FakeStart>,
+        /// How long the answer to an `agent.start` takes.
+        pub(super) start_takes: Mutex<Duration>,
         /// A call that is carried out and never answered.
         pub(super) unanswered: Mutex<Option<&'static str>>,
         /// The next call of this method is carried out, and hung up on without an answer.
@@ -4983,6 +4985,10 @@ pub(crate) mod tests {
                             || unanswered.is_some_and(|m| req["method"] == m)
                         {
                             std::future::pending::<()>().await;
+                        }
+                        if req["method"] == "agent.start" {
+                            let takes = *fake.start_takes.lock().unwrap();
+                            tokio::time::sleep(takes).await;
                         }
                         let dropped = fake
                             .dropped

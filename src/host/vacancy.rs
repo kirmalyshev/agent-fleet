@@ -1080,6 +1080,28 @@ pub(super) mod tests {
         assert!(matches!(rig.now().await, Rotation::Done { attempt: 3, .. }));
     }
 
+    /// A slow machine alone fails no start that works. One is answered so late that no time
+    /// is left for the record, the other after the whole limit.
+    #[tokio::test]
+    async fn a_start_as_slow_as_the_limit_of_a_try_still_works() {
+        let took = async |takes: Duration| {
+            let rig = Rig::vacant(false).await;
+            *rig.fake.start_takes.lock().unwrap() = takes;
+            rig.pass().await;
+            rig.now().await
+        };
+        let late = TRY_LIMIT - Duration::from_millis(100);
+        let (late, over) = tokio::join!(took(late), took(TRY_LIMIT));
+        assert!(
+            matches!(late, Rotation::Done { attempt: 2, .. }),
+            "{late:?}"
+        );
+        assert!(
+            matches!(over, Rotation::Done { attempt: 2, .. }),
+            "{over:?}"
+        );
+    }
+
     /// The same with the program on the record for a moment.
     #[tokio::test]
     async fn one_that_is_on_the_record_for_a_moment_does_not_end_the_vacancy() {
