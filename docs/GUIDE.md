@@ -1032,6 +1032,9 @@ something does. On the card stands which files the default branch lacks. One fro
 card of its own. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody, and neither is a tree you
 locked with `git worktree lock`: the lock is the answer "keep". `doctor` says "locked" of it.
+A tree an agent claimed on another host (`agent-fleet claim-tree`) is not removed at once: that
+host's cleanup takes it after 3 idle days when it is clean and pushed, or when the default branch
+has its changed files.
 
 A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
 can be given up like a clean one ([what that takes](PROTOCOL.md)). A gate script's temporary
@@ -1208,8 +1211,9 @@ it holds nothing unique: every commit on the connected checkout's remote or on a
 of that checkout, nothing uncommitted or
 stashed, no hook or setting of its own, every ignored file equal to the checkout's. A repository
 with no file in it, in its index or in any commit, holds nothing, whatever its remote. What stays is
-told to the agent's lead with the failing proof and listed by `doctor`; push or copy what is
-needed, then delete the folder.
+told to the agent's lead once, with the failing proof, and listed by `doctor`. No agent is asked to
+delete it: push or copy what is needed, and the host, which looks again at each disk pass, removes
+what is no longer unique.
 Nothing mounted in a scratch folder is removed: unmount it, then delete the folder.
 The sweep and a retire remove a copy by the same proof: an ignored file equal to the checkout's
 does not keep it, a differing one does and is named. A repository with no remote, or one in a
