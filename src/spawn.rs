@@ -2900,7 +2900,8 @@ async fn say_not_known(host: &Host, id: &str, o: &OpenStart) {
         Some((checkout, command)) => {
             let missing = crate::lean::trust_sentence(&r.repo, &checkout, &command);
             let text = format!(
-                "not known yet whether {} began: it stands at Claude Code's first screens and \
+                "not known yet whether {} began: most likely it stands at Claude Code's first \
+                 screens and \
                  its pane stays open. {missing} Only the person can do that: pass it on to them \
                  and wait for the start's answer. {wait}",
                 r.agent
