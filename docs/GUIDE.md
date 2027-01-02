@@ -2851,7 +2851,8 @@ A goal opens to its tasks in groups, and a group with nothing in it is absent:
 
 - **Waits outside the fleet**: what holds which task, and when somebody looks again. **It has happened…**
   and **Go on without it…** open a field with those words, which you may change; **Send** gives them to
-  who has the task, else to the lead. So does "No day is set to look again", which asks for a day.
+  who has the task, else to the task's lead, else to the coordinator: the field says
+  to whom. So does "No day is set to look again", which asks for a day.
 - **In work**: who is at work on which. Tasks whose agent rests are one line that opens.
 - **Waits for our own work**: another task, an agent, or nobody named ("not said for whom"). Tasks with one
   reason are one line that opens, as are those past their date and still held.
