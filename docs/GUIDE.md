@@ -876,13 +876,14 @@ the checkout, runs, read from the main checkout: keep it on its default branch. 
 that does not qualify, or cannot start, refuses the retire: a retire never removes the tree
 without it. The scripts get the host process's `PATH`.
 
-Before it runs a retire script the fleet refuses a tree with uncommitted changes (unless
-decided), and a repository inside it (also in an ignored directory) or a submodule with unpushed
-work, whether the script is found by its place or named by `retire`. Before a `retire.sh`
-found by its place it also refuses a locked worktree and commits on no branch. Before either it
-refuses a tree an agent or a shell stands in (a login shell, or one started with no arguments). The script has to see to
-the rest itself: judge any other process in the tree (an editor, a command somebody runs there),
-stop the processes it started, drop its databases and containers, and remove the worktree.
+Before it runs a retire script the fleet saves uncommitted changes as a patch
+([where](#where-saved-changes-are)), or refuses the tree. It also refuses a repository inside it
+(also in an ignored directory) or a submodule with unpushed work, whether the script is found by its
+place or named by `retire`. Before a `retire.sh` found by its place it also refuses a locked
+worktree and commits on no branch. Before either it refuses a tree an agent or a shell stands in (a
+login shell, or one started with no arguments). The script has to see to the rest itself: judge any
+other process in the tree (an editor, a command somebody runs there), stop the processes it started,
+drop its databases and containers, and remove the worktree.
 
 A reviewer's worktree can stand in a clone of one repository and hold a commit of another, the one
 it reviewed. When that other repository's remote shows the commit, no script of the clone is asked
@@ -1093,8 +1094,26 @@ roots; each reports the count and bytes freed.
 
 ### Where saved changes are
 
-When the fleet removes the worktree of an agent that has ended, it saves uncommitted changes there
-as a patch first: one file that holds the changes, new files too, but not the files git ignores.
+When the fleet retires an agent or removes the worktree of one that has ended, it saves
+uncommitted changes there as a patch first: one file that holds the changes, new files too, but not
+the files git ignores. A file that was staged one way and changed again has its staged version in a
+second patch, `...-staged.patch`. Only you can read these files. Before the worktree goes, the patch
+is read back and compared with what is on disk.
+
+The worktree stays, and the agent's lead is told why by file names alone, when:
+
+- something in it fits in no patch: work inside a submodule, a repository of its own, a merge
+  conflict, or a file that was staged though git ignores it,
+- the patch cannot be written, or does not give the same files back,
+- nobody decided yet, there are unsaved changes, and it also has an env file, a key or a note (`*.md`)
+  that git ignores and that is not as in the main checkout, or a new secret file that is in no
+  commit. `agent-fleet retire <agent> --decide=stash` then takes the worktree: an ignored file goes
+  with it, and a new secret is in the patch.
+
+A worktree with no unsaved changes goes with its ignored files. The answer of a retire names up to 20
+of them that are not as in the main checkout: env files and keys, notes, then pictures and recordings.
+It keeps no copy of them.
+
 Nothing removes these files: they stay until you delete them. They lie in the folder
 `retired-patches`:
 
@@ -3419,8 +3438,8 @@ any profile, and then needs `--reason` too.
    and nothing that is not pushed, goes too: nothing it was sent can reach it there. Where you
    began that turn yourself, only its lead closes it.
    By hand it is `agent-fleet retire`, a person's command; an agent runs it only with the person's
-   yes. Uncommitted work is shown to the lead and kept: an agent can stash or keep it, only a
-   person deletes it.
+   yes. Uncommitted work is saved as a patch before the worktree goes; where a patch cannot hold it
+   the worktree stays and the lead decides. Only a person deletes it.
 
 **When a task ends and its issue stays open** (#3172), a part of the work may be left. While an open
 pull request or another open task names the issue, `agent-fleet task done <task>` is the whole end.
@@ -3783,7 +3802,7 @@ is not named. For now it covers agent-fleet's own repository only.
 | doorbell | A message typed into the recipient's prompt, then confirmed with `msg.delivered` |
 | VERDICT | A `review.verdict` event for the PR (`agent-fleet verdict`), `ready` at the head's full sha; the `VERDICT:` comment it posts is the trail only — the gate reads the event, and prints its writer |
 | gate | A check that must pass before `merge` |
-| retire | Closing an agent and removing its worktree; uncommitted work is shown, not deleted |
+| retire | Closing an agent and removing its worktree; uncommitted work is saved as a patch first, or keeps the tree |
 
 ## Commands
 
@@ -3839,7 +3858,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only. `--role` and `--estimate` pick the model where `[classes]` is set |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace, not while its prompt line holds unsent text. `--dry-run` only says what it would do |
-| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an agent that the cleanup would take as it is |
+| `retire` | Close an agent and retire its worktree, locked: unsaved changes are saved as a patch first. A change no patch can hold, or a secret or note of its own in a tree with changes, stops the retire and is named to you and the agent's lead; `--decide` then says stash (takes the tree, secrets too) or keep, or delete, which is a person's alone. The answer names the ignored env files, keys, notes and pictures that went and are not as in the main checkout. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an agent that the cleanup would take as it is |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. For an agent that is up and has no spawn record: `take-in`. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |

@@ -1470,7 +1470,7 @@ impl Host {
             )) => {
                 let stash = match &o {
                     crate::retire::Outcome::Stashed(f) => {
-                        format!("; changes stashed in {}", f.display())
+                        format!("; changes stashed in {f}")
                     }
                     _ => String::new(),
                 };
@@ -1550,12 +1550,18 @@ impl Host {
             && !found.is_empty()
             && let Ok(f) = crate::retire::save_patch(tree, &patches, &name, &found)
         {
-            let fixed = patches.join(format!("{}-uncommitted.patch", name.replace('/', "-")));
-            if std::fs::rename(&f, &fixed).is_ok() {
-                wrote.push(format!("changes in {}", fixed.display()));
-            } else {
-                wrote.push(format!("changes in {}", f.display()));
-            }
+            let fix = |f: PathBuf, what: &str| {
+                let fixed = patches.join(format!("{}-{what}.patch", name.replace('/', "-")));
+                match std::fs::rename(&f, &fixed) {
+                    Ok(()) => fixed,
+                    Err(_) => f,
+                }
+            };
+            let fixed = crate::retire::Saved {
+                file: fix(f.file, "uncommitted"),
+                staged: f.staged.map(|f| fix(f, "staged")),
+            };
+            wrote.push(format!("changes in {fixed}"));
         }
         (!wrote.is_empty()).then(|| wrote.join(" and "))
     }

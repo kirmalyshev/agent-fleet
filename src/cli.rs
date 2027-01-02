@@ -938,9 +938,12 @@ pub(crate) enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
-    /// retire and are shown to you and the agent's lead until `--decide` says stash (a patch
-    /// first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove`
+    /// Close an agent and retire its worktree, locked: unsaved changes are saved as a patch
+    /// first. A change no patch can hold, or a secret or note of its own in a tree with changes,
+    /// stops the retire and is named to you and the agent's lead; `--decide` then says stash
+    /// (takes the tree, secrets too) or keep, or delete, which is a person's alone. The answer
+    /// names the ignored env files, keys, notes and pictures that went and are not as in the main
+    /// checkout. fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
     /// through the hub, so the request and the host's result are in the log. An agent whose
     /// spawn record is gone still retires: the pane closes and it is down, and the answer
@@ -981,7 +984,8 @@ pub(crate) enum Cmd {
         /// same record: the agent of this pane, else this machine's host. --as is not read.
         #[arg(long, requires = "give_up", value_name = "HOST", conflicts_with_all = ["decide", "agent", "result", "replace_lead", "pane_only"])]
         host: Option<String>,
-        /// What to do with real uncommitted changes: delete, keep, or stash.
+        /// What to do with unsaved changes: delete, keep, or stash. Without it they are saved as
+        /// `stash` does, and a secret or a note of the tree's own keeps it.
         #[arg(long)]
         decide: Option<retire::Decide>,
         /// Replace a standing lead (domain-lead or root-coordinator); the reason is logged.

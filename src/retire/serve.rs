@@ -1857,7 +1857,7 @@ mod tests {
         let boss = "agent:far/s/boss";
         let f = fx();
         configure(&f);
-        std::fs::write(f.wt.join("work-in-progress.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(f.wt.join("my.key"), "x").unwrap();
         let (sock, _calls) = herdr(f.co.parent().unwrap());
         let (host, store) = serving_host(&f, sock);
         let (_, mut sp) = spawned_in(&f, "agent:h/s/t-1");
