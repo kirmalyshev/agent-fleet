@@ -1548,13 +1548,13 @@ fn write_proved(
     let line = tree_line(&crate::scan::real(&wt.to_string_lossy())).unwrap_or_default();
     let whole = |patch: Vec<u8>| [line.as_bytes(), &patch].concat();
     let body = whole(patch);
-    let file = write_unnamed(dir, &body, |f, b| std::io::Write::write_all(f, b))?;
+    let file = write_unnamed(dir, &body, std::io::Write::write_all)?;
     gives_the_disk(wt, file.path(), &files)?;
     let staged = match staged {
         None => None,
         Some((patch, files)) => {
             let body = whole(patch);
-            let file = write_unnamed(dir, &body, |f, b| std::io::Write::write_all(f, b))?;
+            let file = write_unnamed(dir, &body, std::io::Write::write_all)?;
             gives_the_index(wt, file.path(), &files)?;
             Some((file, body))
         }
@@ -1913,7 +1913,7 @@ pub(crate) fn stash_commits(wt: &Path, ahead: u64, dir: &Path, name: &str) -> Re
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let stem = format!("{}-commits", name.replace('/', "-"));
     let body = patch.as_bytes();
-    let file = write_unnamed(dir, body, |f, b| std::io::Write::write_all(f, b))?;
+    let file = write_unnamed(dir, body, std::io::Write::write_all)?;
     Ok(name_beside(file, dir, &stem, body)?.0)
 }
 
@@ -2545,7 +2545,7 @@ pub async fn sweep(
                 }
                 clean.extra_taken.push(x.display().to_string());
             }
-            Err(why) => clean.extra_left.push(format!("{} ({why})", x.display())),
+            Err(left) => (clean.extra_left).push(format!("{} ({})", x.display(), left.why)),
         }
     }
     clean.extra_left.extend(found.kept.iter().cloned());
@@ -2572,6 +2572,63 @@ pub(crate) fn repo_name(tree: &Path) -> Option<String> {
     Some(main.file_name()?.to_str()?.to_string())
 }
 
+/// Why an extra tree stays, and whether the agent's lead has to hear it: unsaved work that no
+/// patch holds (#2567).
+#[derive(Debug)]
+struct Left {
+    why: String,
+    lead: bool,
+}
+
+impl Left {
+    fn work(why: impl std::fmt::Display) -> Self {
+        Left {
+            why: why.to_string(),
+            lead: true,
+        }
+    }
+}
+
+impl From<String> for Left {
+    fn from(why: String) -> Self {
+        Left { why, lead: false }
+    }
+}
+
+impl From<&str> for Left {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+/// The last look at an extra tree before it goes by force: what was written since it was saved
+/// (`first`) is saved too, and in one that held nothing (`clean`) a change keeps it.
+fn last_look(
+    plan: &Plan<'_>,
+    x: &Path,
+    name: &str,
+    first: Option<&Saved>,
+    clean: bool,
+    decide: Option<Decide>,
+) -> std::result::Result<Option<Saved>, Left> {
+    let now = changes(x, plan.base, &branch_of(x), plan.reviewer).map_err(|e| format!("{e:#}"))?;
+    if clean {
+        if !now.is_empty() {
+            return Err(Left::work(format!(
+                "{}s written while it was looked at",
+                crate::sweep::Phrase::Uncommitted
+            )));
+        }
+        hidden_refuses(x).map_err(|why| why.to_string())?;
+    }
+    match first {
+        Some(first) => {
+            saved_since(plan, x, name, first, decide, now).map_err(|e| Left::work(format!("{e:#}")))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Take one extra tree: Ok(what it freed, its repository, what was saved of it), Err(why it stays). A process inside, commits on no
 /// remote (unless HEAD is in a merged PR), dirt written since `assess` without a decision, or
 /// a submodule with work keep it. `git worktree remove --force` takes its record too: never a bare delete.
@@ -2580,14 +2637,14 @@ async fn take_extra(
     x: &Path,
     decide: Option<Decide>,
     name_ignored: bool,
-) -> std::result::Result<(crate::tmpdir::Sizes, Option<String>, Option<String>), String> {
+) -> std::result::Result<(crate::tmpdir::Sizes, Option<String>, Option<String>), Left> {
     if !x.exists() {
         return Ok((Default::default(), None, None));
     }
     let probe = crate::scan::open_in(x).await?;
     if !probe.holders.is_empty() {
         let pids: Vec<String> = probe.holders.iter().map(u32::to_string).collect();
-        return Err(format!("in use by pid {}", pids.join(" ")));
+        return Err(format!("in use by pid {}", pids.join(" ")).into());
     }
     let head = git(x, &["rev-parse", "HEAD"]).ok_or("git could not read its HEAD")?;
     let ahead = git(x, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
@@ -2595,25 +2652,24 @@ async fn take_extra(
     let ahead = ahead.trim();
     if ahead != "0" && !(plan.merged)(x, head.trim()) {
         let s = if ahead == "1" { "" } else { "s" };
-        return Err(format!(
-            "{ahead} commit{s} {}",
-            crate::sweep::Phrase::NoRemote
-        ));
+        return Err(format!("{ahead} commit{s} {}", crate::sweep::Phrase::NoRemote).into());
     }
     let found =
         changes(x, plan.base, &branch_of(x), plan.reviewer).map_err(|e| format!("{e:#}"))?;
     let mut saved = None;
+    let mut first = None;
     let name = x.file_name().unwrap_or_default().to_string_lossy();
     if !found.is_empty() {
         match decide {
             None | Some(Decide::Keep) => {
-                return Err(format!("{}s", crate::sweep::Phrase::Uncommitted));
+                return Err(format!("{}s", crate::sweep::Phrase::Uncommitted).into());
             }
             Some(Decide::Stash | Decide::Save) => {
-                savable(plan, x, &found, decide).map_err(|why| why.to_string())?;
-                let patch =
-                    save_patch(x, plan.patches, &name, &found).map_err(|e| format!("{e:#}"))?;
+                savable(plan, x, &found, decide).map_err(Left::work)?;
+                let patch = save_patch(x, plan.patches, &name, &found)
+                    .map_err(|e| Left::work(format!("{e:#}")))?;
                 saved = Some(format!("changes stashed in {patch}"));
+                first = Some(patch);
             }
             Some(Decide::Delete) => {
                 saved = save_hidden(x, plan.patches, &name)
@@ -2626,7 +2682,8 @@ async fn take_extra(
         return Err(format!(
             "a submodule with uncommitted or {} work",
             crate::sweep::Phrase::Unpushed
-        ));
+        )
+        .into());
     }
     // `--force` below deletes every repository inside the tree, however laid out (#520).
     repos_pushed(x, plan.reviewer).map_err(|why| why.to_string())?;
@@ -2635,14 +2692,16 @@ async fn take_extra(
     let p = x.to_string_lossy();
     // Its own repository's: the tree may be a second clone's.
     let main = main_of(x).unwrap_or_else(|| plan.checkout.to_path_buf());
-    if found.is_empty() {
-        hidden_refuses(x).map_err(|why| why.to_string())?;
-    }
     if let Some(why) = crate::sweep::before_fleet(&p) {
-        return Err(why.to_string());
+        return Err(why.to_string().into());
     }
     if name_ignored && let Some(line) = crate::sweep::proof::ignored_going(x, &main) {
         saved = Some(saved.map_or(line.clone(), |s| format!("{s}; {line}")));
+    }
+    // After all that takes time: what follows goes by force.
+    if let Some(later) = last_look(plan, x, &name, first.as_ref(), found.is_empty(), decide)? {
+        let later = format!("written after the stash, saved in {later}");
+        saved = Some(saved.map_or(later.clone(), |s| format!("{s}; {later}")));
     }
     let _lock = crate::treelock::lift(x);
     git(&main, &["worktree", "remove", "--force", &p])
@@ -3487,6 +3546,8 @@ pub struct Clean {
     pub extra_freed: u64,
     /// Extra worktrees left, each `<path> (<why>)`.
     pub extra_left: Vec<String>,
+    /// Those of `extra_left` that unsaved work keeps: the agent's lead is told.
+    pub for_lead: Vec<String>,
     /// Bytes the agent's claude leftovers (`plan.transcripts`) held.
     pub transcripts_freed: u64,
     /// The bytes of the trees and caches above by repository and kind.
@@ -3503,6 +3564,10 @@ fn freed_said(bytes: u64, measured: u64) -> String {
 }
 
 impl Clean {
+    /// What the lead is told of a retire that took its tree and left another over unsaved work.
+    fn lead_hears(&self) -> Option<String> {
+        (!self.for_lead.is_empty()).then(|| format!("worktrees left: {}", self.for_lead.join(", ")))
+    }
     /// Whether removing `bytes` at `path` freed disk; else they are counted as memory.
     fn on_disk(&mut self, path: &Path, bytes: u64) -> bool {
         let disk = !crate::sweep::lies_in_memory(path);
@@ -3824,10 +3889,14 @@ async fn finish_leaving(
             return Ok((Outcome::Refused(Keep::plain(why)), clean));
         }
     }
+    // Before the last look: reading the files may take a while.
+    let ignored = (name_ignored && tree.join(".git").exists())
+        .then(|| main_of(tree).unwrap_or_else(|| plan.checkout.to_path_buf()))
+        .and_then(|main| crate::sweep::proof::ignored_going(tree, &main));
     // Read again now the last process ended: one may have written after the stash, and the
     // hook is told to delete what is uncommitted (#2851).
     if let Some(first) = &stashed {
-        match saved_since(plan, tree, &name, first, decide) {
+        match read(plan, tree).and_then(|now| saved_since(plan, tree, &name, first, decide, now)) {
             Ok(later) => clean.stashed_later = later,
             Err(e) => {
                 let why = Keep::of_error(&e).within(&format!(
@@ -3850,9 +3919,6 @@ async fn finish_leaving(
     }
     let before = crate::scan::freeable_wait(tree).await;
     let repo = repo_name(tree);
-    let ignored = (name_ignored && tree.join(".git").exists())
-        .then(|| main_of(tree).unwrap_or_else(|| plan.checkout.to_path_buf()))
-        .and_then(|main| crate::sweep::proof::ignored_going(tree, &main));
     // The dev claim is keyed by the real path, which a gone tree no longer resolves to.
     let real = crate::scan::real(wt);
     run_hook(
@@ -3908,7 +3974,13 @@ async fn finish_leaving(
                     None => x.display().to_string(),
                 });
             }
-            Err(why) => clean.extra_left.push(format!("{} ({why})", x.display())),
+            Err(left) => {
+                let said = format!("{} ({})", x.display(), left.why);
+                if left.lead {
+                    clean.for_lead.push(said.clone());
+                }
+                clean.extra_left.push(said);
+            }
         }
     }
     clean.extra_left.extend_from_slice(plan.unproven);
@@ -3948,7 +4020,7 @@ async fn finish_leaving(
     Ok((outcome, clean))
 }
 
-/// What `tree` holds that `first`, its stash, does not, saved as a patch of its own. `None`:
+/// What `tree`, whose changes now are `found`, holds that `first`, its stash, does not, saved as a patch of its own. `None`:
 /// the tree is as saved.
 fn saved_since(
     plan: &Plan<'_>,
@@ -3956,8 +4028,8 @@ fn saved_since(
     name: &str,
     first: &Saved,
     decide: Option<Decide>,
+    found: Vec<Change>,
 ) -> Result<Option<Saved>> {
-    let found = read(plan, tree)?;
     if found.is_empty() {
         return Ok(None);
     }
@@ -5550,7 +5622,8 @@ async fn try_here_asking(h: &Here<'_>, silent: &AtomicBool) -> Result<Done> {
         cleared: cleared.clone(),
         ..d
     };
-    Ok(match outcome {
+    let hears = clean.lead_hears();
+    let mut d = match outcome {
         Outcome::Retired => freed(done(RetireOutcome::Retired, format!("retired {wt}{tail}"))),
         Outcome::Stashed(f) => freed(done(
             RetireOutcome::Stashed,
@@ -5577,7 +5650,13 @@ async fn try_here_asking(h: &Here<'_>, silent: &AtomicBool) -> Result<Done> {
             text: why.to_string(),
             cleared: Cleared::default(),
         },
-    })
+    };
+    if let Some(why) = hears
+        && d.blocked.is_none()
+    {
+        d.blocked = Some(blocked(h.state, sp, &repo, issue, &why));
+    }
+    Ok(d)
 }
 
 /// The recorded tree is already gone: a pane still up is closed before the agent counts as
@@ -6881,7 +6960,8 @@ async fn try_path_asking(
         cleared: cleared.clone(),
         ..d
     };
-    Ok(match outcome {
+    let hears = clean.lead_hears();
+    let mut d = match outcome {
         Outcome::Retired => freed(done(RetireOutcome::Retired, format!("retired {wt}{tail}"))),
         Outcome::Stashed(f) => freed(done(
             RetireOutcome::Stashed,
@@ -6904,7 +6984,13 @@ async fn try_path_asking(
             }
             d
         }
-    })
+    };
+    if let Some(why) = hears
+        && d.blocked.is_none()
+    {
+        d.blocked = maker.map(|sp| blocked(h.state, sp, &sp.request.repo, sp.request.issue, &why));
+    }
+    Ok(d)
 }
 
 #[cfg(test)]
@@ -9072,7 +9158,8 @@ mod tests {
             std::fs::create_dir(f.wt.join("inner")).unwrap();
             sh(&f.wt.join("inner"), &["init", "-q"]);
         };
-        let cases: [(&dyn Fn(&Fx), &str); 3] = [
+        type Case<'a> = (&'a dyn Fn(&Fx), &'a str);
+        let cases: [Case; 3] = [
             (&conflict, "\"a.txt\" in a conflict"),
             (&forced, "\"hid\" staged though git ignores it"),
             (&nested, "inner/ is a repository of its own"),
@@ -9280,7 +9367,14 @@ mod tests {
             let plan = f.plan();
             let first = save_patch(&f.wt, &f.patches, "feat", &found_in(&f)).unwrap();
             std::fs::write(f.wt.join(file), "late\n").unwrap();
-            let again = saved_since(&plan, &f.wt, "feat", &first, Some(Decide::Save));
+            let again = saved_since(
+                &plan,
+                &f.wt,
+                "feat",
+                &first,
+                Some(Decide::Save),
+                found_in(&f),
+            );
             match goes {
                 true => {
                     let again = again.unwrap().expect("a patch that holds it");
@@ -9331,6 +9425,75 @@ mod tests {
             "{clean:?}"
         );
         assert!(clean.extra_left[0].contains(r#""my.key""#), "{clean:?}");
+    }
+
+    /// The answer is ok, and still the lead hears of a second tree that unsaved work keeps; of one
+    /// in use or not proved the agent's it hears nothing new.
+    #[tokio::test]
+    async fn a_second_tree_that_stays_over_unsaved_work_is_told_to_the_lead() {
+        for secret in [true, false] {
+            let f = fx();
+            configure(&f);
+            let id = "agent:h/s/t-1";
+            let (mut s, sp) = spawned_in(&f, id);
+            s.spawned.insert(id.into());
+            let two = tree_of(&f.co, "tmp/t-1-two");
+            mark(&two, id);
+            let mut inside = None;
+            match secret {
+                true => std::fs::write(two.join("my.key"), "TOKEN").unwrap(),
+                false => {
+                    let sleep = Command::new("sleep").arg("30").current_dir(&two).spawn();
+                    inside = Some(sleep.unwrap());
+                }
+            }
+            let (sock, _) = herdr(f.co.parent().unwrap());
+            let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+            if let Some(mut sleep) = inside {
+                sleep.kill().unwrap();
+                sleep.wait().unwrap();
+            }
+            assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+            assert!(!f.wt.exists() && two.exists(), "{}", d.text);
+            assert!(d.text.contains("worktrees left: "), "{}", d.text);
+            assert_eq!(d.blocked.is_some(), secret, "{}", d.text);
+            if let Some(told) = d.blocked {
+                let (to, kind) = (told.to.as_str(), told.kind.as_str());
+                assert_eq!((to, kind), ("agent:h/s/me", "BLOCKED"));
+                assert!(told.text.contains(r#""my.key""#), "{}", told.text);
+                assert!(!told.text.contains("TOKEN"), "{}", told.text);
+            }
+        }
+    }
+
+    /// What is written in an extra tree after its first look is saved, or keeps the tree.
+    #[test]
+    fn the_last_look_at_an_extra_tree_loses_nothing() {
+        let save = Some(Decide::Save);
+        let f = fx();
+        let plan = f.plan();
+        assert_eq!(
+            last_look(&plan, &f.wt, "feat", None, true, save).unwrap(),
+            None
+        );
+        std::fs::write(f.wt.join("late.txt"), "late\n").unwrap();
+        for decide in [save, Some(Decide::Delete), None] {
+            let left = last_look(&plan, &f.wt, "feat", None, true, decide).unwrap_err();
+            assert!(left.lead && left.why.contains("uncommitted"), "{left:?}");
+        }
+        let first = save_patch(&f.wt, &f.patches, "feat", &found_in(&f)).unwrap();
+        let look = || last_look(&plan, &f.wt, "feat", Some(&first), false, save);
+        assert_eq!(look().unwrap(), None, "as it was saved");
+        std::fs::write(f.wt.join("later.txt"), "later\n").unwrap();
+        let later = look().unwrap().expect("saved too");
+        let text = std::fs::read_to_string(later.file).unwrap();
+        assert!(
+            text.contains("+later") && text.contains("+late\n"),
+            "{text}"
+        );
+        std::fs::write(f.wt.join("my.key"), "TOKEN").unwrap();
+        let left = look().unwrap_err();
+        assert!(left.lead && left.why.contains("my.key"), "{left:?}");
     }
 
     /// By path no host tells the lead: the answer carries the message.
@@ -12337,7 +12500,10 @@ profile = "p"
         plan.merged = &is_merged;
         for line in crate::since::tests::sparing() {
             let _line = crate::since::tests::pretend(line);
-            let why = take_extra(&plan, &check, None, false).await.unwrap_err();
+            let why = take_extra(&plan, &check, None, false)
+                .await
+                .unwrap_err()
+                .why;
             assert!(why.contains("before the fleet") && check.exists(), "{why}");
         }
         let begun = crate::treelock::unfinished_add(&f.co);

@@ -2970,7 +2970,8 @@ after the last process left. The refusal names files, never what is in them, and
 answer names up to 20 ignored secrets, notes and pictures that went and are not as in the main checkout;
 the sweep's does not yet. A give-up, a closed pane's own retire, a tree with no owner, a lost agent's
 and `trees.requested` save nothing and keep a dirty tree, as before. The agent's second trees on the
-host are each judged alone.
+host are each judged alone, and once more right before each goes; the lead gets a `BLOCKED` for one that
+unsaved work keeps, also when the retire itself is answered ok.
 
 ## Marks of CI time
 

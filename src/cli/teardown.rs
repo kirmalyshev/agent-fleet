@@ -575,6 +575,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         .await;
         if done.ok {
             println!("{}", done.text);
+            tell_lead(ctx, done.blocked).await;
         } else {
             eprintln!("{}", done.text);
             tell_lead(ctx, done.blocked).await;
