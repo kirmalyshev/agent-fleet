@@ -555,6 +555,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 }
                 std::process::exit(0);
             }
+            HookCmd::Brief { args } => {
+                let file = args.first().map(std::path::Path::new);
+                if let Some(said) = file.and_then(lean::reminder::words) {
+                    let _ = std::io::Write::write_all(
+                        &mut std::io::stdout().lock(),
+                        format!("{said}\n").as_bytes(),
+                    );
+                }
+                std::process::exit(0);
+            }
             HookCmd::Mail { .. } => {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);

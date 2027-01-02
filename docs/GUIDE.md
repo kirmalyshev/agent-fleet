@@ -3311,8 +3311,11 @@ any profile, and then needs `--reason` too.
    minutes, when the pane is closed: look at the worktree before you give the task out again.
    A pane that cannot be looked at then is left open: look at it, and close it, first. After a
    restart of the host no pane is closed for want of that proof: look at it, and close it
-   before you give the task out again. After a compaction the agent has only its program's own
-   summary of the brief; the file stays.
+   before you give the task out again. After a compaction a claude spawned with a brief file is
+   told by a `SessionStart` hook, in one line, to read the file again; it costs no turn. Every
+   other program does not get that line and has only its own summary of the brief, as a claude
+   has that had its brief typed, the coordinator in a chat, and an agent spawned before this;
+   the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
 4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead

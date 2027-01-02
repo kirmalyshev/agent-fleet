@@ -2269,6 +2269,13 @@ pub(crate) enum HookCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// SessionStart hook of a spawned claude, after a compaction: names the file of its brief
+    /// again. Says nothing where there is no such file. Always exits 0.
+    Brief {
+        /// The brief's file. A hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// PostToolUse hook for Claude Code and Devin CLI: hands the agent the tells its host left in
     /// its pane's mailbox while it was busy (`additionalContext`). Always exits 0.
     Mail {
