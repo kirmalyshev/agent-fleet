@@ -2196,6 +2196,7 @@ mod tests {
             started: None,
             by: "agent:h/s/a".into(),
             since: at,
+            woken: None,
         };
         let say = |h| super::still_held(&h);
         assert_eq!(

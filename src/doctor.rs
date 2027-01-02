@@ -7991,6 +7991,7 @@ mod tests {
                 started: None,
                 by: "agent:h/s/x".into(),
                 since: h(1),
+                woken: None,
             },
         );
         assert_eq!(
@@ -8740,6 +8741,7 @@ profile = "devin"
                 started: None,
                 by: "agent:h/s/x".into(),
                 since: h,
+                woken: None,
             },
         );
         let a = |n: &str| s.agents[&format!("agent:h/s/{n}")].clone();

@@ -81,11 +81,13 @@ async fn instance_in(
     let fleets: Vec<&(String, String)> = all
         .iter()
         .filter(|(_, dir)| !crate::worktree::no_fleet_files(&[dir.into()]))
+        // One with no hub yet serves nothing, and cannot be handed anything.
+        .filter(|(name, dir)| Paths { dir: dir.into() }.hub_url(name).is_some())
         .collect();
     if fleets.is_empty() {
         return Ok(None);
     }
-    let asked = fleets.iter().map(|(_, dir)| serves(dir, repo));
+    let asked = fleets.iter().map(|(name, dir)| serves(name, dir, repo));
     let said = futures_util::future::join_all(asked).await;
     let those = |what: Serves| -> Vec<&str> {
         let of = fleets.iter().zip(&said).filter(|(_, s)| **s == what);
@@ -120,11 +122,12 @@ async fn instance_in(
     )
 }
 
-async fn serves(dir: &str, repo: &str) -> Serves {
+async fn serves(name: &str, dir: &str, repo: &str) -> Serves {
     let asked = async {
         let paths = Paths { dir: dir.into() };
         let token = client::read_token(&paths.token())?;
-        let hub = Client::new(&paths.hub_url(), token, paths.spool());
+        let hub = paths.hub_url(name).context("no hub yet")?;
+        let hub = Client::new(&hub, token, paths.spool());
         hub.state_within(ASK_LIMIT).await
     };
     match asked.await {

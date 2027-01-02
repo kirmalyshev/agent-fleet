@@ -194,7 +194,8 @@ async fn emit(
     let Some((agent, program)) = who_with(host, env, Some(&paths.dir)).await else {
         return;
     };
-    let Some(token) = cli_token(paths, token_file) else {
+    // With no hub's address nothing is spooled either.
+    let (Some(token), Some(hub)) = (cli_token(paths, token_file), hub) else {
         return;
     };
     before_send(paths, project, &agent, &program, signal, input, env);
@@ -236,8 +237,7 @@ fn queue_said(
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(heard, "");
-        let client =
-            crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
+        let client = only_spools(paths);
         let reply = input["last_assistant_message"].as_str().unwrap_or_default();
         let typed = unsent.iter().map(|t| (Speaker::Person, t.as_str()));
         let reply = (!reply.trim().is_empty()).then_some((Speaker::Agent, reply));
@@ -264,13 +264,18 @@ fn queue_said(
     crate::typed::save_read(&cursor, transcript, at);
 }
 
+/// A client that only appends to the spool: it is given no address.
+fn only_spools(paths: &Paths) -> crate::client::Client {
+    crate::client::Client::new("", String::new(), paths.spool())
+}
+
 /// Spools the `msg.read` of each tell `hook unread` handed `agent` that the transcript now shows.
 fn queue_shown(paths: &Paths, project: &str, agent: &str) {
     let me = Actor {
         kind: ActorKind::Agent,
         id: agent.to_string(),
     };
-    let client = crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
+    let client = only_spools(paths);
     for id in crate::shown::take(&handed_file(paths, agent)) {
         let _ = client.queue(&crate::read_ack(&me, project, &id));
     }
@@ -395,7 +400,7 @@ fn queue_turn_read(paths: &Paths, project: &str, agent: &str, program: &str, tra
         kind: ActorKind::Agent,
         id: agent.to_string(),
     };
-    let client = crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
+    let client = only_spools(paths);
     let _ = client.queue(&crate::read_ack(&me, project, &id));
 }
 
@@ -404,7 +409,7 @@ fn queue_turn_read(paths: &Paths, project: &str, agent: &str, program: &str, tra
 #[allow(clippy::too_many_arguments)]
 async fn send(
     paths: &Paths,
-    hub: Option<&str>,
+    hub: &str,
     token: String,
     project: &str,
     agent: String,
@@ -426,20 +431,14 @@ async fn send(
 /// outlives a cancelled flush.
 async fn write(
     paths: &Paths,
-    hub: Option<&str>,
+    hub: &str,
     token: String,
     project: &str,
     agent: String,
     body: Known,
     spooled: &AtomicBool,
 ) {
-    let client = crate::client::Client::new(
-        hub.map(str::to_string)
-            .unwrap_or_else(|| paths.hub_url())
-            .as_str(),
-        token,
-        paths.spool(),
-    );
+    let client = crate::client::Client::new(hub, token, paths.spool());
     let e = Envelope::new(
         Actor {
             kind: ActorKind::Agent,
@@ -467,7 +466,8 @@ pub async fn log(
     let _ = tokio::time::timeout(HOOK_BUDGET, async {
         let env = |k: &str| std::env::var(k).ok();
         let who = who_with(host, env, Some(&paths.dir)).await;
-        let (Some((agent, _)), Some(token)) = (who, cli_token(paths, token_file)) else {
+        let token = cli_token(paths, token_file);
+        let (Some((agent, _)), Some(token), Some(hub)) = (who, token, hub) else {
             return;
         };
         write(
@@ -509,11 +509,10 @@ pub async fn card_reminder(
     if !doorbell_id(input["prompt"].as_str().unwrap_or_default()).is_empty() {
         return None;
     }
-    let token = cli_token(paths, token_file)?;
-    let url = hub.map(str::to_string).unwrap_or_else(|| paths.hub_url());
+    let (hub, token) = (hub?, cli_token(paths, token_file)?);
     let state = tokio::time::timeout(HOOK_BUDGET, async {
         let (agent, _) = who_with(host, var, Some(&paths.dir)).await?;
-        let client = crate::client::Client::new(&url, token, paths.spool());
+        let client = crate::client::Client::new(hub, token, paths.spool());
         Some((agent, client.state().await.ok()?))
     });
     let (agent, state) = state.await.ok()??;
@@ -923,13 +922,7 @@ pub async fn unread_hook(
     };
     let tells = async {
         let token = cli_token(paths, token_file)?;
-        let client = crate::client::Client::new(
-            hub.map(str::to_string)
-                .unwrap_or_else(|| paths.hub_url())
-                .as_str(),
-            token,
-            paths.spool(),
-        );
+        let client = crate::client::Client::new(hub?, token, paths.spool());
         let lock = unread_lock(paths, &me.id);
         let handed = handed_file(paths, &me.id);
         let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
@@ -1383,7 +1376,7 @@ mod tests {
             Duration::from_millis(300),
             send(
                 &paths,
-                Some(hub.as_str()),
+                hub.as_str(),
                 "tok".into(),
                 "p",
                 "agent:h/s/a".into(),
@@ -1413,7 +1406,7 @@ mod tests {
         let spooled = AtomicBool::new(false);
         send(
             &paths,
-            Some("http://127.0.0.1:1"),
+            "http://127.0.0.1:1",
             "tok".into(),
             "p",
             "agent:h/s/a".into(),

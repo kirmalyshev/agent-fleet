@@ -3818,32 +3818,32 @@ mod tests {
         assert_eq!(SAW_WORKING, Duration::from_secs(20));
     }
 
-    /// #3346: what the refusing host says once the folder is trusted rings a coordinator at rest.
+    /// #3346: what a host says of a refused or an unproven start rings a coordinator at rest.
     #[tokio::test]
-    async fn a_hosts_unblocked_rings_a_coordinator_at_rest() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
-        let mut news = tell("UNBLOCKED");
-        news.actor = Actor {
-            kind: ActorKind::Host,
-            id: "host:h".into(),
-        };
-        for e in [coordinator_role("agent:h/s/a"), news] {
-            host.replica
-                .lock()
-                .unwrap()
-                .append(&e.into_event())
-                .unwrap();
+    async fn a_hosts_word_about_a_start_rings_a_lead_at_rest() {
+        for kind in ["UNBLOCKED", "BLOCKED"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+            let mut news = tell(kind);
+            news.actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            for e in [coordinator_role("agent:h/s/a"), news] {
+                host.replica
+                    .lock()
+                    .unwrap()
+                    .append(&e.into_event())
+                    .unwrap();
+            }
+            tokio::spawn(host.clone().delivery_loop());
+            host.wake.notify_one();
+            let rung = || {
+                let prompts = fake.prompts.lock().unwrap();
+                prompts.iter().any(|p| p.contains(kind))
+            };
+            assert!(until(rung).await, "{kind}: the coordinator was not rung");
         }
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        let rung = || {
-            let prompts = fake.prompts.lock().unwrap();
-            prompts
-                .iter()
-                .any(|p| format!("{p:?}").contains("UNBLOCKED"))
-        };
-        assert!(until(rung).await, "the coordinator was not rung");
     }
 
     #[tokio::test]

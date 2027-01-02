@@ -1296,18 +1296,18 @@ pub(super) mod tests {
     async fn ten_failed_tries_leave_no_workspace() {
         let rig = Rig::vacant(false).await;
         *rig.fake.start.lock().unwrap() = FakeStart::Fails;
+        // One close fails: the host keeps its note of the workspace for the next pass.
+        *rig.fake.dropped.lock().unwrap() = Some("workspace.close");
         for n in 1..=10 {
             rig.pass().await;
             let v = rig.vacancy().await;
-            assert_eq!(
-                (v.tries, rig.rooms(), v.made.clone()),
-                (n, 0, None),
-                "{v:?}"
-            );
+            assert_eq!(v.tries, n, "{v:?}");
             assert!(v.reason.contains("herdr did not start it"), "{}", v.reason);
-            // Not before its pause.
+            // Not before its pause: this pass starts nothing, and closes what a failed close left.
             rig.pass().await;
             assert_eq!(rig.starts(), n as usize);
+            let v = rig.vacancy().await;
+            assert_eq!((rig.rooms(), v.made.clone()), (0, None), "{v:?}");
             rig.hurry();
         }
         rig.old_pane_untouched();

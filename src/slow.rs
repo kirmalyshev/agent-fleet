@@ -867,6 +867,17 @@ pub(crate) async fn tell_trusted(host: &Host, state: &State) {
         .filter(|((h, ..), _)| *h == host.cfg.host);
     let mut checkouts = None;
     for ((_, repo, profile), (id, sp)) in here {
+        // A newer start of them still stands unanswered: its end is told, not this one's.
+        let standing = state.spawns.values().any(|o| {
+            o.result().is_none()
+                && o.since > sp.since
+                && o.request.host == host.cfg.host
+                && o.request.repo == repo
+                && o.request.profile == profile
+        });
+        if standing {
+            continue;
+        }
         let checkouts =
             checkouts.get_or_insert_with(|| host.cfg.checkouts_now().unwrap_or_default());
         let Some((_, folder)) = checkouts.iter().find(|(r, _)| r.eq_ignore_ascii_case(repo)) else {
@@ -3023,6 +3034,67 @@ mod tests {
             "{}",
             got[0].text
         );
+    }
+
+    /// #3346: beside a newer start that still stands nothing says "spawn again"; its end does,
+    /// once.
+    #[tokio::test]
+    async fn no_retell_beside_a_newer_start_that_still_stands() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let config = dir.path().join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        let toml = format!(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n\
+             env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n[[rules]]\nprofile = \"p\"\n",
+            config.display()
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        let key = co.to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+        std::fs::write(config.join(".claude.json"), said.to_string()).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        log.push(spawn_failed("sp7", 0, RV, &refused_before_its_pane()));
+        log.push(reviewer_spawn("sp9", 1, "agent:h/s/rv9", 9));
+        tell_trusted(&host, &fold(&log)).await;
+        assert!(msgs(&host).is_empty(), "sp9 stands");
+
+        log.push(spawn_failed("sp9", 20, "agent:h/s/rv9", &trust_error()));
+        tell_trusted(&host, &fold(&log)).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reference, "sp9");
+    }
+
+    /// #3346: a host's `BLOCKED` about a start is word only: no blocker, no ask, nothing that
+    /// waits.
+    #[test]
+    fn a_hosts_blocked_about_a_start_raises_nothing() {
+        let mut log = fixture();
+        log.push(reviewer_spawn("sp7", 0, RV, 7));
+        let before = fold(&log);
+        log.push(event(
+            "b1",
+            3,
+            "s",
+            Known::MsgSent(MsgSent {
+                to: ROOT.into(),
+                kind: "BLOCKED".into(),
+                reference: "sp7".into(),
+                text: "not known yet".into(),
+                closes: Vec::new(),
+                group: None,
+                answer_by: None,
+            }),
+        ));
+        let after = fold(&log);
+        assert_eq!(after.blockers.len(), before.blockers.len());
+        assert_eq!(after.asks.len(), before.asks.len());
+        assert_eq!(after.waiting.len(), before.waiting.len());
     }
 
     /// The ask a `Step::Raise` becomes once the host publishes it.

@@ -67,6 +67,15 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// The folder above the config folders of all instances. `None` with `AGENT_FLEET_CONFIG_DIR`,
+/// which is one instance's own and says nothing of any other.
+pub(crate) fn config_base() -> Option<PathBuf> {
+    match std::env::var_os("AGENT_FLEET_CONFIG_DIR") {
+        Some(_) => None,
+        None => config_dir(),
+    }
+}
+
 /// `p` with a leading `~/` as the home directory; as it is without one.
 pub(crate) fn expand(p: &str) -> PathBuf {
     match (p.strip_prefix("~/"), home()) {

@@ -1823,9 +1823,12 @@ Know before the first spawn:
   lead is told. The screen names no reset, so no `on_quota` handoff runs on a guess, and the fleet
   reads the screen again after 30 minutes. `Try Again` there is yours to press.
 - It needs herdr for its state; a tmux host does not read its screen.
-- The guard is asked before Grok's web search and before its page tool, and refuses both today.
-  What x.ai itself opens for a search the guard would not see. Whether x.ai searches inside an
-  answer without asking, for a signed-in account, is not known.
+- Each Grok agent leaves a line for its tree in your `trusted_folders.toml` (in `GROK_HOME`, else
+  `~/.grok`): Grok writes it when a start trusts the tree, and the fleet does not take it out.
+- Web search passes the guard, opening a page does not: the guard is asked before each and refuses
+  Grok's page tool. Grok's own transcript of the session keeps the words searched. What x.ai itself
+  opens for a search the guard does not see. Whether x.ai searches inside an answer without asking,
+  for a signed-in account, is not known.
 - To take the search tool away, set `GROK_BACKEND_SEARCH = "0"` in the profile's `env` in
   `fleet.toml`: Grok's own models are then not offered it. Whether that also stops a search inside
   an answer is not known. Where Grok's settings name a search model with an endpoint of its own,
@@ -2899,8 +2902,8 @@ Flags or environment:
 
 | Variable | Flag | What |
 |---|---|---|
-| `AGENT_FLEET_INSTANCE` | `--instance` | Which fleet (default: in a herdr pane, the instance named after the session if it has a `hub` file; else `default`). |
-| `AGENT_FLEET_HUB` | `--hub` | The hub's URL, or several of the same hub, comma-separated: the first that takes the token is used. An older binary reads a list as one broken URL: set a list only on a machine whose binary has it, and go back to one URL before a rollback (default: the one this instance's hub wrote, else `http://127.0.0.1:7710`). |
+| `AGENT_FLEET_INSTANCE` | `--instance` | Which fleet (default: in a herdr pane, the instance named after the session if there is one, by its `fleet.toml` or its `hub` file; else `default`). |
+| `AGENT_FLEET_HUB` | `--hub` | The hub's URL, or several of the same hub, comma-separated: the first that takes the token is used. An older binary reads a list as one broken URL: set a list only on a machine whose binary has it, and go back to one URL before a rollback (default: the one this instance's hub wrote; for the default instance else `http://127.0.0.1:7710`). |
 | `AGENT_FLEET_HOME` | | The instance's data directory: hub log, token, spool, replica. |
 | `AGENT_FLEET_TOKEN_FILE` | `--token-file` | The bearer token (default `<data dir>/token`). |
 | `AGENT_FLEET_AGENT` | `--as` | Who is writing, `agent:<host>/<session>/<name>`. Derived inside an agent's herdr pane; set by the spawn in an Orca pane. |
@@ -2917,7 +2920,9 @@ its own directory (`instances/<name>` under the data directory), so its own hub,
 spool and replica, and its own `fleet.toml` and connected repos (`instances/<name>` under the
 config directory). Two hubs on one machine need two `--listen` ports. A host serves one instance
 and one herdr session. In a herdr pane, commands default to the instance named after the session
-once it has a `hub` file. For an instance whose hub is on another machine, a host given
+where this computer has one (its `fleet.toml` or its `hub` file; the file alone counts for the
+session that the default instance's `fleet.toml` names). Until the hub of a named instance
+has started, its commands stop and say so; they never go to the default one. For an instance whose hub is on another machine, a host given
 the address (`--hub`, `AGENT_FLEET_HUB`) writes that file once the hub has answered, unless there
 is one; without a host write it by hand: one line, the hub's URL. When the hub's address changes,
 write the new one into it: `doctor` names a file whose hub does not answer while the host's does
@@ -3298,11 +3303,17 @@ any profile, and then needs `--reason` too.
 1. **Issue.** One issue, one branch, one pull request.
 2. **Spawn.** The host makes a worktree and a branch for the agent, runs the `ready` hook,
    starts the program in a herdr pane with its brief: claude and codex get it in a file that
-   their first message names; every other program (and T3 Code) has it typed or sent to it once
-   it waits at its prompt. Where no turn of that first message is seen within 150 s the spawn
-   fails and its pane closes, also when the program was only slow to start one or wrote its
-   session file elsewhere: look at the worktree before you give the task out again. After a
-   compaction the agent has only its program's own summary of the brief; the file stays.
+   their first message names; every other program (and T3 Code) has it typed or sent to it
+   once it waits at its prompt. A start whose first message shows no turn within 20 s is left
+   open, and the host's other starts go on; it leaves at most 4 open and begins none
+   meanwhile. After 150 s whoever asked is told that it is not known yet: do not give the task
+   out again, under no other name either, until the answer comes. The spawn ends well when a
+   turn is seen, and fails when the program ends or shows a startup dialog, or after 15
+   minutes, when the pane is closed: look at the worktree before you give the task out again.
+   A pane that cannot be looked at then is left open: look at it, and close it, first. After a
+   restart of the host no pane is closed for want of that proof: look at it, and close it
+   before you give the task out again. After a compaction the agent has only its program's own
+   summary of the brief; the file stays.
 3. **Work.** The agent reports through the CLI (`tell`, `block`, `ask`); the host reports what
    it sees in the pane.
 4. **Pull request and verdict.** The agent opens a PR. Only a host-spawned reviewer, a lead
@@ -3533,8 +3544,8 @@ Tell the coordinator clearly that a goal is reached, or to give it up: in its pa
 or in an answer on a card. It ends the goal with `agent-fleet goal end <goal> --reached|--given-up
 --said "<your words>"`. The hub takes only whole sentences or lines that you wrote in the last 7
 days, since the goal was made or last reopened; one word, such as "yes", is no order, and two words
-count only when they are all you wrote at once. A question keeps its question mark. Only you open it again,
-with **Reopen** on the goal's page.
+count only when they are all you wrote at once. A question keeps its question mark. The goal's page and
+the list of ended goals say who closed it and on which words; only you open it again, with **Reopen**.
 
 ### The order of projects
 

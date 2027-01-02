@@ -60,8 +60,7 @@ pub async fn hook(
             return None;
         }
         let token = super::cli_token(paths, token_file)?;
-        let url = hub.map(str::to_string).unwrap_or_else(|| paths.hub_url());
-        let client = crate::client::Client::new(&url, token, paths.spool());
+        let client = crate::client::Client::new(hub?, token, paths.spool());
         let state = client.state().await.ok()?;
         let turn = turn(&std::fs::read_to_string(transcript).ok()?)?;
         uncarded(&state, &agent, message, &steps, &turn).then_some((client, state, agent))
