@@ -1005,7 +1005,8 @@ day after it went down: nothing typed in the last day). A tree a
 spawn's unanswered `worktree.create` left behind counts as that agent's for a day.
 The pane is closed, uncommitted changes are stashed as a patch under the data dir
 (`retired-patches`, or the `retire_patches` override), the tree is retired like
-`retire --worktree`, and a stale spawn record of the gone agent is resolved failed so it no
+`retire --worktree`, the report names the ignored files that went with it
+([which](#where-saved-changes-are)), and a stale spawn record of the gone agent is resolved failed so it no
 longer blocks a retire of the path. Every removal and every kept tree — with the reason — is
 a line in `sweep-last.json`. The sweep's INFO is one line: the GB freed plus at most the
 three largest fresh kept items selected for a tell, each with the stable reason it stayed,
@@ -1055,7 +1056,8 @@ branch names exactly that one agent. The fleet marker is written only when the t
 dates from while the agent was up — a tree it merely entered or one made before it came up
 is nobody's. The agent's retire then takes them under the same guards; a kept one's commits
 and uncommitted work leave as patches under `retired-patches` first, and the kept line
-names them.
+names them. With a new or changed env file or key among the uncommitted work, no patch of that work is
+made: the kept line names the file.
 
 With `[retire] transcripts = "delete"` (default `"keep"`) a retire also takes a claude agent's
 Claude Code leftovers: the folder under `projects` of the profile's `CLAUDE_CONFIG_DIR` (the
@@ -1082,8 +1084,9 @@ roots; each reports the count and bytes freed.
   with the files git ignores, such as `.env`. The branch stays. To keep one:
   `git -C <its folder> worktree lock .`
 - The worktree of an agent that has ended: after 6 hours. Changes that are not committed are saved
-  as a patch first; the files git ignores are not. With commits that are not pushed it stays. So do
-  not keep your own work there.
+  as a patch first; the files git ignores are not. With commits that are not pushed it stays, and so it
+  does with a new or changed env file or key that git does not ignore. So do not keep your own work
+  there.
 - The fleet's own copies of a git index, `agent-fleet-index-*` in the temporary folder, which a host
   that was stopped in the middle of a look left there: when a host starts, those over an hour old.
 - Programs left running in the background, such as a preview server whose terminal was closed, in a
@@ -1109,13 +1112,17 @@ The worktree stays, and the agent's lead is told why by file names alone, when:
 - something in it fits in no patch: work inside a submodule, a repository of its own, a merge
   conflict, or a file that was staged though git ignores it,
 - the patch cannot be written, or does not give the same files back,
-- nobody decided yet, there are unsaved changes, and it also has an env file, a key or a note (`*.md`)
+- an agent is retired, nobody decided yet, there are unsaved changes, and it also has an env file, a key or a note (`*.md`)
   that git ignores and that is not as in the main checkout, or a new or changed env file or key,
   also one that git tracks (a deleted one does not count). `agent-fleet retire <agent> --decide=stash` then takes the worktree: an ignored file goes
-  with it, and a new or changed secret is in the patch.
+  with it, and a new or changed secret is in the patch,
+- its agent had ended already, and there is a new or changed env file or key that git does not ignore.
+  What git ignores keeps nothing then. The lead is told once; to end it, commit or undo the file, or
+  `agent-fleet retire --worktree <folder> --decide=stash` takes the worktree with the secret in the
+  patch. The agent's lead gone too, its successor is told, or the coordinator.
 
-A worktree with no unsaved changes goes with its ignored files. The answer of a retire names up to 20
-of them that are not as in the main checkout: env files and keys, notes, then pictures and recordings.
+A worktree with no unsaved changes goes with its ignored files. The answer of a retire, and the report
+of the cleanup for an ended agent's worktree, name up to 20 of them that are not as in the main checkout: env files and keys, notes, then pictures and recordings.
 It keeps no copy of them.
 
 Nothing removes these files: they stay until you delete them. They lie in the folder

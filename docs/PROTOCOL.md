@@ -2979,8 +2979,12 @@ compared, and a secret that is new or changed against HEAD, on disk or in the in
 not; a deleted one does not. All of it is asked before the pane closes and again
 after the last process left. The refusal names files, never what is in them, and goes to the lead as
 `BLOCKED`; `retire --worktree` writes that tell itself, as whoever ran it, unless that is the lead. The
-answer names up to 20 ignored secrets, notes and pictures that went and are not as in the main checkout;
-the sweep's does not yet. A give-up, a closed pane's own retire, a tree with no owner, a lost agent's
+answer names up to 20 ignored secrets, notes and pictures that went and are not as in the main checkout,
+and so does the sweep's report. The sweep of an ended agent's trees saves by the same rules, but what
+git ignores keeps nothing there. A new or changed secret keeps the tree, under the disk floor too; the
+kept line, its reason the same at every pass, names the file and the command that ends it. No patch of
+a kept tree's changes is written while they hold one. A secret in an unpushed commit is in the patch of
+the commits all the same. A give-up, a closed pane's own retire, a tree with no owner, a lost agent's
 and `trees.requested` save nothing and keep a dirty tree, as before. The agent's second trees on the
 host are each judged alone, and once more right before each goes; the lead gets a `BLOCKED` for one that
 unsaved work keeps, also when the retire itself is answered ok.
@@ -3319,7 +3323,7 @@ the host re-reads it each minute.
   `git worktree add` lands in, and only when the tree was made while the agent was up). A
   kept extra tree is never the only copy of its work: unpushed commits and uncommitted
   changes leave first as two fixed-name patches under `retired-patches`, and the kept line
-  names them. The last reap's full report is `reap_report` in `sweep-last.json`, beside
+  names them (changes with a new or changed secret leave in none, #2567). The last reap's full report is `reap_report` in `sweep-last.json`, beside
   rather than in place of the due sweep's `report`; a sweep answer joins them with the reaps first.
 - Orphan trees (#424, #226): a due sweep removes a linked worktree of a connected repo that
   sits under the Claude scratch root, or, outside it, one with a **detached** HEAD and fleet

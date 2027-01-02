@@ -62,6 +62,9 @@ pub enum Decide {
     /// Nobody decided (#2567): as `Stash`, but a secret or a note the patch may not hold keeps
     /// the tree for a lead. No word of `--decide`.
     Save,
+    /// The sweep's, over an ended agent's tree: as `Save`, but what git ignores keeps nothing and
+    /// is only named. No word of `--decide` either.
+    Sweep,
 }
 
 impl std::str::FromStr for Decide {
@@ -83,6 +86,7 @@ impl std::fmt::Display for Decide {
             Decide::Keep => "keep",
             Decide::Stash => "stash",
             Decide::Save => "save",
+            Decide::Sweep => "sweep",
         })
     }
 }
@@ -1423,19 +1427,39 @@ fn cannot_carry(wt: &Path, changes: &[Change]) -> Result<()> {
     Ok(())
 }
 
-/// Where nobody decided, why a tree with unsaved changes stays (#2567): a secret or a note git
-/// ignores that `checkout` does not have as it is there, or a new or changed secret, tracked or
-/// not, on disk or in the index alone, which a saved patch would hold for ever. A deleted one holds
-/// nothing new. Names only.
-fn for_a_lead(wt: &Path, checkout: &Path) -> Result<Option<String>> {
+/// What a saved patch of `wt` would hold for ever, where no lead has said so (#2567): a new or
+/// changed secret, tracked or not, on disk or in the index alone. A deleted one holds nothing new.
+/// Names only.
+fn patch_holds_secret(wt: &Path) -> Result<Option<String>> {
     let mut secrets = untracked(wt)?;
     secrets.extend(differs_anywhere(wt, HOLDING)?);
     secrets.retain(|f| crate::sweep::proof::is_secret_name(&String::from_utf8_lossy(f)));
-    if !secrets.is_empty() {
-        return Ok(Some(format!(
+    Ok((!secrets.is_empty()).then(|| {
+        format!(
             "a saved patch would hold what is in {}",
             some_names(&secrets)
-        )));
+        )
+    }))
+}
+
+/// `patch_holds_secret` as the sweep says it: why `tree` stays and how that ends. The same text at
+/// every look and pass, so its lead is told once.
+pub(crate) fn kept_for_secret(tree: &Path) -> std::result::Result<Option<Keep>, Keep> {
+    let held = patch_holds_secret(tree).map_err(|e| Keep::of_error(&e))?;
+    Ok(held.map(|why| {
+        Keep::work(format!(
+            "{why}. Commit or undo it there, or its lead decides: agent-fleet retire --worktree {} \
+             --decide=stash|keep",
+            crate::cmdline::sh_quote(&tree.to_string_lossy())
+        ))
+    }))
+}
+
+/// Where nobody decided, why a tree with unsaved changes stays: `patch_holds_secret`, or a secret
+/// or a note git ignores that `checkout` does not have as it is there. Names only.
+fn for_a_lead(wt: &Path, checkout: &Path) -> Result<Option<String>> {
+    if let Some(why) = patch_holds_secret(wt)? {
+        return Ok(Some(why));
     }
     let unlike = crate::sweep::proof::unlike_ignored(wt, checkout)
         .map_err(|why| Keep::unproven(format!("its ignored files are not known: {why}")))?;
@@ -2680,7 +2704,7 @@ async fn take_extra(
             None | Some(Decide::Keep) => {
                 return Err(format!("{}s", crate::sweep::Phrase::Uncommitted).into());
             }
-            Some(Decide::Stash | Decide::Save) => {
+            Some(Decide::Stash | Decide::Save | Decide::Sweep) => {
                 savable(plan, x, &found, decide).map_err(Left::work)?;
                 let patch = save_patch(x, plan.patches, &name, &found)
                     .map_err(|e| Left::work(format!("{e:#}")))?;
@@ -3448,6 +3472,16 @@ async fn clear_to_close(
     }
 }
 
+/// Why changes were not saved by `step`. The sweep's word on work that stays is the same whichever
+/// look met it: another text would be told again.
+fn not_stashed(e: &anyhow::Error, decide: Option<Decide>, step: &str) -> Keep {
+    let why = Keep::of_error(e);
+    if decide == Some(Decide::Sweep) && why.class() == crate::sweep::Class::Work {
+        return why;
+    }
+    why.within(step).then("; nothing removed")
+}
+
 /// Whether what `tree` holds may be saved as a patch, before one is written: asked before a pane
 /// closes, and again at every save. `Err` is the whole refusal, by names alone.
 fn savable(
@@ -3456,7 +3490,7 @@ fn savable(
     found: &[Change],
     decide: Option<Decide>,
 ) -> std::result::Result<(), Keep> {
-    if found.is_empty() || !matches!(decide, Some(Decide::Stash | Decide::Save)) {
+    if found.is_empty() || !matches!(decide, Some(Decide::Stash | Decide::Save | Decide::Sweep)) {
         return Ok(());
     }
     let n = found.len();
@@ -3472,8 +3506,10 @@ fn savable(
             plan.decide_cmd
         )));
     }
-    if decide == Some(Decide::Stash) {
-        return Ok(());
+    match decide {
+        Some(Decide::Stash) => return Ok(()),
+        Some(Decide::Sweep) => return kept_for_secret(tree)?.map_or(Ok(()), Err),
+        _ => {}
     }
     let main = main_of(tree).unwrap_or_else(|| plan.checkout.to_path_buf());
     let why = match for_a_lead(tree, &main) {
@@ -3563,7 +3599,7 @@ pub struct Clean {
     /// Extra worktrees left, each `<path> (<why>)`.
     pub extra_left: Vec<String>,
     /// Those of `extra_left` that unsaved work keeps: the agent's lead is told.
-    pub for_lead: Vec<String>,
+    pub for_lead: Vec<(PathBuf, String)>,
     /// Bytes the agent's claude leftovers (`plan.transcripts`) held.
     pub transcripts_freed: u64,
     /// The bytes of the trees and caches above by repository and kind.
@@ -3582,8 +3618,13 @@ fn freed_said(bytes: u64, measured: u64) -> String {
 impl Clean {
     /// What the lead is told of a retire that took its tree and left another over unsaved work.
     fn lead_hears(&self) -> Option<String> {
-        (!self.for_lead.is_empty()).then(|| format!("worktrees left: {}", self.for_lead.join(", ")))
+        let left = self.for_lead.iter();
+        let left: Vec<_> = left
+            .map(|(x, why)| format!("{} ({why})", x.display()))
+            .collect();
+        (!left.is_empty()).then(|| format!("worktrees left: {}", left.join(", ")))
     }
+
     /// Whether removing `bytes` at `path` freed disk; else they are counted as memory.
     fn on_disk(&mut self, path: &Path, bytes: u64) -> bool {
         let disk = !crate::sweep::lies_in_memory(path);
@@ -3738,7 +3779,7 @@ pub async fn guarded_panes(
                 return Ok((Outcome::Refused(why), Clean::default()));
             }
             close_bare(panes, Some(sock), wt, Some(names)).await?;
-            finish_leaving(plan, wt, decide, &b, &[], false).await.with_context(|| {
+            finish_leaving(plan, wt, decide, &b, &[], true).await.with_context(|| {
                 format!("the panes are closed but {wt} was not removed; retry with `agent-fleet retire --worktree {wt}`")
             })
         }
@@ -3759,7 +3800,7 @@ pub async fn finish(
 }
 
 /// `finish`, with the pids in `leave` left alone. `name_ignored`: the answer names the ignored
-/// files that went with a tree, which the sweep's does not yet.
+/// files that went with a tree.
 async fn finish_leaving(
     plan: &Plan<'_>,
     wt: &str,
@@ -3812,19 +3853,18 @@ async fn finish_leaving(
                 ));
             }
             Some(Decide::Keep) => return Ok((Outcome::Kept, Clean::default())),
-            Some(Decide::Stash | Decide::Save) => match savable(plan, tree, &found, decide)
-                .map_err(anyhow::Error::from)
-                .and_then(|()| save_patch(tree, plan.patches, &name, &found))
-            {
-                Ok(saved) => stashed = Some(saved),
-                Err(e) => {
-                    let why = Keep::of_error(&e).within(&format!("could not stash {wt}: "));
-                    return Ok((
-                        Outcome::Refused(why.then("; nothing removed")),
-                        Clean::default(),
-                    ));
+            Some(Decide::Stash | Decide::Save | Decide::Sweep) => {
+                match savable(plan, tree, &found, decide)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| save_patch(tree, plan.patches, &name, &found))
+                {
+                    Ok(saved) => stashed = Some(saved),
+                    Err(e) => {
+                        let why = not_stashed(&e, decide, &format!("could not stash {wt}: "));
+                        return Ok((Outcome::Refused(why), Clean::default()));
+                    }
                 }
-            },
+            }
             Some(Decide::Delete) => {}
         }
         extra.push("--decide=delete");
@@ -3915,11 +3955,11 @@ async fn finish_leaving(
         match read(plan, tree).and_then(|now| saved_since(plan, tree, &name, first, decide, now)) {
             Ok(later) => clean.stashed_later = later,
             Err(e) => {
-                let why = Keep::of_error(&e).within(&format!(
+                let step = format!(
                     "could not stash what {wt} holds since {} was written: ",
                     first.file.display()
-                ));
-                return Ok((Outcome::Refused(why.then("; nothing removed")), clean));
+                );
+                return Ok((Outcome::Refused(not_stashed(&e, decide, &step)), clean));
             }
         }
     }
@@ -3991,11 +4031,12 @@ async fn finish_leaving(
                 });
             }
             Err(left) => {
-                let said = format!("{} ({})", x.display(), left.why);
+                clean
+                    .extra_left
+                    .push(format!("{} ({})", x.display(), left.why));
                 if left.lead {
-                    clean.for_lead.push(said.clone());
+                    clean.for_lead.push((x.clone(), left.why));
                 }
-                clean.extra_left.push(said);
             }
         }
     }
@@ -9511,6 +9552,34 @@ mod tests {
         }
     }
 
+    /// The sweep's retire looks twice too, and both say the same of a secret: its lead hears it once.
+    #[tokio::test]
+    async fn a_secret_that_appears_during_the_sweeps_retire_keeps_the_tree() {
+        let f = fx();
+        f.dirty();
+        let (plan, sweep) = (f.plan(), Some(Decide::Sweep));
+        assert_eq!(assess(&plan, f.wt(), sweep), Ready::Go);
+        let first = save_patch(&f.wt, &f.patches, "feat", &found_in(&f)).unwrap();
+        std::fs::write(f.wt.join("my.pem"), "TOKEN").unwrap();
+        // As `finish_leaving` ends: the last look, then its refusal.
+        let now = found_in(&f);
+        let e = saved_since(&plan, &f.wt, "feat", &first, sweep, now).unwrap_err();
+        let last = not_stashed(&e, sweep, "could not stash since X: ");
+        // The pane is closed between `assess` and this read.
+        let (got, _) = guarded(&plan, f.wt(), sweep, WAIT).await.unwrap();
+        let Outcome::Refused(next) = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(last.episode(), next.episode());
+        assert!(
+            next.contains(r#""my.pem""#) && !next.contains("TOKEN"),
+            "{next}"
+        );
+        assert!(f.wt.join("my.pem").exists());
+        let held = std::fs::read_to_string(first.file).unwrap();
+        assert!(!held.contains("TOKEN"), "{held}");
+    }
+
     #[tokio::test]
     async fn a_second_tree_is_judged_alone() {
         let f = fx();
@@ -13059,7 +13128,7 @@ profile = "p"
                     assert_eq!(outcome, Outcome::Retired);
                     assert!(!check.exists() && !listed(&f, &check), "{clean:?}");
                 }
-                Decide::Stash | Decide::Save => {
+                Decide::Stash | Decide::Save | Decide::Sweep => {
                     assert!(matches!(outcome, Outcome::Stashed(_)), "{outcome:?}");
                     assert!(!check.exists(), "{clean:?}");
                     let patch = std::fs::read_dir(&f.patches)
