@@ -14,10 +14,12 @@ let rules: unknown;
 const SEAT = {agent: agent('checkout-lead'), role: 'domain-lead', domain: 'storefront', host: 'studio', life: '1', state: 'working'};
 let panes: object[] = [SEAT];
 let proposals: unknown;
+let ended: unknown;
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
   if (path === '/board/goals/rules') return typeof rules === 'function' ? rules(query!.get('project')) : rules;
   if (path === '/board/goals/proposals') return proposals;
+  if (path === '/board/goals/reached') return ended;
   if (path === '/board/goals/goal') return query?.get('id') === CHECKOUT ? page : undefined;
   if (path === '/board/panes') return {panes};
 });
@@ -623,6 +625,36 @@ test('a goal with no lead is not said to be unconfirmed', () => {
     assert.equal(await tab.getByText('Has not confirmed', {exact: false}).count(), 0);
   });
 });
+
+// #3306.
+const CLOSED = {by: 'agent:studio/shop/coordinator', words: 'Close the checkout goal, it is done.\nOpen no new one for the rest.'};
+const PICTURES = process.env.PICTURES;
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
+  const said = 'Closed by the coordinator on your words: “Close the checkout goal';
+  test(`at ${width} px: an ended goal says who closed it and on which words, with Reopen`, () => {
+    page = {...goalPage(), phase: 'reached', ended: CLOSED};
+    return open(`#goals/${CHECKOUT}`, {...options, colorScheme: 'dark', storageState: {cookies: [], origins: []}}, async tab => {
+      await tab.getByLabel('Token').fill('good');
+      await tab.keyboard.press('Enter');
+      await tab.getByText(said, {exact: false}).waitFor();
+      await tab.getByRole('button', {name: 'Reopen'}).waitFor();
+      await fits(tab);
+      if (PICTURES) await tab.screenshot({path: `${PICTURES}/goal-${width}.png`});
+    });
+  });
+  test(`at ${width} px: the ended goals of a project say it too, each with Reopen`, () => {
+    board = {...board, goals: {...withGoals().goals!, rows: [], byLead: [], projects: [{name: 'shop', decisions: {open: 0}, noGoal: {open: 0, working: 0}, reached: 1}]}};
+    ended = {goals: [{id: CHECKOUT, text: 'A buyer pays in one step', outcome: 'reached', at: new Date().toISOString(), ended: CLOSED}]};
+    return open('#tab=goals&token=good', {...options, colorScheme: 'dark'}, async tab => {
+      await tab.getByText('1 goal reached').click();
+      await tab.getByText(said, {exact: false}).waitFor();
+      await tab.getByRole('button', {name: 'Reopen'}).waitFor();
+      await fits(tab);
+      if (PICTURES) await tab.screenshot({path: `${PICTURES}/list-${width}.png`});
+    });
+  });
+}
 
 for (const phase of ['reached', 'dropped'] as const) {
   test(`a ${phase} goal with no task says nobody is making one (#2166)`, () => {

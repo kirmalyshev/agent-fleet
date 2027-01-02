@@ -540,20 +540,31 @@ async fn the_question_stays_as_it_was_answered_while_it_can_be_taken_back() {
     assert!(!over.contains("Answer in your own words"), "{over}");
 }
 
-/// A 409 that does not say which answer stands, as a proxy sends, is no word that none does.
+/// A 409 that does not say which answer stands, as a proxy sends, is no word that none does,
+/// nor that one was sent (#1523).
 #[tokio::test]
 async fn an_empty_conflict_is_not_an_undo() {
-    for body in ["", "{}", "<html>conflict</html>"] {
-        let app = axum::Router::new().route(
-            "/board/undo",
-            axum::routing::post(move || async move { (axum::http::StatusCode::CONFLICT, body) }),
-        );
+    let json = "application/json";
+    let bodies = [
+        ("text/plain", ""),
+        (json, ""),
+        (json, "{}"),
+        ("text/html", "<p>no</p>"),
+    ];
+    for (kind, body) in bodies {
+        let reply = move || async move {
+            let kind = [("content-type", kind)];
+            (axum::http::StatusCode::CONFLICT, kind, body)
+        };
+        let app = axum::Router::new().route("/board/undo", axum::routing::post(reply));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let spool = tempfile::tempdir().unwrap();
         let client = crate::client::Client::new(&base, "tok".into(), spool.path().into());
-        assert!(client.undo("a", "h").await.is_err(), "{body:?}");
+        let e = client.undo("a", "h").await.expect_err(body);
+        assert!(e.downcast_ref::<crate::client::Late>().is_none(), "{e}");
+        assert!(e.to_string().contains("not from a hub"), "{e}");
     }
 }
 
@@ -587,4 +598,35 @@ async fn a_late_undo_of_an_answer_already_read_as_sent_says_what_went() {
     let shown = screen(&app, &hub, SIZES[1]);
     let late = "Undo came too late: “No, wait” was already sent.";
     assert!(shown.contains(late), "{shown}");
+}
+
+/// A web server at the hub's old address answers 200 to everything: none of the three takes it
+/// for the hub's word, and none calls it a refusal (#1523).
+#[tokio::test]
+async fn a_strangers_200_confirms_nothing() {
+    let page = ("text/html", "<html>welcome</html>");
+    let other = ("application/json", r#"{"ok":true}"#);
+    for (kind, body) in [page, other] {
+        let reply = move || async move { ([("content-type", kind)], body) };
+        let app = axum::Router::new().fallback(reply);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let spool = tempfile::tempdir().unwrap();
+        let client = crate::client::Client::new(&base, "tok".into(), spool.path().into());
+        let press = crate::client::Press {
+            id: "p1".into(),
+            text: "Yes".into(),
+            approve: false,
+            avoidable: false,
+        };
+        let answered = client.answer("a", &press).await.map(drop);
+        let undone = client.undo("a", "h").await;
+        let sent_back = client.send_back("a").await.map(drop);
+        for got in [answered, undone, sent_back] {
+            let e = got.expect_err(body);
+            assert!(e.downcast_ref::<crate::client::Refused>().is_none(), "{e}");
+            assert!(e.to_string().contains("not from a hub"), "{e}");
+        }
+    }
 }

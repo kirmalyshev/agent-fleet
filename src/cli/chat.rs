@@ -3,10 +3,21 @@
 //! The chat is never up and nothing is mailed to it: it reads the hub.
 
 use crate::event::{ActorKind, BOARD_ACTOR};
+use crate::fleet_config::Profile;
+use crate::program::screen::{CLAUDE_TRUST_CAUSE, CLAUDE_WOULD_ASK};
 use crate::state::AskState;
-use crate::state::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, chat_task_text};
+use crate::state::{
+    ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, chat_task_head, chat_task_text,
+};
 use crate::*;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// In `--seen` beside the questions' ids: the missing trust was said (#3344).
+const SEEN_TRUST: &str = "trust";
+/// In `--seen`: it was said at a wait's limit that no agent has started.
+const SEEN_UNSTARTED: &str = "unstarted";
 
 /// How long `follow` waits for news before it ends: within the 2 hours a chat lets it run.
 const WAIT: Duration = Duration::from_secs(110 * 60);
@@ -70,11 +81,13 @@ async fn instance_in(
     let fleets: Vec<&(String, String)> = all
         .iter()
         .filter(|(_, dir)| !crate::worktree::no_fleet_files(&[dir.into()]))
+        // One with no hub yet serves nothing, and cannot be handed anything.
+        .filter(|(name, dir)| Paths { dir: dir.into() }.hub_url(name).is_some())
         .collect();
     if fleets.is_empty() {
         return Ok(None);
     }
-    let asked = fleets.iter().map(|(_, dir)| serves(dir, repo));
+    let asked = fleets.iter().map(|(name, dir)| serves(name, dir, repo));
     let said = futures_util::future::join_all(asked).await;
     let those = |what: Serves| -> Vec<&str> {
         let of = fleets.iter().zip(&said).filter(|(_, s)| **s == what);
@@ -109,11 +122,12 @@ async fn instance_in(
     )
 }
 
-async fn serves(dir: &str, repo: &str) -> Serves {
+async fn serves(name: &str, dir: &str, repo: &str) -> Serves {
     let asked = async {
         let paths = Paths { dir: dir.into() };
         let token = client::read_token(&paths.token())?;
-        let hub = Client::new(&paths.hub_url(), token, paths.spool());
+        let hub = paths.hub_url(name).context("no hub yet")?;
+        let hub = Client::new(&hub, token, paths.spool());
         hub.state_within(ASK_LIMIT).await
     };
     match asked.await {
@@ -257,7 +271,8 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let text = chat_task_text(repo, &words, note.as_deref());
     let task = give(ctx, actor.clone(), project, text, now).await?;
     let flag = instance_flag(ctx);
-    print!("{}", handed_in(&flag, &actor.id, &task));
+    let trust = untrusted(ctx, &state, repo, now).map(|u| u.lines(&flag));
+    print!("{}", handed_in(&flag, &actor.id, &task, trust.as_deref()));
     Ok(())
 }
 
@@ -297,13 +312,17 @@ pub(crate) async fn give(
     Ok(e.id)
 }
 
-/// What `hand-in` prints.
-fn handed_in(flag: &str, chat: &str, task: &str) -> String {
+/// What `hand-in` prints; `trust`: the lines of a trust that is missing, said here once.
+fn handed_in(flag: &str, chat: &str, task: &str, trust: Option<&str>) -> String {
+    let seen: Vec<String> = trust.iter().map(|_| SEEN_TRUST.into()).collect();
+    let wait = again(task, &seen, flag);
     format!(
         "handed to the fleet as task {task}\n\
+         {}\
          how is it going: agent-fleet follow {task} --now{flag}\n\
-         wait for news (in the background): agent-fleet follow {task}{flag}\n\
+         wait for news (in the background): {wait}\n\
          {}\n",
+        trust.unwrap_or_default(),
         call_off_line(flag, chat, task)
     )
 }
@@ -439,6 +458,188 @@ fn standing(s: &State, id: &str) -> Option<String> {
     })
 }
 
+/// A trust of Claude Code that is missing on this machine for a repository (#3344).
+struct Untrusted {
+    sentence: String,
+    /// The profile the task would start with is an untrusted claude: it waits for the person.
+    waits: bool,
+    /// The state shows that a start was refused for it.
+    refused: bool,
+}
+
+impl Untrusted {
+    /// The lines printed. Marked, as the command in them is the person's to run, not the chat's.
+    fn lines(&self, flag: &str) -> String {
+        let next = match self.refused {
+            true => format!(
+                "The work does not start again by itself yet: after that, answer the question about it on the board (agent-fleet{flag} ui)."
+            ),
+            false => format!(
+                "If the board (agent-fleet{flag} ui) then shows a question about it, answer it there: the work does not start again by itself yet."
+            ),
+        };
+        let heading = match self.waits {
+            true => "waits for the person:\n",
+            false => "",
+        };
+        let said = ui::visible(&format!("{} {next}", self.sentence));
+        format!("{heading}{}", marked(&said))
+    }
+}
+
+/// The missing trust of `repo` on this machine; none for a folder of another host.
+fn untrusted(ctx: &Ctx, s: &State, repo: &str, since: DateTime<Utc>) -> Option<Untrusted> {
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let checkouts = crate::fleet_config::served(&ctx.paths.dir, machine.as_deref()).ok()?;
+    let here = ctx.host_name();
+    untrusted_in(&checkouts, machine.as_deref(), s, (repo, &here), since)
+}
+
+fn untrusted_in(
+    checkouts: &BTreeMap<String, PathBuf>,
+    machine: Option<&Path>,
+    s: &State,
+    (repo, here): (&str, &str),
+    since: DateTime<Utc>,
+) -> Option<Untrusted> {
+    let (_, folder) = checkouts
+        .iter()
+        .find(|(r, _)| r.eq_ignore_ascii_case(repo))?;
+    let (cfg, _) = crate::fleet_config::load_in(folder, machine).ok()?;
+    // Known where every profile the task could start with is a claude, and all answer alike.
+    let claude = |p: &&Profile| crate::program::start::claude_setup(&p.kind);
+    let known: Option<Vec<Option<String>>> = would_start(&cfg, s, (repo, here))
+        .filter(|profiles| profiles.iter().all(claude))
+        .map(|profiles| {
+            let ask = |p| crate::lean::trust_asked(p, folder);
+            profiles.into_iter().map(ask).collect()
+        });
+    let (command, waits) = match known {
+        Some(asked) if asked.iter().all(Option::is_none) => return None,
+        Some(asked) if asked.iter().all(Option::is_some) => {
+            (asked.into_iter().flatten().next()?, true)
+        }
+        _ => (crate::lean::every_claude_asks(&cfg, folder)?, false),
+    };
+    let refused = s.spawns.values().any(|sp| {
+        sp.since >= since
+            && sp.request.host == here
+            && sp.request.repo.eq_ignore_ascii_case(repo)
+            && sp.result().is_some_and(|r| {
+                !r.ok
+                    && r.error.as_deref().is_some_and(|e| {
+                        e.contains(CLAUDE_WOULD_ASK) || e.contains(CLAUDE_TRUST_CAUSE)
+                    })
+            })
+    });
+    Some(Untrusted {
+        sentence: crate::lean::trust_sentence(repo, folder, &command),
+        waits,
+        refused,
+    })
+}
+
+/// The profiles a task for `repo` could start with here, by the spawn's own rule choice: one, or
+/// one for each estimate. `None` where that is not known before the work is (a rule goes by words
+/// of its title) or it would not start here.
+fn would_start<'a>(
+    cfg: &'a crate::fleet_config::FleetConfig,
+    s: &State,
+    (repo, here): (&str, &str),
+) -> Option<Vec<&'a Profile>> {
+    use clap::ValueEnum;
+    let by_title = cfg.rules_for(repo).any(|r| {
+        r.keywords
+            .iter()
+            .flatten()
+            .any(|k| !k.starts_with("label:"))
+    });
+    if by_title {
+        return None;
+    }
+    // A chat's task is no issue: it has no labels.
+    let issue = crate::brief::Issue {
+        repo: repo.into(),
+        title: String::new(),
+        labels: Vec::new(),
+    };
+    let mut estimates = vec![None];
+    if !cfg.classes.is_empty() {
+        let each = crate::fleet_config::Estimate::value_variants();
+        estimates.extend(each.iter().copied().map(Some));
+    }
+    let start = |estimate| {
+        let o = crate::spawn::Overrides {
+            profile: None,
+            host: None,
+            level: None,
+            role: None,
+            estimate,
+            reason: None,
+            reviews: false,
+        };
+        let d = crate::spawn::decide(cfg, &issue, &o, s, here).ok()?;
+        (d.host == here).then(|| cfg.profiles.get(&d.profile))?
+    };
+    estimates.into_iter().map(start).collect()
+}
+
+/// Whether nobody has been started on `work`.
+fn unstarted(work: &GivenWork) -> bool {
+    work.chat.is_some() && matches!(work.phase, GivenPhase::Open) && work.agents.is_empty()
+}
+
+/// What `follow` prints as it ends; `None` while it waits on. `at_once`: `--now`; `limit`: the
+/// wait is over.
+fn answer(
+    s: &State,
+    (task, seen): (&str, &[String]),
+    found: &News,
+    trust: Option<&Untrusted>,
+    (at_once, limit): (bool, bool),
+    flag: &str,
+) -> Option<String> {
+    let unsaid = |what: &str| !seen.iter().any(|t| t == what);
+    let with = |more: &[&str]| {
+        let mut told = seen.to_vec();
+        for what in more {
+            if unsaid(what) {
+                told.push(what.to_string());
+            }
+        }
+        told
+    };
+    let lines = trust.map(|t| t.lines(flag)).unwrap_or_default();
+    let trust_told: &[&str] = match trust {
+        Some(_) => &[SEEN_TRUST],
+        None => &[],
+    };
+    if at_once || found.over || !found.asked.is_empty() {
+        return Some(match standing(s, task).filter(|_| at_once) {
+            Some(line) => format!(
+                "{line}\n{lines}{}",
+                shown(s, task, &with(trust_told), found, flag)
+            ),
+            None => shown(s, task, seen, found, flag),
+        });
+    }
+    if trust.is_some() && unsaid(SEEN_TRUST) {
+        return Some(lines + &shown(s, task, &with(trust_told), found, flag));
+    }
+    if !limit {
+        return None;
+    }
+    let idle = s.given_work.get(task).is_some_and(unstarted);
+    Some(match standing(s, task) {
+        Some(line) if idle && unsaid(SEEN_UNSTARTED) => {
+            let mut told = with(trust_told);
+            told.push(SEEN_UNSTARTED.into());
+            format!("{line}\n{lines}wait on: {}\n", again(task, &told, flag))
+        }
+        _ => format!("no news yet\nwait on: {}\n", again(task, seen, flag)),
+    })
+}
+
 /// The report as the log has it, for a task no longer followed. The hub writes no other answer.
 async fn logged_report(ctx: &Ctx, id: &str) -> Result<Option<String>> {
     let events = ctx.client()?.events_of(&["msg.sent"], Some(id)).await?;
@@ -528,15 +729,14 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
             logged = logged_report(ctx, task).await?;
         }
         let found = news(&state, task, seen, logged.as_deref(), Utc::now(), &flag)?;
-        if *at_once || found.over || !found.asked.is_empty() {
-            if *at_once && let Some(line) = standing(&state, task) {
-                println!("{line}");
-            }
-            print!("{}", shown(&state, task, seen, &found, &flag));
-            return Ok(());
-        }
-        if started.elapsed() >= WAIT {
-            println!("no news yet\nwait on: {}", again(task, seen, &flag));
+        let trust = state
+            .given_work
+            .get(task)
+            .filter(|w| unstarted(w) && !found.over)
+            .and_then(|w| untrusted(ctx, &state, chat_task_head(&w.text).0, w.since));
+        let how = (*at_once, started.elapsed() >= WAIT);
+        if let Some(out) = answer(&state, (task, seen), &found, trust.as_ref(), how, &flag) {
+            print!("{out}");
             return Ok(());
         }
         let left = WAIT.saturating_sub(started.elapsed()).min(LOOK);
@@ -940,7 +1140,8 @@ mod tests {
                 .collect()
         };
         let found = news(&s, &task, &[], None, now, flag).unwrap();
-        let out = shown(&s, &task, &[], &found, flag) + &handed_in(flag, "agent:h/chat/aa", &task);
+        let out =
+            shown(&s, &task, &[], &found, flag) + &handed_in(flag, "agent:h/chat/aa", &task, None);
         assert!(out.contains(&format!("> {}", "  red or blue?")), "{out}");
         let ours = commands(&out);
         for kind in ["ask withdraw", " ui`", "tell coordinator", " follow "] {
@@ -1091,5 +1292,180 @@ mod tests {
         assert_ne!(chat_id(pane), "0123456789ab");
         let text = chat_task_text("o/r", "fix  it", Some("in src/a.rs"));
         assert!(text.contains("The person said:\nfix  it\n\nAdded by the chat's agent"));
+    }
+
+    /// A checkout of `o/r` whose fleet has claude and codex, `first` by its one rule, and a
+    /// claude config that trusts nothing until `trust` is written.
+    fn mixed(first: &str) -> (tempfile::TempDir, BTreeMap<String, PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("r");
+        let config = dir.path().join("claude");
+        std::fs::create_dir_all(folder.join(".agent-fleet")).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join(".claude.json"), "{}").unwrap();
+        let toml = format!(
+            "session = \"s\"\nbrief = \"b.md\"\n\
+             [profiles.claude]\nkind = \"claude\"\nenv = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n\
+             [profiles.codex]\nkind = \"codex\"\n\
+             [[rules]]\nprofile = \"{first}\"\n",
+            config.display()
+        );
+        std::fs::write(folder.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        (dir, BTreeMap::from([("o/r".to_string(), folder)]))
+    }
+
+    fn trust(dir: &Path) {
+        let folder = dir.join("r").to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {folder: {"hasTrustDialogAccepted": true}}});
+        std::fs::write(dir.join("claude/.claude.json"), said.to_string()).unwrap();
+    }
+
+    /// #3344: in a fleet with another program, the person is waited for only where the task
+    /// would start with the untrusted claude; a folder of another host gets nothing said.
+    #[test]
+    fn a_missing_trust_is_said_and_waits_only_where_claude_would_start() {
+        let s = State::default();
+        let at = ("O/R", "h");
+        let (dir, checkouts) = mixed("claude");
+        let said = untrusted_in(&checkouts, None, &s, at, Utc::now()).unwrap();
+        let lines = said.lines(" --instance x");
+        assert!(lines.starts_with("waits for the person:\n> Claude Code does not trust "));
+        assert!(lines.contains("then /exit. If the board (agent-fleet --instance x ui)"));
+        assert!(lines.contains("CLAUDE_CONFIG_DIR="), "{lines}");
+        trust(dir.path());
+        assert!(untrusted_in(&checkouts, None, &s, at, Utc::now()).is_none());
+
+        let (_dir, checkouts) = mixed("codex");
+        let said = untrusted_in(&checkouts, None, &s, at, Utc::now()).unwrap();
+        assert!(said.lines("").starts_with("> Claude Code does not trust "));
+        let elsewhere = ("o/other", "h");
+        assert!(untrusted_in(&checkouts, None, &s, elsewhere, Utc::now()).is_none());
+    }
+
+    /// #3344: with two claude profiles, one trusted, the sentence is said only where it is true.
+    #[test]
+    fn a_trusted_claude_profile_that_would_start_is_no_missing_trust() {
+        let s = State::default();
+        let at = ("o/r", "h");
+        let (dir, checkouts) = mixed("claude");
+        let folder = &checkouts["o/r"];
+        let sure = dir.path().join("sure");
+        std::fs::create_dir_all(&sure).unwrap();
+        let key = folder.to_string_lossy().into_owned();
+        let said = serde_json::json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+        std::fs::write(sure.join(".claude.json"), said.to_string()).unwrap();
+        let file = folder.join(".agent-fleet/fleet.toml");
+        let toml = std::fs::read_to_string(&file).unwrap()
+            + &format!(
+                "[profiles.sure]\nkind = \"claude\"\nenv = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n",
+                sure.display()
+            );
+        std::fs::write(&file, &toml).unwrap();
+        // The rule is on the untrusted one.
+        let missing = untrusted_in(&checkouts, None, &s, at, Utc::now()).unwrap();
+        assert!(missing.waits);
+        // `repo add` says it only where every claude profile asks.
+        let (cfg, _) = crate::fleet_config::load_in(folder, None).unwrap();
+        assert!(crate::lean::every_claude_asks(&cfg, folder).is_none());
+        // The rule is on the trusted one.
+        let toml = toml.replace("profile = \"claude\"", "profile = \"sure\"");
+        std::fs::write(&file, toml).unwrap();
+        assert!(untrusted_in(&checkouts, None, &s, at, Utc::now()).is_none());
+    }
+
+    /// #3344: the reason ends `follow` at once and is said once; `trust` and `unstarted` in
+    /// `--seen` are no question ids, and a `--seen` without them still works.
+    #[test]
+    fn follow_says_the_missing_trust_once_and_the_start_that_has_not_come_once() {
+        let mut s = State::default();
+        let role = Known::AgentRole(event::AgentRole {
+            agent: ROOT.into(),
+            level: Some(Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        apply(&mut s, ROOT, role);
+        let now = Utc::now();
+        let by = "agent:h/chat/aa";
+        let text = chat_task_text("o/r", "do it", None);
+        let task = apply(
+            &mut s,
+            by,
+            tell("coordinator", BOARD_TASK, "chat:aa", &text),
+        );
+        let found = news(&s, &task, &[], None, now, "").unwrap();
+        let missing = Untrusted {
+            sentence: "No trust.".into(),
+            waits: true,
+            refused: false,
+        };
+        let run = |seen: &[String], trust, how| answer(&s, (&task, seen), &found, trust, how, "");
+        let line = standing(&s, &task).unwrap();
+        let first = run(&[], Some(&missing), (false, false)).unwrap();
+        assert!(
+            first.starts_with("waits for the person:\n> No trust."),
+            "{first}"
+        );
+        assert!(
+            first.contains(&format!("follow {task} --seen trust\n")),
+            "{first}"
+        );
+
+        let told = [SEEN_TRUST.to_string()];
+        assert!(run(&told, Some(&missing), (false, false)).is_none());
+        let at_limit = run(&told, Some(&missing), (false, true)).unwrap();
+        assert!(
+            at_limit.starts_with(&format!("{line}\nwaits for")),
+            "{at_limit}"
+        );
+        assert!(at_limit.ends_with(&format!("follow {task} --seen trust,unstarted\n")));
+        let both = [SEEN_TRUST.to_string(), SEEN_UNSTARTED.to_string()];
+        assert!(
+            run(&both, Some(&missing), (false, true))
+                .unwrap()
+                .starts_with("no news yet\n")
+        );
+        assert!(
+            run(&both, Some(&missing), (true, false))
+                .unwrap()
+                .contains("No trust.")
+        );
+        assert!(
+            news(&s, &task, &both, None, now, "")
+                .unwrap()
+                .asked
+                .is_empty()
+        );
+        // The trust given, or a folder of another host: only that nobody has started.
+        let other = run(&[], None, (false, true)).unwrap();
+        assert!(
+            !other.contains("trust") && other.starts_with(&line),
+            "{other}"
+        );
+
+        // An older skill's line names question ids alone.
+        let (worked_on, asked) = worked(&mut s, "bb", "agent:h/s/b", "tea or coffee?");
+        let seen = [asked, SEEN_TRUST.to_string(), SEEN_UNSTARTED.to_string()];
+        for seen in [&seen[..1], &seen[..]] {
+            assert!(
+                news(&s, &worked_on, seen, None, now, "")
+                    .unwrap()
+                    .asked
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            handed_in("", by, &task, None).lines().nth(2).unwrap(),
+            format!("wait for news (in the background): agent-fleet follow {task}")
+        );
+        let with = handed_in("", by, &task, Some("> x\n"));
+        assert!(
+            with.contains(&format!("{task}\n> x\nhow is it going")),
+            "{with}"
+        );
+        assert!(
+            with.contains(&format!("follow {task} --seen trust\n")),
+            "{with}"
+        );
     }
 }

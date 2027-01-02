@@ -49,7 +49,7 @@ import {webUrl} from '../inbox.ts';
 import type {Item} from '../inbox.ts';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Asks, decisionsAddress, DecisionsPage, GoalDecisions} from './Decisions.tsx';
-import {agentsOf, Crumb, Dim, isProposed, markedAs, SAYS, Section, Shape, Tagged, TALL, Title, Words, Yellow, type Paneof, useAtHeading} from './goalParts.tsx';
+import {agentsOf, Crumb, Dim, EndedLine, isProposed, markedAs, SAYS, Section, Shape, Tagged, TALL, Title, Words, Yellow, type Paneof, useAtHeading} from './goalParts.tsx';
 import {Sheet, type Column} from './Sheet.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -415,7 +415,7 @@ function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf, topped}: {
   const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id));
   for (const {id, holds} of isMobile ? goal.asks : []) {
     const item = board.inbox?.find(i => i.id === id);
-    if (!item || item.answer || id === topped?.ask) continue;
+    if (!item || item.answer || item.isKept || id === topped?.ask) continue;
     rows.push(
       <ListItem
         key={id}
@@ -743,6 +743,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
               {isEnded && <Reopen goal={goal} token={token} />}
             </HStack>
           )}
+          {isEnded && goal.ended && <EndedLine ended={goal.ended} />}
         </VStack>
       </VStack>
       {goal.phase === 'open' && <GoalStages goal={goal} token={token} />}

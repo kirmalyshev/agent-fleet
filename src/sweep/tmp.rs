@@ -19,7 +19,7 @@ const UNWRITTEN: &str = "its removal could not be written down";
 const HALF: &str = "a removal stopped half way here, and the rest is not finished";
 
 /// What the pass is given besides the entries.
-pub struct Around<'a> {
+pub struct Around<'a, 'k> {
     /// The user whose leftovers go.
     pub uid: u32,
     /// An entry that is, or holds, one of these is not a leftover and is passed over.
@@ -28,6 +28,8 @@ pub struct Around<'a> {
     pub others: &'a [PathBuf],
     /// Where what goes is written down.
     pub data_dir: &'a Path,
+    /// A folder that holds a tree a person keeps stays.
+    pub(crate) kept: super::Answers<'k>,
 }
 
 /// The temp dirs the pass looks in, canonical.
@@ -110,7 +112,7 @@ pub fn memory_full(
 /// Remove the old leftovers directly under `roots`.
 pub async fn sweep_tmp(
     roots: &[PathBuf],
-    around: &Around<'_>,
+    around: &Around<'_, '_>,
     probe: Prober,
     pr_head: PrHead,
     rep: &mut Report,
@@ -291,7 +293,7 @@ struct Stopped {
 async fn remove(
     path: &Path,
     bytes: u64,
-    around: &Around<'_>,
+    around: &Around<'_, '_>,
     probe: Prober,
     pr_head: PrHead,
 ) -> Result<(), Box<Stopped>> {
@@ -324,6 +326,9 @@ async fn remove(
     let mut last = Found::new(around.uid);
     if walk(path, &mut last).is_err() || !last.same_as(&again) {
         return Err(whole(Keep::plain(CHANGED)));
+    }
+    if let Some((_, why)) = super::kept_by_person(&again.trees, around.kept).await {
+        return Err(whole(why));
     }
     let mut going = gone::begin(around.data_dir, path, &again, bytes, &repos)
         .map_err(|e| whole(Keep::plain(UNWRITTEN).seen_now(&e.to_string())))?;
@@ -373,7 +378,7 @@ async fn remove(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::scan::Probe;
 
@@ -400,14 +405,14 @@ mod tests {
     }
 
     /// A clean clone at `dir` whose one commit is on a remote ref.
-    fn clone_at(dir: &Path) {
+    pub(crate) fn clone_at(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         sh(dir, &["init", "-q", "-b", "main"]);
         sh(dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
         sh(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
 
-    fn age(p: &Path) {
+    pub(crate) fn age(p: &Path) {
         let meta = std::fs::symlink_metadata(p).unwrap();
         if meta.is_dir() {
             for e in std::fs::read_dir(p).unwrap() {
@@ -473,6 +478,7 @@ mod tests {
             protected,
             others: &[],
             data_dir,
+            kept: crate::sweep::tests::NONE_KEPT,
         };
         sweep_tmp(&[root.to_path_buf()], &around, probe, pr_head, &mut rep).await;
         rep
@@ -496,7 +502,7 @@ mod tests {
     }
 
     /// A linked worktree at `tree` of the clone `repo`, clean and with nothing of its own.
-    fn tree_at(repo: &Path, tree: &Path) {
+    pub(crate) fn tree_at(repo: &Path, tree: &Path) {
         let tree = tree.to_str().unwrap();
         sh(repo, &["worktree", "add", "-q", "--detach", tree, "HEAD"]);
     }
@@ -1244,5 +1250,24 @@ mod tests {
         let _line = crate::since::tests::fleet_of_ten_days();
         let rep = run(&root, uid, &[], idle()).await;
         assert!(!root.join("clean").exists(), "{rep:?}");
+    }
+
+    /// #3301: what cannot be looked through may hold a worktree: it stays and is named.
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_looked_through_stays_and_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, root, uid) = root();
+        clone_at(&root.join("shut/clone"));
+        let shut = root.join("shut/inside");
+        std::fs::create_dir(&shut).unwrap();
+        age(&root);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let read = std::fs::read_dir(&shut).is_ok();
+        let rep = run(&root, uid, &[], idle()).await;
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!read, "run as root this shows nothing");
+        assert!(root.join("shut/clone").exists(), "{rep:?}");
+        let said = why(&rep, &root.join("shut"));
+        assert!(said.contains("denied"), "{said}");
     }
 }

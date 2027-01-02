@@ -152,6 +152,7 @@ fn chat_answer(answer: &str) -> Known {
         reason: "said in chat".into(),
         answer: Some(answer.into()),
         standing: None,
+        quoted: None,
     })
 }
 
@@ -164,6 +165,7 @@ fn note(words: &str) -> DecisionNoted {
         corrects: None,
         changes: None,
         standing: None,
+        quoted: None,
     }
 }
 

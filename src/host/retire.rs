@@ -843,6 +843,7 @@ impl Host {
                     pane: None,
                     worktree: None,
                     error: Some("the agent is gone; its stale claim is resolved".into()),
+                    model: None,
                 }))
                 .re(&id),
             )
@@ -2144,6 +2145,7 @@ mod tests {
             pane: ok.then(|| "p".into()),
             worktree: ok.then(|| "/w/a".into()),
             error: (!ok).then(|| "x".into()),
+            model: None,
         }))
         .re(&request.id);
         let mut evs = vec![request, result];
@@ -2810,6 +2812,7 @@ mod tests {
                 pane: Some("w:1".into()),
                 worktree: Some("/wt/free".into()),
                 error: None,
+                model: None,
             }),
         )
         .re(ask.id.clone());
@@ -3074,6 +3077,7 @@ mod tests {
             pane: Some("w:9".into()),
             worktree: Some("/w/d".into()),
             error: None,
+            model: None,
         });
         let ev = Envelope::new(
             Actor {
@@ -3356,6 +3360,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: Some(format!("worktree.create: {error}")),
+                    model: None,
                 }),
             )
             .re(&ask.id);
@@ -3518,6 +3523,7 @@ mod tests {
                 pane: None,
                 worktree: Some(wt.to_string_lossy().into_owned()),
                 error: None,
+                model: None,
             }),
         )
         .re(&ask.id);
@@ -3601,6 +3607,7 @@ mod tests {
                     pane: Some("w:9".into()),
                     worktree: Some(wt.to_string_lossy().into_owned()),
                     error: None,
+                    model: None,
                 }),
             )
             .re(&ask.id);
@@ -4271,6 +4278,7 @@ mod tests {
                 pane: Some("w:9".into()),
                 worktree: Some(wt.to_string_lossy().into_owned()),
                 error: None,
+                model: None,
             }),
         )
         .re(&req.id);
@@ -4410,6 +4418,7 @@ mod tests {
                 pane: None,
                 worktree: Some(tree),
                 error: None,
+                model: None,
             }),
         )
         .re(&ask.id);
@@ -4593,6 +4602,7 @@ mod tests {
             pane: None,
             worktree: Some(wt.to_string_lossy().into_owned()),
             error: None,
+            model: None,
         });
         let mut answer = Envelope::new(by(), "p", answer).re(&ask.id);
         let long_ago = chrono::Utc::now() - chrono::Duration::hours(30);
@@ -5059,6 +5069,7 @@ mod tests {
                     pane: Some("w:10".into()),
                     worktree: Some(wt.to_string_lossy().into_owned()),
                     error: None,
+                    model: None,
                 }),
             )
             .re(&ask.id);

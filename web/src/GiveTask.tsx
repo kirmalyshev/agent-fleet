@@ -289,8 +289,9 @@ export function SentTasks({given, token, skew, hasHosts, under}: {given: NonNull
     setCleared(was => ({...was, [id]: null}));
     dismissTask(id).catch((error: Error) => setCleared(was => ({...was, [id]: error.message})));
   };
-  // Until the board lists it.
-  const onItsWay = mine?.phase === 'saving' ? 'Sending…' : mine?.phase === 'sent' && !given.sent.some(g => g.press === mine.press) ? 'Sent' : null;
+  // Until the board lists it, which can be before the hub's reply to the press is here.
+  const isListed = given.sent.some(g => g.press === mine?.press);
+  const onItsWay = isListed ? null : mine?.phase === 'saving' ? 'Sending…' : mine?.phase === 'sent' ? 'Sent' : null;
   if (onItsWay === null && !listed.length) return null;
   return (
     <VStack gap={2} width="100%" aria-live="polite">

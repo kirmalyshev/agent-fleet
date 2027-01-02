@@ -54,17 +54,77 @@ pub(crate) fn valid_instance_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Whether the fleet with these folders exists: its config folder holds a `fleet.toml`, or its
+/// data folder a hub file. The data folder alone is no sign: a command with a mistyped name makes
+/// one too.
+pub fn is_known(data: &Path, config: Option<&Path>) -> bool {
+    Paths { dir: data.into() }.hub_file().is_file()
+        || config.is_some_and(|c| c.join("fleet.toml").is_file())
+}
+
 /// The instance a herdr session's panes use when none is named: the one named after the session,
-/// once its data dir under `base` holds a hub URL file. Any other session stays on the default.
-pub fn session_instance(base: &Path, session: &str) -> Option<String> {
+/// where that fleet is known (`is_known`), with a hub yet or not (#3016). Any other session stays
+/// on the default, and so does one the default fleet's own `fleet.toml` names (`default_session`)
+/// while the other fleet has no hub file: its agents are the default fleet's, and a setup of the
+/// other one that was never finished must not stop them. `config` is the folder above the config
+/// folders of all instances.
+pub fn session_instance(
+    base: &Path,
+    config: Option<&Path>,
+    session: &str,
+    default_session: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let of = |above: &Path| instance_dir(above, session);
     (valid_instance_name(session)
         && session != DEFAULT_INSTANCE
-        && Paths {
-            dir: instance_dir(base, session),
-        }
-        .hub_file()
-        .is_file())
+        && is_known(&of(base), config.map(of).as_deref())
+        && (is_known(&of(base), None) || default_session().as_deref() != Some(session)))
     .then(|| session.to_string())
+}
+
+/// The fleets known under these two folders, the default one first.
+pub fn known_instances(base: &Path, config: Option<&Path>) -> Vec<String> {
+    let known = |name: &str| {
+        let of = |above: &Path| instance_dir(above, name);
+        is_known(&of(base), config.map(of).as_deref())
+    };
+    let named: std::collections::BTreeSet<String> = [Some(base), config]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| std::fs::read_dir(dir.join("instances")).ok())
+        .flat_map(|dir| dir.flatten())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| valid_instance_name(name) && name != DEFAULT_INSTANCE && known(name))
+        .collect();
+    known(DEFAULT_INSTANCE)
+        .then(|| DEFAULT_INSTANCE.to_string())
+        .into_iter()
+        .chain(named)
+        .collect()
+}
+
+/// Why a command of the fleet `name` stops where no hub's address is known (#3016). A name that is
+/// no fleet's (`known`: the names that are) is not told that `setup` starts it: that would make a
+/// second fleet of a typo.
+pub fn no_hub(name: &str, known: Result<(), Vec<String>>) -> String {
+    match known {
+        Ok(()) => format!(
+            "no hub of the fleet `{name}` has started yet: `agent-fleet --instance {name} setup` \
+             starts it, or give the address of one on another machine with --hub"
+        ),
+        Err(others) => {
+            let others: Vec<String> = others.iter().map(|n| format!("`{n}`")).collect();
+            let others = match others.is_empty() {
+                true => String::new(),
+                false => format!("; known: {}", others.join(", ")),
+            };
+            format!(
+                "no fleet `{name}` is known on this computer{others}. To make a new one of that \
+                 name: `agent-fleet --instance {name} setup`; if its hub is on another machine, \
+                 give the address with --hub"
+            )
+        }
+    }
 }
 
 /// `base` for the default instance, `base/instances/<name>` for any other: the layout of both
@@ -148,12 +208,14 @@ impl Paths {
         Some(out)
     }
 
-    /// The instances whose data dirs are under `base`.
+    /// The instances whose data dirs are under `base`, but for those with no hub's address.
     pub fn instances_in(base: &Path) -> Vec<(String, String)> {
         let base = base.to_path_buf();
         let mut out = vec![(
             DEFAULT_INSTANCE.to_string(),
-            Self { dir: base.clone() }.hub_url(),
+            Self { dir: base.clone() }
+                .hub_url(DEFAULT_INSTANCE)
+                .unwrap_or_default(),
         )];
         if let Ok(dir) = std::fs::read_dir(base.join("instances")) {
             let mut named: Vec<(String, String)> = dir
@@ -163,7 +225,7 @@ impl Paths {
                     // Not a stray file (`.DS_Store`), a name `--instance` refuses, or a second
                     // `default`: that one is `base` itself.
                     (valid_instance_name(&name) && name != DEFAULT_INSTANCE && e.path().is_dir())
-                        .then(|| (name, Self { dir: e.path() }.hub_url()))
+                        .then(|| Self { dir: e.path() }.hub_url(&name).map(|hub| (name, hub)))?
                 })
                 .collect();
             named.sort();
@@ -173,13 +235,15 @@ impl Paths {
     }
 
     /// The hub this instance uses, one URL or a list (`Client::new`): what `agent-fleet hub` last
-    /// wrote here, or the local default.
-    pub fn hub_url(&self) -> String {
+    /// wrote here. With no such file only the default instance has an address, the local default:
+    /// for another one it would be the default fleet's hub (#3016), also where `AGENT_FLEET_HOME`
+    /// names this directory. So the name is asked for.
+    pub fn hub_url(&self, instance: &str) -> Option<String> {
         std::fs::read_to_string(self.hub_file())
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_HUB.into())
+            .or_else(|| (instance == DEFAULT_INSTANCE).then(|| DEFAULT_HUB.into()))
     }
 
     /// Every pane's mailbox (`mailbox`), under this instance's data dir.
@@ -733,8 +797,26 @@ pub(crate) enum HubSays {
     Error(String),
 }
 
+/// `POST /board/undo` came after the answer that stands, named here, was sent.
+#[derive(Debug)]
+pub struct Late(pub String);
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "too late to undo: the answer \"{}\" was sent", self.0)
+    }
+}
+
+impl std::error::Error for Late {}
+
+/// A reply that lacks what the hub says: a web server at the hub's old address, say. Nothing is
+/// known of the request, so it is no [`Refused`].
+fn unconfirmed(status: StatusCode) -> anyhow::Error {
+    anyhow::anyhow!("{status}, but not from a hub")
+}
+
 /// The hub's words for a press it did not take.
-fn refused(status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
+fn refused(status: StatusCode, body: &Value) -> anyhow::Error {
     let message = body["error"].as_str().unwrap_or("").to_string();
     Refused { status, message }.into()
 }
@@ -1688,7 +1770,11 @@ impl Client {
         if press.avoidable {
             body["avoidable"] = true.into();
         }
-        let body = self.board_post("/board/answer", &body).await?;
+        let (status, body) = self.board_post("/board/answer", &body).await?;
+        // `id` from a hub that holds none, `held` (null for one already sent) from the others.
+        if body.get("held").is_none() && !body["id"].is_string() {
+            return Err(unconfirmed(status));
+        }
         let held = body["held"].as_str();
         let time = |k: &str| {
             body[k]
@@ -1711,24 +1797,29 @@ impl Client {
     pub async fn undo(&self, ask: &str, held: &str) -> Result<()> {
         let body = serde_json::json!({ "ask": ask, "held": held });
         let (status, body) = self.board_reply("/board/undo", &body).await?;
-        // A proxy's 409 says nothing of the answer: only the hub's own null does.
-        let none_stands = status == reqwest::StatusCode::CONFLICT
-            && body.get("answer").is_some_and(Value::is_null);
-        match status.is_success() || none_stands {
-            true => Ok(()),
-            false => Err(refused(status, &body)),
+        match status {
+            _ if status.is_success() && body["undone"] == true => Ok(()),
+            _ if status.is_success() => Err(unconfirmed(status)),
+            // Too late, or none stands: the hub's 409 says which in `answer`. A 409 without
+            // that field is a stranger's, and says neither.
+            StatusCode::CONFLICT => match body.get("answer") {
+                Some(Value::Null) => Ok(()),
+                Some(Value::String(answer)) => Err(Late(answer.clone()).into()),
+                _ => Err(unconfirmed(status)),
+            },
+            _ => Err(refused(status, &body)),
         }
     }
 
-    async fn board_post(&self, path: &str, body: &Value) -> Result<Value> {
+    async fn board_post(&self, path: &str, body: &Value) -> Result<(StatusCode, Value)> {
         let (status, body) = self.board_reply(path, body).await?;
         match status.is_success() {
-            true => Ok(body),
+            true => Ok((status, body)),
             false => Err(refused(status, &body)),
         }
     }
 
-    async fn board_reply(&self, path: &str, body: &Value) -> Result<(reqwest::StatusCode, Value)> {
+    async fn board_reply(&self, path: &str, body: &Value) -> Result<(StatusCode, Value)> {
         let res = self
             .send(|hub| {
                 self.http
@@ -1737,16 +1828,26 @@ impl Client {
                     .json(body)
             })
             .await?;
-        Ok((res.status(), res.json().await.unwrap_or_default()))
+        let status = res.status();
+        let ours = from_hub(&res);
+        if !ours && (status.is_success() || status == StatusCode::CONFLICT) {
+            return Err(unconfirmed(status));
+        }
+        let body = res.json().await.unwrap_or_default();
+        Ok((status, if ours { body } else { Value::Null }))
     }
 
     /// Who the board's "Send it back" names on the card of `ask`. `None`: the board has no such
     /// button there, as on every card of a hub older than the button.
     pub async fn send_back(&self, ask: &str) -> Result<Option<String>> {
         let limit = Duration::from_secs(10);
-        let board: Value = (self.get_within("/board", limit).await?).json().await?;
-        let cards = board["inbox"].as_array().into_iter().flatten();
-        let card = cards.into_iter().find(|c| c["id"] == ask);
+        let res = self.get_within("/board", limit).await?;
+        let (status, ours) = (res.status(), from_hub(&res));
+        let board: Value = res.json().await.unwrap_or_default();
+        let Some(cards) = board["inbox"].as_array().filter(|_| ours) else {
+            return Err(unconfirmed(status));
+        };
+        let card = cards.iter().find(|c| c["id"] == ask);
         Ok(card.and_then(|c| c["send_back"].as_str()).map(String::from))
     }
 
@@ -2113,24 +2214,68 @@ mod tests {
     }
 
     #[test]
-    fn a_session_picks_the_instance_named_after_it_once_that_has_a_hub_file() {
+    fn a_session_picks_the_instance_named_after_it_where_that_fleet_is_known() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
-        assert_eq!(session_instance(base, "web"), None, "no instance dir");
+        let (base, config) = (&dir.path().join("data"), &dir.path().join("config"));
+        let of = |session: &str| session_instance(base, Some(config), session, || None);
+        assert_eq!(of("web"), None, "no instance dir");
+        // As a command with a mistyped name leaves it.
         std::fs::create_dir_all(base.join("instances/web")).unwrap();
-        assert_eq!(
-            session_instance(base, "web"),
-            None,
-            "an instance dir with no hub file"
-        );
+        assert_eq!(of("web"), None, "an instance dir alone");
         std::fs::write(base.join("instances/web/hub"), "http://127.0.0.1:7711\n").unwrap();
-        assert_eq!(session_instance(base, "web").as_deref(), Some("web"));
-        assert_eq!(session_instance(base, "other"), None);
+        assert_eq!(of("web").as_deref(), Some("web"));
+        // #3016: known by its fleet.toml, with no hub yet and no data folder either.
+        std::fs::create_dir_all(config.join("instances/new")).unwrap();
+        assert_eq!(of("new"), None, "a config dir alone");
+        std::fs::write(config.join("instances/new/fleet.toml"), "").unwrap();
+        assert_eq!(of("new").as_deref(), Some("new"));
+        assert_eq!(session_instance(base, None, "new", || None), None);
+        assert_eq!(of("other"), None);
         std::fs::create_dir_all(base.join("instances/default")).unwrap();
         std::fs::write(base.join("instances/default/hub"), "x").unwrap();
-        assert_eq!(session_instance(base, DEFAULT_INSTANCE), None);
-        assert_eq!(session_instance(base, "../instances/web"), None);
-        assert_eq!(session_instance(base, ""), None);
+        assert_eq!(of(DEFAULT_INSTANCE), None);
+        assert_eq!(of("../instances/web"), None);
+        assert_eq!(of(""), None);
+
+        // The default fleet's own session: another fleet takes it only with a hub file.
+        let ours = |session: &str| {
+            session_instance(base, Some(config), session, || Some(session.to_string()))
+        };
+        assert_eq!(ours("new"), None);
+        assert_eq!(ours("web").as_deref(), Some("web"));
+
+        assert_eq!(known_instances(base, Some(config)), ["new", "web"]);
+        std::fs::write(config.join("fleet.toml"), "").unwrap();
+        assert_eq!(
+            known_instances(base, Some(config)),
+            ["default", "new", "web"]
+        );
+    }
+
+    /// #3016: the default address is the default fleet's alone.
+    #[test]
+    fn a_named_fleet_with_no_hub_file_has_no_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let web = base.join("instances/web");
+        std::fs::create_dir_all(&web).unwrap();
+        let of = |dir: &Path, name: &str| Paths { dir: dir.into() }.hub_url(name);
+        assert_eq!(of(base, DEFAULT_INSTANCE).as_deref(), Some(DEFAULT_HUB));
+        // `AGENT_FLEET_HOME` can name any folder: the name decides, not the folder.
+        assert_eq!(of(base, "web"), None);
+        assert_eq!(of(&web, "web"), None);
+        assert_eq!(
+            Paths::instances_in(base),
+            [("default".into(), DEFAULT_HUB.into())]
+        );
+        std::fs::write(web.join("hub"), "\n").unwrap();
+        assert_eq!(of(&web, "web"), None, "an empty file");
+        std::fs::write(web.join("hub"), "http://h:1\n").unwrap();
+        assert_eq!(of(&web, "web").as_deref(), Some("http://h:1"));
+        assert_eq!(
+            Paths::instances_in(base)[1],
+            ("web".into(), "http://h:1".into())
+        );
     }
 
     /// #1664: the state comes gzipped from a hub reached over a network or a tunnel, plain from one

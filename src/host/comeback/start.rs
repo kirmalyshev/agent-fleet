@@ -15,7 +15,7 @@ use super::{LIST, List, load, rank, save};
 use crate::comeback::{Verdict, Way};
 use crate::context_snapshot::SessionSeen;
 use crate::event::{
-    AskRaised, AskWithdrawn, BlockerRaised, Envelope, Known, Level, MsgSent, TaskAssigned,
+    AskRaised, AskWithdrawn, BlockerRaised, Envelope, Known, Level, MsgSent, TaskAssigned, TellKind,
 };
 use crate::heavy::Measure;
 use crate::host::delivery::dead_letter_id;
@@ -118,13 +118,19 @@ impl Host {
     fn heavy_rule(&self) -> crate::heavy::Rule {
         let dir = self.cfg.config_dir.as_deref();
         let set = dir.and_then(|d| crate::fleet_config::heavy_config(d).ok().flatten());
-        set.unwrap_or(crate::heavy::Rule {
+        let mut rule = set.unwrap_or(crate::heavy::Rule {
             update_last: false,
             max_load_per_core: f64::INFINITY,
             min_memory_free: crate::state::Limits::default().min_memory_free,
             // A return never waits for the battery.
             min_battery: 0,
-        })
+        });
+        // 0 lets the queue's jobs run one at a time. The return starts one at a time anyway, and
+        // no load is under 0.
+        if rule.max_load_per_core == 0.0 {
+            rule.max_load_per_core = f64::INFINITY;
+        }
+        rule
     }
 
     /// Why the coordinator `agent` is not to be started beside another: a root coordinator
@@ -501,7 +507,7 @@ impl Host {
 
     /// What those back held goes back to them: each task still left by them, and its blockers
     /// that were not resolved. Then a turn for the one this host started, if it has work to go
-    /// on with and nothing else wakes it.
+    /// on with.
     async fn comeback_give_back(&self) {
         let Some(list) = load::<List>(&self.cfg.data_dir, LIST) else {
             return;
@@ -594,20 +600,13 @@ impl Host {
     }
 
     /// Coming back is no turn. One message, only to an agent with an open task that waits on
-    /// no question or blocker, and none where unread tells are still to ring: they ring it.
+    /// no question or blocker, whatever unread tells it has: one rung before may be due again
+    /// only in an hour, and none says that there was a crash. A kind of its own, as a host's
+    /// `INFO` never rings.
     async fn comeback_turn(&self, list: &List, agent: &str, tasks: &[String]) -> bool {
         let Ok(state) = self.view().map(|v| v.state.clone()) else {
             return false;
         };
-        let to_me = |to: &str| state.recipient(to).is_some_and(|r| r == agent);
-        if state.msgs().values().any(|m| to_me(&m.to))
-            || state
-                .unread()
-                .values()
-                .any(|u| u.rings < u.msg.max_rings() && to_me(&u.msg.to))
-        {
-            return true;
-        }
         let asked = |task: &String| {
             state.asks.values().any(|a| {
                 let open = match a {
@@ -641,7 +640,7 @@ impl Host {
         }
         let body = Known::MsgSent(MsgSent {
             to: agent.to_string(),
-            kind: "INFO".into(),
+            kind: TellKind::Back.wire().into(),
             reference: crate::agent_id::short(agent).into(),
             text: format!(
                 "you were brought back after a crash. Your open task: {}. What you ran in the \
@@ -724,6 +723,7 @@ impl Host {
                 answer: None,
                 reason: "that return after a crash is over".into(),
                 standing: None,
+                quoted: None,
             });
             self.publish(self.presence(body).re(id)).await;
         }

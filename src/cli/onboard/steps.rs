@@ -154,14 +154,14 @@ pub(super) async fn until<T>(
     }
 }
 
-/// The hub's address: a working one is kept; else `--port`, the hub file, the default port.
-fn hub_url(ctx: &Ctx, port: Option<u16>) -> String {
+/// The hub's address: a working one is kept; else `--port`, the hub file, the default port, where
+/// a fleet with no hub yet gets one.
+pub(super) fn hub_url(ctx: &Ctx, port: Option<u16>) -> String {
     let of = |p| format!("http://127.0.0.1:{p}");
     match (&ctx.cli.hub, port) {
         (Some(url), _) => url.clone(),
         (None, Some(p)) => of(p),
-        (None, None) if ctx.paths.hub_file().is_file() => ctx.paths.hub_url(),
-        (None, None) => of(HUB_PORT),
+        (None, None) => (ctx.paths.hub_url(&ctx.cli.instance)).unwrap_or_else(|| of(HUB_PORT)),
     }
 }
 
@@ -169,9 +169,7 @@ async fn hub_says(ctx: &Ctx) -> HubSays {
     match ctx.client() {
         Ok(c) => c.hub_says(patience(ASK_LIMIT)).await,
         // No token here: this instance's hub never ran.
-        Err(_) if super::listens(&ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url())) => {
-            HubSays::Foreign
-        }
+        Err(_) if super::listens(&hub_url(ctx, None)) => HubSays::Foreign,
         Err(_) => HubSays::Down,
     }
 }
@@ -277,7 +275,7 @@ impl SaidDown {
 
 /// Whether something listens at an address of the hub: one under load is slow, never gone from it.
 fn hub_listens(ctx: &Ctx) -> bool {
-    let hubs = ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url());
+    let hubs = hub_url(ctx, None);
     hubs.split(',').any(|hub| super::listens(hub.trim()))
 }
 
@@ -3995,6 +3993,7 @@ mod tests {
             worktree: None,
             error: None,
             branch: None,
+            model: None,
         });
         let mut answer = event("host:h", ago(10), answer).re(&theirs.id);
         answer.actor.kind = ActorKind::Host;
