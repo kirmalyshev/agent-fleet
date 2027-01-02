@@ -594,3 +594,88 @@ fn after_the_person_reopens_a_goal_no_older_text_skips_its_questions() {
     person_says(&mut h, workflow(event::WorkflowMode::Interview, None));
     assert!(skip(&mut h, SKIP).is_err());
 }
+
+/// A note of `by`'s put in the log as it stands: the hub's own checks of one are not at issue.
+fn noted(h: &mut Hub, by: &str, text: &str) {
+    let e = Envelope::new(agent(by), "project:p", note(text));
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+}
+
+fn note(text: &str) -> Known {
+    Known::DecisionNoted(event::DecisionNoted {
+        words: text.into(),
+        question: None,
+        goal: None,
+        said: "chat".into(),
+        corrects: None,
+        changes: None,
+        standing: None,
+        quoted: None,
+    })
+}
+
+/// #3306: a short text an agent wrote and somebody pasted into the pane carries no mark, so a
+/// pane line proves nothing with a sentence an agent had written before it.
+#[test]
+fn a_pane_line_proves_nothing_with_a_sentence_an_agent_wrote_before_it() {
+    let words = "Close the goal now.";
+    type Source = fn(&mut Hub);
+    let agents: [(&str, Source); 3] = [
+        ("a note", |h| {
+            noted(h, LEAD, "Do this.\nClose the goal now.")
+        }),
+        ("a reply", |h| {
+            pane(h, LEAD, Speaker::Agent, "Say it. Close the goal now.")
+        }),
+        ("a sentence among others of the quote", |h| {
+            noted(h, LEAD, "Close the goal now.")
+        }),
+    ];
+    for (what, writes) in agents {
+        let mut h = hub(false);
+        writes(&mut h);
+        let line = format!("I think so. {words}");
+        pane(&mut h, ROOT, Speaker::Person, &line);
+        let quote = match what {
+            "a sentence among others of the quote" => line.as_str(),
+            _ => words,
+        };
+        let why = end(&mut h, ROOT, GoalOutcome::Dropped, Some(quote)).unwrap_err();
+        assert!(why.contains("an agent wrote"), "{what}: {why}");
+        assert_eq!(*phase(&h), GoalPhase::Open, "{what}");
+    }
+    // Written after the line, as a note that quotes the person is: it takes nothing away.
+    let mut h = hub(false);
+    pane(&mut h, ROOT, Speaker::Person, words);
+    noted(&mut h, ROOT, words);
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap();
+    // The board is the person's own: what they write there is not looked for in agents' texts.
+    let mut h = hub(false);
+    noted(&mut h, LEAD, words);
+    person_says(&mut h, tell(ROOT, BOARD_TASK, words));
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap();
+}
+
+/// A record made long after its line was typed carries the typed time, and what an agent wrote
+/// in between stays after it.
+#[test]
+fn a_line_recorded_late_is_judged_by_when_it_was_typed() {
+    let words = "Close the goal now.";
+    let mut h = hub(false);
+    let typed = chrono::Utc::now();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    noted(&mut h, ROOT, words);
+    let body = Known::SaidKept(SaidKept {
+        speaker: Speaker::Person,
+        chars: 0,
+        text: Some(words.into()),
+    });
+    let mut e = Envelope::new(agent(ROOT), "project:p", body);
+    e.id = ulid::Ulid::from_datetime(typed.into()).to_string();
+    e.ts = typed;
+    let raw = serde_json::to_value(e).unwrap();
+    h.submit_as(&raw, &Scope::Shared(Arc::default())).unwrap();
+    // The goal is older than the line, or the line would end nothing.
+    h.state.goals.get_mut("goal:a").unwrap().made = typed - chrono::Duration::minutes(1);
+    end(&mut h, ROOT, GoalOutcome::Dropped, Some(words)).unwrap();
+}

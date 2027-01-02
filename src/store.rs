@@ -611,6 +611,80 @@ impl Store {
         Ok(out)
     }
 
+    /// The first `seq` of what arrived at `ms` or later, found by halving: arrivals are in the
+    /// order of `seq`, ids are not, as a line may be recorded long after it was typed.
+    fn seq_at(&self, ms: i64) -> Result<i64> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at FROM events WHERE seq >= ?1 AND at IS NOT NULL ORDER BY seq LIMIT 1",
+        )?;
+        let last: Option<i64> =
+            (self.conn).query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+        let (mut low, mut high) = (0, last.unwrap_or(0) + 1);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let found: Option<(i64, i64)> = stmt
+                .query_row([mid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            match found {
+                Some((seq, at)) if at < ms => low = seq + 1,
+                _ => high = mid,
+            }
+        }
+        Ok(low)
+    }
+
+    /// What an agent or the fleet wrote that holds all of `words`, made since `since` and before
+    /// the record `before`: events of no person, each as its JSON, and the kept replies, each
+    /// with its text. Types in `skipped` are not read. `words` stand in JSON as they are.
+    pub fn agents_records(
+        &self,
+        words: [&str; 3],
+        since: DateTime<Utc>,
+        before: &str,
+        skipped: &[&str],
+    ) -> Result<Vec<(String, Option<String>)>> {
+        // Less an hour, for the clocks of two computers.
+        let ms = since.timestamp_millis().max(0);
+        let floor = self.seq_at(ms - 3_600_000)?;
+        let from = ulid::Ulid::from_parts(ms as u64, 0).to_string();
+        let [a, b, c] = words;
+        let mut out = Vec::new();
+        // The types are walked in their index, so a new one is searched without being named.
+        let mut stmt = self.conn.prepare_cached(
+            "WITH RECURSIVE t(x) AS (SELECT min(type) FROM events UNION ALL
+                 SELECT (SELECT min(type) FROM events WHERE type > t.x) FROM t
+                 WHERE x IS NOT NULL)
+             SELECT e.json FROM events e INDEXED BY events_type
+             WHERE e.type IN (SELECT x FROM t WHERE x IS NOT NULL
+                     AND x NOT IN (SELECT value FROM json_each(?7)))
+             AND e.seq >= ?1 AND e.id >= ?2 AND e.id < ?3
+             AND json_extract(e.json, '$.actor.kind') != 'human'
+             AND instr(e.json, ?4) AND instr(e.json, ?5) AND instr(e.json, ?6)",
+        )?;
+        let skipped = serde_json::to_string(skipped)?;
+        let rows = stmt.query_map(params![floor, from, before, a, b, c, skipped], |r| {
+            r.get::<_, String>(0)
+        })?;
+        for json in rows {
+            out.push((json?, None));
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.json, s.text FROM events e INDEXED BY events_type
+             JOIN said s ON s.id = e.id
+             WHERE e.type = 'said.kept' AND e.seq >= ?1 AND e.id >= ?2 AND e.id < ?3
+             AND json_extract(e.json, '$.data.speaker') = 'agent'
+             AND instr(s.text, ?4) AND instr(s.text, ?5) AND instr(s.text, ?6)",
+        )?;
+        let rows = stmt.query_map(params![floor, from, before, a, b, c], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (json, text) = row?;
+            out.push((json, Some(text)));
+        }
+        Ok(out)
+    }
+
     /// Deletes the texts of what `which` picks, and overwrites them in the file; the events
     /// stay. Returns their ids. The pages from before are still in the write-ahead file until
     /// [`Store::clear_wal`] says so, and a copy of the log made before keeps them.
@@ -1067,6 +1141,23 @@ mod tests {
 
     /// #1722: the read by types finds its events through the index, keeps log order and the
     /// cursor, and reads a file that has no index.
+    /// #3306: where the search for what arrived since a time begins.
+    #[test]
+    fn the_first_seq_of_an_arrival_is_found_by_halving() {
+        let s = Store::memory().unwrap();
+        assert_eq!(s.seq_at(0).unwrap(), 0);
+        for i in 1..=9 {
+            s.append(&ev(i)).unwrap();
+            let at = "UPDATE events SET at = ?1 WHERE seq = ?2";
+            s.conn.execute(at, params![i * 100, i]).unwrap();
+        }
+        for (ms, first) in [(0, 1), (100, 1), (101, 2), (500, 5), (900, 9)] {
+            let got = s.seq_at(ms).unwrap();
+            assert!(got <= first && got > first - 2, "{ms}: {got}");
+        }
+        assert_eq!(s.seq_at(901).unwrap(), 10);
+    }
+
     #[test]
     fn of_types_reads_those_types_after_a_position_in_log_order() {
         let dir = tempfile::tempdir().unwrap();

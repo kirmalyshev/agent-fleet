@@ -18,6 +18,25 @@ const TELLS: [&str; 2] = ["[fleet ", "[agent-fleet "];
 /// Stands where a paste or a tell was cut out: no quote runs across it.
 const CUT: &str = "\n\u{1}\n";
 
+/// How far back what an agent wrote is looked at: a quoted line may be [`DAYS`] old, and the
+/// text it was copied from is older than the line.
+const AGENTS_DAYS: i64 = 14;
+/// What is not looked at: what hosts report over and over, none of it a text to copy.
+const NOT_TEXT: [&str; 12] = [
+    "agent.seen",
+    "agent.state",
+    "host.health",
+    "agent.usage",
+    "agent.signal",
+    "agent.quota",
+    "msg.delivered",
+    "msg.read",
+    "worktree.state",
+    "worktree.procs",
+    "tokens.used",
+    "said.kept", // The replies are read with their texts.
+];
+
 /// Line breaks and runs of spaces are not words.
 fn spaced(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -70,6 +89,36 @@ fn whole_in(said: &str, words: &str) -> bool {
                 s == w || i == last && bare(s) == *w
             })
     })
+}
+
+/// The sentences and lines of `words`, each as a quote of its own. Those of under [`FEW`]
+/// words stand in too much to tell anything by; `words` themselves are the first.
+fn sentences(words: &str) -> Vec<String> {
+    let mut out = vec![words.to_string()];
+    for line in words.lines() {
+        let mut of: Vec<&str> = Vec::new();
+        let all: Vec<&str> = line.split_whitespace().collect();
+        for (i, word) in all.iter().enumerate() {
+            of.push(word);
+            if ends(word) || i + 1 == all.len() {
+                if of.len() >= FEW && of.len() < words.split_whitespace().count() {
+                    out.push(of.join(" "));
+                }
+                of.clear();
+            }
+        }
+    }
+    out
+}
+
+/// Whether a text anywhere in `value` has `words` as whole sentences or lines.
+fn wrote(value: &serde_json::Value, words: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => whole_in(text, words),
+        serde_json::Value::Array(all) => all.iter().any(|v| wrote(v, words)),
+        serde_json::Value::Object(all) => all.values().any(|v| wrote(v, words)),
+        _ => false,
+    }
 }
 
 /// What of a line of a pane is the person's own: not a text they pasted, which may be an
@@ -343,34 +392,80 @@ impl Hub {
             .store
             .persons_records(by, since, LOOKED)
             .map_err(|err| Reject::Internal(format!("{err:#}")))?;
-        let mut records = records.iter().filter(|(r, _)| r.ts > since);
-        if count < FEW {
-            let all = records.any(|(r, text)| {
-                theirs(r, text.as_deref()).is_some_and(|said| is_all_of(&said, words))
-            });
-            return match all {
-                true => Ok(()),
-                false => Err(Reject::Conflict(format!(
+        let short = count < FEW;
+        // The records that say it, the newest first.
+        let mut found = (records.iter()).filter(|(r, text)| {
+            r.ts > since
+                && theirs(r, text.as_deref()).is_some_and(|said| match short {
+                    true => is_all_of(&said, words),
+                    false => whole_in(&said, words),
+                })
+        });
+        let Some(newest) = found.next() else {
+            return Err(Reject::Conflict(match short {
+                true => format!(
                     "under {FEW} words prove too little inside a longer text, so {goal} stays as \
                      it is: so short a quote counts only as the whole of what they wrote at once \
-                     (a line typed in your pane, a text from the board, an answer on a card) since \
-                     {after}, in the last {DAYS} days. A question mark is part \
-                     of it."
-                ))),
-            };
+                     (a line typed in your pane, a text from the board, an answer on a card) \
+                     since {after}, in the last {DAYS} days. A question mark is part of it."
+                ),
+                false => format!(
+                    "no whole sentence or line the person wrote says these words since {after}, \
+                     in the last {DAYS} days, so it stays as it is. Looked in: the lines they \
+                     typed in your pane (not what they pasted), their texts from the board and \
+                     their answers on cards. Quote whole sentences or lines, as written; a \
+                     question keeps its mark."
+                ),
+            }));
+        };
+        // The board and a card are theirs. A pane also takes what somebody pasted, so of its
+        // lines the oldest is asked about: what was written before it was before the others too.
+        let pane = |r: &event::Event| matches!(&r.body, event::Body::Known(Known::SaidKept(_)));
+        let mut oldest = &newest.0;
+        for (r, _) in std::iter::once(newest).chain(found) {
+            if !pane(r) {
+                return Ok(());
+            }
+            oldest = r;
         }
-        let found = records
-            .any(|(r, text)| theirs(r, text.as_deref()).is_some_and(|said| whole_in(&said, words)));
-        match found {
-            true => Ok(()),
-            false => Err(Reject::Conflict(format!(
-                "no whole sentence or line the person wrote says these words since {after}, \
-                 in the last {DAYS} days, so it stays as it is. Looked in: the \
-                 lines they typed in your pane (not what they pasted), their texts from the board \
-                 and their answers on cards. Quote whole sentences or lines, as written; a \
-                 question keeps its mark."
-            ))),
+        let since = chrono::Utc::now() - chrono::Duration::days(AGENTS_DAYS);
+        for sentence in sentences(words) {
+            if self.agent_wrote(&sentence, since, &oldest.id)? {
+                return Err(Reject::Conflict(format!(
+                    "an agent wrote \"{sentence}\" before the line in your pane that says it, and \
+                     a short text somebody pasted there looks like one they typed, so {goal} stays \
+                     as it is: ask with a card, or they press on the board"
+                )));
+            }
         }
+        Ok(())
+    }
+
+    /// Whether what an agent or the fleet wrote since `since`, before the record `before`, has
+    /// `words` as whole sentences or lines.
+    fn agent_wrote(
+        &self,
+        words: &str,
+        since: chrono::DateTime<chrono::Utc>,
+        before: &str,
+    ) -> Result<bool, Reject> {
+        // The longest words narrow the read. One that JSON writes otherwise is left out.
+        let mut longest: Vec<&str> = (words.split_whitespace())
+            .map(bare)
+            .filter(|w| !w.contains(['"', '\\']) && !w.chars().any(char::is_control))
+            .collect();
+        longest.sort_by_key(|w| std::cmp::Reverse(w.len()));
+        let needle = |i: usize| longest.get(i).copied().unwrap_or("");
+        let needles = [needle(0), needle(1), needle(2)];
+        let found = self
+            .store
+            .agents_records(needles, since, before, &NOT_TEXT)
+            .map_err(|err| Reject::Internal(format!("{err:#}")))?;
+        Ok(found.iter().any(|(json, text)| match text {
+            Some(text) => whole_in(text, words),
+            None => serde_json::from_str::<serde_json::Value>(json)
+                .is_ok_and(|e| wrote(&e["data"], words)),
+        }))
     }
 }
 
