@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {cardsFrom, daysSaid, fromOf, hasDays, overviewOf, type Did, type Period} from '../src/overview.ts';
+import {cardsFrom, daysSaid, fromOf, hasDays, overviewOf, spanSaid, type Did, type Period} from '../src/overview.ts';
 import {didOf, diskOf, fieldOf, MONTH} from './fieldFixture.ts';
 
 const nothing: Period = {days: 7, tasks: 0, without_card: 0, settled: {all: 0, apart: 0}, sent_back: {all: 0, apart: 0}, hung: {all: 0, apart: 0}, handed: 0, closed: 0, folders: 0, goals_reached: 0};
@@ -41,6 +41,17 @@ test('the days counted are said, over the end of a month too', () => {
   assert.equal(daysSaid('2026-12-24', '2026-12-30'), '24 to 30 December');
   assert.equal(daysSaid('2026-12-28', '2027-01-03'), '28 December to 3 January');
   assert.equal(daysSaid('2026-12-30', '2026-12-30'), '30 December');
+});
+
+test('the header of a span names no day before the log began', () => {
+  const field = {...fieldOf(), from: '2026-12-27', to: '2027-01-02'};
+  const since = (log?: string): Did => ({kinds: {goals_open: 0, since: {log}, periods: []}});
+  assert.equal(spanSaid(since('2027-01-01'), field), '1 to 2 January');
+  assert.equal(spanSaid(since('2027-01-02'), field), '2 January');
+  assert.equal(spanSaid(since('2026-11-30'), field), '27 December to 2 January');
+  assert.equal(spanSaid(since(), field), '27 December to 2 January');
+  assert.equal(spanSaid({}, field), '27 December to 2 January');
+  assert.equal(spanSaid(null, field), '27 December to 2 January');
 });
 
 test('a hub from before gives no overview', () => {

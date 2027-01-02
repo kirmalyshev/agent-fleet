@@ -174,6 +174,8 @@ export function FieldCard({field, disk, isPart, most, view, setView}: {field: Fi
   const [picked, pick] = useState<Mark | null>(null);
   const {tip, setTip, point} = useTip();
   const narrow = useMediaQuery('(max-width: 640px)');
+  // Narrower sides in both switches of this card on a narrow page: at 320 px every word stands whole.
+  const sides = narrow ? {paddingInline: 'var(--spacing-1)'} : undefined;
 
   const all = itemsOf(field, disk);
   // A disk cleanup has a repository and no team. A hub with no `/disk` gets no such view.
@@ -210,12 +212,12 @@ export function FieldCard({field, disk, isPart, most, view, setView}: {field: Fi
           </HStack>
           <HStack gap={2} wrap="wrap">
             <SegmentedControl label="What is counted" layout={narrow ? 'fill' : 'hug'} size={narrow ? 'sm' : 'md'} value={view} onChange={value => { setView(value as View); }}>
-              {views.map(v => <SegmentedControlItem key={v.view} value={v.view} label={(narrow && v.short) || v.label} />)}
+              {views.map(v => <SegmentedControlItem key={v.view} value={v.view} label={(narrow && v.short) || v.label} style={sides} />)}
             </SegmentedControl>
             {view !== 'disk' && (
               <SegmentedControl label="Split by" value={split} onChange={value => { setSplit(value as By); reset(); }}>
-                <SegmentedControlItem value="team" label="By team" />
-                <SegmentedControlItem value="project" label="By project" />
+                <SegmentedControlItem value="team" label="By team" style={sides} />
+                <SegmentedControlItem value="project" label="By project" style={sides} />
               </SegmentedControl>
             )}
           </HStack>

@@ -28,6 +28,17 @@ for (const width of [390, 1440]) {
     }));
 }
 
+test('Stats: at 320 px every word of the card’s two switches stands whole', () =>
+  hub.open('#tab=stats&token=good', {viewport: {width: 320, height: 568}, hasTouch: true, isMobile: true}, async tab => {
+    await tab.locator('[data-square]').first().waitFor();
+    await tab.evaluate(() => document.fonts.ready);
+    for (const name of [/^Work/, 'Asked', 'Tokens', 'Disk', 'By team', 'By project']) {
+      // A cut word is an ellipsis: some part of the button is wider inside than it shows.
+      const cut = await tab.getByRole('radio', {name}).evaluate(node => [node, ...node.querySelectorAll('*')].some(part => part.clientWidth > 0 && part.scrollWidth > part.clientWidth));
+      assert.equal(cut, false, String(name));
+    }
+  }));
+
 test('Stats: the squares are one tab stop, the arrows go between them, and none is kept', () =>
   hub.open('#tab=stats&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
     const squares = tab.locator('[data-square]');
