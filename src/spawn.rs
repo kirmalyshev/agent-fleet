@@ -1522,10 +1522,10 @@ fn session_watch(
 fn brief_file(agent: &str, brief: &str) -> Result<PathBuf> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    let dir = crate::tmpdir::dir(agent)
-        .with_context(|| format!("no scratch folder for {agent}'s brief"))?
-        .join(crate::lean::BRIEF_DIR);
-    let file = dir.join("brief.md");
+    let scratch = crate::tmpdir::dir(agent)
+        .with_context(|| format!("no scratch folder for {agent}'s brief"))?;
+    let file = crate::lean::reminder::brief_path(&scratch);
+    let dir = scratch.join(crate::lean::BRIEF_DIR);
     let write = || -> std::io::Result<()> {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -2356,7 +2356,7 @@ async fn turn_left_proof(host: &Host, r: &SpawnRequested, since: DateTime<Utc>) 
     } else {
         crate::tmpdir::home()
     };
-    let file = scratch.join(crate::lean::BRIEF_DIR).join("brief.md");
+    let file = crate::lean::reminder::brief_path(&scratch);
     home.and_then(|home| session_watch(&prof, |_| None, &home, &tree, &file))
         .is_some_and(|w| w.shows(since))
 }

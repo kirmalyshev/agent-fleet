@@ -2,6 +2,7 @@
 //! it with in place of the operator's own, and which folders claude trusts.
 
 pub(crate) mod guard;
+pub(crate) mod reminder;
 
 use crate::program::claude_renderer;
 use std::collections::{BTreeMap, BTreeSet};
@@ -208,7 +209,9 @@ pub(crate) fn refresh_settings(file: &Path) -> Result<()> {
     let text = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
     let mut v: Value =
         serde_json::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
-    guard::renew(&mut v, &guard::program()?);
+    let program = guard::program()?;
+    guard::renew(&mut v, &program);
+    reminder::renew(&mut v, &program);
     let line = v["claudeMdExcludes"][1]
         .as_str()
         .and_then(|p| Path::new(p).parent())
@@ -745,6 +748,9 @@ fn browser_off_args_for(
             if !herdr.is_empty() {
                 settings["hooks"]["SessionStart"] = herdr.into();
             }
+            // Says nothing where the agent has no brief file, as the root's has none.
+            let brief = reminder::brief_path(scratch);
+            reminder::add(&mut settings, &guard::program()?, &brief);
             let folders = [
                 (!wt.is_empty()).then(|| Path::new(wt)),
                 keep.checkout,
@@ -1027,15 +1033,29 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let theirs = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
         browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
-        let got: Value = serde_json::from_str(
-            &std::fs::read_to_string(scratch.join("fleet-settings.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            got["hooks"]["SessionStart"],
-            json!([{ "matcher": "*", "hooks": [herdr] }])
+        let file = scratch.join("fleet-settings.json");
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+        let got = read();
+        let start = got["hooks"]["SessionStart"].clone();
+        assert_eq!(start.as_array().unwrap().len(), 2);
+        assert_eq!(start[0], json!({ "matcher": "*", "hooks": [herdr] }));
+        // The fleet's own, for the brief's file in this scratch.
+        assert_eq!(start[1]["matcher"], "compact");
+        let line = start[1]["hooks"][0]["command"].as_str().unwrap();
+        let brief = reminder::brief_path(&scratch);
+        assert!(
+            line.contains(&format!("hook brief {}", brief.display())),
+            "{line}"
         );
+        // The person's own settings are only read.
+        let after = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
+        assert_eq!(after, theirs);
+        // A restart, or a return after a crash, reads the same file and names the same brief.
+        refresh_settings(&file).unwrap();
+        assert_eq!(read()["hooks"]["SessionStart"], start);
         assert!(!got.to_string().contains("mine"));
         assert!(got["hooks"]["Stop"].to_string().contains("hook signal"));
     }
