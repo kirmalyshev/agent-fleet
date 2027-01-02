@@ -344,7 +344,7 @@ impl Host {
         if too_soon(START_GAP) {
             return;
         }
-        let brake = self.comeback_brake(&state, &list).await;
+        let brake = self.comeback_brake(&state, &list, now).await;
         if brake != list.braked {
             if let (Some(why), None) = (&brake, &list.braked) {
                 eprintln!("agent-fleet host: the return goes on slowly: {why}");
@@ -363,11 +363,19 @@ impl Host {
         }
     }
 
-    /// Why the next start is not to come quickly: one of the last two came to nothing, or one
-    /// this return started stands stopped on its account or a limit. What is broken for one, a
+    /// Why the next start is not to come quickly: one of the last two, or of those in `FRESH_FOR`,
+    /// came to nothing, or one this return started stands stopped on its account or a limit. What is broken for one, a
     /// sign-in say, is broken for all, and each gets only one start.
-    async fn comeback_brake(&self, state: &State, list: &List) -> Option<String> {
-        for s in list.starts.iter().rev().take(2) {
+    async fn comeback_brake(
+        &self,
+        state: &State,
+        list: &List,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        let last = list.starts.iter().rev().enumerate();
+        // A program may end only some time after it came up, with others started since.
+        let looked_at = last.filter(|(i, s)| *i < 2 || now - s.at < FRESH_FOR);
+        for (_, s) in looked_at {
             let Some(e) = list.agents.get(&s.agent).filter(|e| e.typed) else {
                 continue;
             };

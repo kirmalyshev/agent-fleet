@@ -2143,6 +2143,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_program_that_ends_a_while_after_its_start_still_slows_the_return() {
+        for (began, started) in [(40, 0), (70, 1)] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            let now = chrono::Utc::now();
+            after_starts(&f, now, 4, &[began], Some(json!({ "name": "back" })));
+            // Three begun since, of which nothing bad is known.
+            let mut list = on_list(&f);
+            for s in [30, 20, 10] {
+                let at = now - chrono::Duration::seconds(s);
+                let later = json!({ "agent": format!("agent:h/s/{s}"), "at": at });
+                list["starts"].as_array_mut().unwrap().push(later);
+            }
+            let file = f.host.cfg.data_dir.join("return.json");
+            std::fs::write(file, list.to_string()).unwrap();
+            f.host.comeback_step(roomy, now).await;
+            let list = on_list(&f);
+            let made = f.fake.lock().unwrap().starts.len();
+            assert_eq!(made, started, "begun {began} s before: {list}");
+            assert_eq!(list["braked"].is_string(), started == 0, "{list}");
+        }
+    }
+
+    #[tokio::test]
     async fn one_started_and_stopped_on_its_account_slows_the_return() {
         use crate::event::{AgentStuck, StuckCause};
         let hour = chrono::Duration::hours(1);

@@ -3772,8 +3772,8 @@ With `[comeback] start = true` in the machine's fleet.toml (off without it) the 
 them, after the list is logged: one per look, in the list's order, and the next one only while the
 machine has room (the `[heavy]` rule; what it waits for is in the host log and `doctor`). A look comes
 every 10 s, and the next start 3 s after the last one ended at the earliest. It waits 60 s with less than half of the
-memory available, and 20 s while one of the last two starts came to nothing or an agent this return
-started stands stopped on its account or a limit; the log says once why. Each start of the last minute
+memory available, and 20 s while one of the last two starts, or any of the last minute, came to nothing or an agent this return
+started stands stopped on its account or a limit; the log says why each time that begins. Each start of the last minute
 counts as a load of 1 and 1 GiB, as the machine does not show it yet. `return.json` keeps the starts (`starts`) and
 the reason for going slowly (`braked`), so a host that restarts goes on with both. A `[heavy]` section without a load ceiling
 (`max_load_per_core` 0, the default) sets the return none. Before a start, and again right before each time its line is typed,
