@@ -611,6 +611,11 @@ pub(crate) fn chat_skill(instance: &str, remove: bool) -> Result<()> {
          takes one short turn about every two hours without news."
     );
     println!(
+        "In T3 Code, choose the access mode and the model of a chat before your first message: a \
+         new chat may start with Full access, where it runs anything without asking. To be asked \
+         first, pick Supervised; what your own settings allow still runs without asking."
+    );
+    println!(
         "{}",
         named("Take it away: `agent-fleet setup --chat-skill --remove`")
     );
