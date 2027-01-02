@@ -713,6 +713,8 @@ impl Hub {
             });
         }
         let mut e = event::parse_strict(raw)?;
+        // Before every other rule: what has no check yet gets into the log by no path of theirs.
+        self.refuses_unchecked(&e)?;
         // An old id a rename replaced, that nothing holds again, is written as the current one:
         // a tell queued before the rename, a task write, a host that has not folded it (#711).
         self.state.canonical(&mut e);
@@ -749,7 +751,6 @@ impl Hub {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
-        self.refuses_unchecked(&e)?;
         self.refuses_close(&e)?;
         self.refuses_answer(&e)?;
         self.refuses_skip(&e)?;
