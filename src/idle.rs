@@ -2332,6 +2332,39 @@ mod tests {
         assert!(!retires_reviewed(&fresh, &reviewer, now), "merged, fresh");
     }
 
+    /// #2822: the retire asked for it is judged by the same rule right before it runs.
+    #[test]
+    fn the_retire_of_a_finished_reviewer_runs_past_an_old_unread_tell_alone() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        s.agents.get_mut(&reviewer).unwrap().since = Utc::now() - Duration::hours(3);
+        for (mins, runs) in [(61, true), (30, false)] {
+            let mut s = s.clone();
+            let tell = Known::MsgSent(crate::event::MsgSent {
+                to: reviewer.clone(),
+                kind: "INFO".into(),
+                reference: "o/r#7".into(),
+                text: "thanks".into(),
+                closes: Vec::new(),
+                group: None,
+                answer_by: None,
+            });
+            let mut tell = ev("agent:h/s/lead", tell);
+            tell.ts = Utc::now() - Duration::minutes(mins);
+            fold(&mut s, tell);
+            let ask = Known::RetireRequested(crate::event::RetireRequested {
+                agent: reviewer.clone(),
+                host: "h".into(),
+                decide: None,
+                rule: Some(crate::state::RECORDED_RETIRE_RULE.into()),
+                replace_lead: None,
+            });
+            fold(&mut s, ev("host:h", ask));
+            let ask = s.retires_of(&reviewer).next().unwrap();
+            let why = crate::retire::stale(&s, ask);
+            assert_eq!(why.is_none(), runs, "{mins}: {why:?}");
+        }
+    }
+
     /// #2822: an open task, or a tell it read and did not answer, keeps it as before.
     #[test]
     fn an_open_task_or_a_read_tell_keeps_a_finished_reviewer() {
