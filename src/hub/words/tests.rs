@@ -923,6 +923,7 @@ fn a_field_with_no_check_yet_is_taken_from_no_writer() {
             serde_json::from_value(serde_json::json!({"type": kind, "data": data})).unwrap();
         let mut e = Envelope::new(agent(ROOT), "project:p", body);
         e.re = Some(e.id.clone());
+        e.task = (kind == "ask.raised").then(|| "task:p/1".to_string());
         h.state.apply(&e.clone().into_event());
         assert!(h.refuses_unchecked(&e).is_err(), "{kind}");
         // The person's alone so far: no agent writes these at all.
