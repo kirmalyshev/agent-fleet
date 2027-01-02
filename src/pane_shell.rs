@@ -460,7 +460,11 @@ mod interrupt_tests {
             }
         };
         assert!(bare(true).await, "the shell at its prompt");
-        run("/bin/sh -c 'echo $((1+60000)); sleep 600; true'");
+        // `cat` says it and stays: a word of the script's own comes before its program is in front,
+        // and a ctrl-c between the two can be lost.
+        let word = dir.path().join("word");
+        std::fs::write(&word, "60001\n").unwrap();
+        run(&format!("/bin/sh -c 'cat {} -; true'", word.display()));
         assert!(Shell::says(&said, "60001", Duration::from_secs(60)).await);
         assert!(bare(false).await, "a script that stays");
         shell.lock().unwrap().pty.type_in("\u{3}");
