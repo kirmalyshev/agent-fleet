@@ -691,6 +691,11 @@ impl Host {
                 Some(lead.or(first_root.cloned()).into_iter().collect())
             }
         };
+        // While the card that none is up still stands, a coordinator's line waits, and only that.
+        let here = format!("@{}", self.cfg.host);
+        let none_up = (state.asks.values())
+            .filter_map(|a| a.open()?.cause.as_deref())
+            .any(|c| crate::host::vacancy::is_ours(c) && c.ends_with(&here));
         let now = Utc::now();
         let mut for_card = Vec::new();
         // While one that may need it is on its way, the card stays.
@@ -712,7 +717,7 @@ impl Host {
                 },
                 _ => continue,
             };
-            if nobody {
+            if nobody && !(none_up && root(agent)) {
                 for_card.push(format!("{agent}: {why}"));
             }
             cannot.insert(
@@ -768,14 +773,9 @@ impl Host {
             .map(agent)
             .collect();
         let all_named = lines.iter().all(|l| named.contains(&agent(l)));
-        // One raised that the log does not show yet is not raised again, and the card that no
-        // coordinator is up goes first.
+        // One raised that the log does not show yet is not raised again.
         let unseen = said && cards.is_empty();
-        let other = state.asks.values().filter_map(AskState::open);
-        let other = other
-            .filter_map(|a| a.cause.as_deref())
-            .any(crate::host::vacancy::is_ours);
-        if all_named || unseen || other {
+        if all_named || unseen {
             return;
         }
         self.comeback_withdraw(state, None).await;

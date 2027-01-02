@@ -3781,8 +3781,8 @@ that rings at once, unlike its `INFO`, and only once (#2548). Of each agent not 
 and once: its lead, else the coordinator, in one message a pass; one that is itself held or given up does not count as up.
 Where nobody is, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and makes it anew when
 one more agent belongs on it. A coordinator that is not back while its program is there, at a dialog say, goes on that card
-whoever is up, and no lead is told; one that is gone has the card `comeback:coordinator@<host>`, and the two never stand
-together. The card is withdrawn once no open entry of the list needs it, the switch is off, or another crash has made another list.
+whoever is up, and no lead is told; one that is gone has the card `comeback:coordinator@<host>`, and no coordinator
+is on both: while that card stands only the coordinator's line waits, the other agents' do not. The card is withdrawn once no open entry of the list needs it, the switch is off, or another crash has made another list.
 
 An agent whose name the multiplexer would not start a program under (herdr: the pane id that names a
 pane it has no name for, #2512) is not started. It is held, with the commands that resume it by hand,

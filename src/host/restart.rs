@@ -2424,24 +2424,22 @@ mod tests {
         }
     }
 
-    /// Exactly one that is up hears of one that is stuck, or the one card of the crash names it.
-    #[tokio::test]
-    async fn of_one_given_up_somebody_up_hears_or_the_card_names_it() {
-        use crate::event::{AgentRole, Level};
-        const ROOT: &str = "agent:h/s/coordinator";
-        let (f, _repo) = at_a_dialog().await;
-        let by = || Actor {
+    const ROOT: &str = "agent:h/s/coordinator";
+
+    fn by_host(f: &Fx, body: Known) -> String {
+        let by = Actor {
             kind: ActorKind::Host,
             id: "host:h".into(),
         };
-        let up = Known::AgentUp(AgentUp {
-            agent: ROOT.into(),
-            host: "h".into(),
-            kind: Some("claude".into()),
-            state: AgentState::Idle,
-            pane: Some("w:2".into()),
-        });
-        f.append(Envelope::new(by(), "p", up).into_event());
+        let event = Envelope::new(by, "p", body).into_event();
+        let id = event.id.clone();
+        f.append(event);
+        id
+    }
+
+    /// `AGENT` leads under the coordinator `ROOT`, which is up only after `root_up`.
+    fn under_a_coordinator(f: &Fx) {
+        use crate::event::{AgentRole, Level};
         for (agent, level, lead) in [
             (ROOT, Level::RootCoordinator, None),
             (AGENT, Level::DomainLead, Some(ROOT.to_string())),
@@ -2458,6 +2456,66 @@ mod tests {
             };
             f.append(Envelope::new(actor, "p", role).into_event());
         }
+    }
+
+    fn root_up(f: &Fx) {
+        let up = AgentUp {
+            agent: ROOT.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w:2".into()),
+        };
+        by_host(f, Known::AgentUp(up));
+    }
+
+    /// The card that no coordinator is up (#3163) holds back a coordinator's line alone.
+    #[tokio::test]
+    async fn the_card_that_no_coordinator_is_up_hides_no_other_agent() {
+        let (f, _repo) = at_a_dialog().await;
+        under_a_coordinator(&f);
+        let none_up = json!({ "question": "No coordinator runs", "options": [],
+            "cause": "comeback:coordinator@h" });
+        let none_up = by_host(
+            &f,
+            Known::AskRaised(serde_json::from_value(none_up).unwrap()),
+        );
+        let named = async || {
+            passes(&f, &mut Default::default(), 1).await;
+            let view = f.host.view().unwrap();
+            let open = view
+                .state
+                .asks
+                .values()
+                .filter_map(|a| a.open()?.context.clone());
+            let open: Vec<String> = open.collect();
+            assert_eq!(open.len(), 1, "{open:?}");
+            [ROOT, AGENT].map(|a| open[0].contains(&format!("{a}: ")))
+        };
+        // It is gone: that is the other card's.
+        let mut list = on_list(&f);
+        list["agents"][ROOT] = list["agents"][AGENT].clone();
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+        assert_eq!(named().await, [false, true]);
+        // Its program is there, at a dialog: its line comes once the other card is gone.
+        root_up(&f);
+        assert_eq!(named().await, [false, true]);
+        let over = json!({ "reason": "a coordinator is up" });
+        let over = Known::AskWithdrawn(serde_json::from_value(over).unwrap());
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        f.append(Envelope::new(by, "p", over).re(&none_up).into_event());
+        assert_eq!(named().await, [true, true]);
+    }
+
+    /// Exactly one that is up hears of one that is stuck, or the one card of the crash names it.
+    #[tokio::test]
+    async fn of_one_given_up_somebody_up_hears_or_the_card_names_it() {
+        let (f, _repo) = at_a_dialog().await;
+        under_a_coordinator(&f);
+        root_up(&f);
         let entry = on_list(&f)["agents"][AGENT].clone();
         let mut looked = Default::default();
         // Who is stuck, whom the open card names, how many were told of `AGENT` by then, and how
