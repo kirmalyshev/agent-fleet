@@ -1666,6 +1666,7 @@ pub enum Ended {
 impl State {
     /// The state's board view: everything the browser renders, none of the log's proof and
     /// lifecycle history it never reads. `all_tasks` is the tasks tab's Show-all fold.
+    #[cfg(test)]
     pub fn board_projection(&self, now: DateTime<Utc>, all_tasks: bool) -> State {
         let ended = if all_tasks { Ended::All } else { Ended::Week };
         self.board_window(now, ended, &BTreeSet::new())
