@@ -1044,10 +1044,8 @@ impl State {
     /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
     /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
     /// digest), a card for the person (CARD, #2173), a machine about to freeze (HIGH-LOAD, #2367), a human's tell, which is rare and must not sit
-    /// unseen, the task a person gave through their chat (#2722), who waits for it to start,
-    /// the result of that task ([`State::ends_a_chats_wait`], #2951), and a host's word that a
-    /// refused spawn can be made now: a person gave the trust and waits (#3346). That one names
-    /// the spawn; the `UNBLOCKED` of a task is held.
+    /// unseen, the task a person gave through their chat (#2722), who waits for it to start, and
+    /// the result of that task ([`State::ends_a_chats_wait`], #2951).
     pub fn digest_bypass(&self, from: &str, kind: &str, reference: &str) -> bool {
         [
             "BLOCKED",
@@ -1060,9 +1058,6 @@ impl State {
         ]
         .contains(&kind)
             || from.starts_with("human:")
-            || (from.starts_with("host:")
-                && kind == TellKind::Unblocked.wire()
-                && self.spawns.contains_key(reference))
             || (kind == BOARD_TASK && reference.starts_with(CHAT_REF))
             || self.ends_a_chats_wait(from, kind, reference)
     }
@@ -4174,35 +4169,6 @@ mod tests {
         );
         assert!(!plan.held.contains("human"), "a human's tell goes direct");
         assert!(plan.digest.is_some());
-    }
-
-    /// #3346: a host's `UNBLOCKED` goes direct only where it names a spawn.
-    #[test]
-    fn only_the_unblocked_of_a_spawn_goes_past_the_digest() {
-        let mut s = digesting_state(Utc::now(), "working");
-        let request = serde_json::from_value(serde_json::json!({
-            "name": "w", "agent": "agent:h/s/w", "host": "h", "session": "s",
-            "repo": "o/r", "branch": "b", "profile": "p", "brief": "b", "why": "w",
-        }))
-        .unwrap();
-        s.spawns.insert(
-            "sp".into(),
-            crate::state::Spawn::requested(
-                request,
-                "agent:h/s/root".into(),
-                "p".into(),
-                Utc::now(),
-            ),
-        );
-        assert!(s.digest_bypass("host:h", "UNBLOCKED", "sp"));
-        assert!(
-            !s.digest_bypass("host:h", "UNBLOCKED", "task:p/1"),
-            "a task's is held"
-        );
-        assert!(
-            !s.digest_bypass("agent:h/s/lead", "UNBLOCKED", "sp"),
-            "an agent's is held"
-        );
     }
 
     /// #855: an unread STOP or HOLD on a PR is the merge brake; a read one, another PR's or

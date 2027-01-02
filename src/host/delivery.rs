@@ -3818,54 +3818,44 @@ mod tests {
         assert_eq!(SAW_WORKING, Duration::from_secs(20));
     }
 
-    fn refused_spawn() -> Event {
-        let request = serde_json::json!({
-            "name": "w", "agent": "agent:h/s/w", "host": "h", "session": "s",
-            "repo": "o/r", "branch": "b", "profile": "p", "brief": "b", "why": "w",
-        });
-        Envelope::new(
-            Actor {
-                kind: ActorKind::Agent,
-                id: "agent:h/s/a".into(),
-            },
-            "p",
-            Known::SpawnRequested(serde_json::from_value(request).unwrap()),
-        )
-        .into_event()
-    }
-
-    /// #3346: what a host says of a refused or an unproven start rings a coordinator at rest.
+    /// #3346: what a host says of a refused or an unproven start reaches a coordinator at rest:
+    /// `BLOCKED` rings at once, `UNBLOCKED` in the digest.
     #[tokio::test]
     async fn a_hosts_word_about_a_start_rings_a_lead_at_rest() {
-        for kind in ["UNBLOCKED", "BLOCKED"] {
+        for kind in ["BLOCKED", "UNBLOCKED"] {
             let dir = tempfile::tempdir().unwrap();
-            let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+            let config = dir.path().join("config");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(config.join("fleet.toml"), "[tells]\ndigest_sec = 1\n").unwrap();
+            let (host, fake, _) =
+                fake_host_cfg(dir.path(), "idle", "claude", ("> ", true), Some(config)).await;
+            append(&host, &coordinator_role("agent:h/s/a").into_event());
             let mut news = tell(kind);
             news.actor = Actor {
                 kind: ActorKind::Host,
                 id: "host:h".into(),
             };
             let mut news = news.into_event();
-            let mut events = vec![coordinator_role("agent:h/s/a").into_event()];
-            // The trust's UNBLOCKED names the spawn that was refused.
-            if kind == "UNBLOCKED" {
-                let spawn = refused_spawn();
-                if let Body::Known(Known::MsgSent(m)) = &mut news.body {
-                    m.reference = spawn.id.clone();
-                }
-                events.push(spawn);
-            }
-            events.push(news);
-            for e in events {
-                host.replica.lock().unwrap().append(&e).unwrap();
-            }
+            // Sent before the window: the first pass finds it over.
+            let at = chrono::Utc::now() - chrono::Duration::seconds(5);
+            news.ts = at;
+            append(&host, &news);
+            // A lone tell rings as itself, so a second one makes the digest.
+            append(&host, &relay_to_coordinator("INFO", "went too", at));
             tokio::spawn(host.clone().delivery_loop());
             host.wake.notify_one();
+            let rings = if kind == "BLOCKED" {
+                kind
+            } else {
+                "TELL-DIGEST"
+            };
             let rung = || {
                 let prompts = fake.prompts.lock().unwrap();
-                prompts.iter().any(|p| p.contains(kind))
+                prompts.iter().any(|p| p.contains(rings))
             };
             assert!(until(rung).await, "{kind}: the coordinator was not rung");
+            let held = digests(&host).iter().any(|d| d.closes.contains(&news.id));
+            assert_eq!(held, kind == "UNBLOCKED", "{kind}: {:?}", digests(&host));
         }
     }
 

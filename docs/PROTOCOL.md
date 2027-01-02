@@ -1443,7 +1443,6 @@ Tells to the root coordinator are coalesced into at most one wake per five-minut
 These go direct at once: `BLOCKED`, `ASK`, `STOP`, `HOLD`, `CHECKS`, `CARD`, `HIGH-LOAD`, a human's
 tell (`human:` sender), a `TASK` from a chat (#2722), and the result of a chat's task (#2951): a
 `DONE` or `READY` of an agent linked to work a chat handed in, while that work is not reported.
-So does a host's `UNBLOCKED` that names a spawn (a refused folder trust, now given, #3346).
 From an agent started for that work any `ref` counts until it is given a second task; from every
 other linked agent, and after that, only a tell whose `ref` is the `TASK`'s event id. Every other
 tell, including `TICK`, `HANDOFF`, `SPAWN-FAILED`, `ROTATE`, any other `DONE` or `READY` and a
@@ -3019,7 +3018,8 @@ the up root coordinator, so a check is sent once, and it takes the most sensitiv
   at its first screens, holds `claude-trust`; of one host, repository and profile only the newest
   refusal counts. Only the refusing host can ask the folder, with that profile's own config. Once
   Claude would no longer ask there, it writes the coordinator one `UNBLOCKED` (`ref`: the spawn's
-  id), and the fold marks the spawn's record (`trust_told`), which ends the hold and any second
+  id), which reaches it in its next digest, and the fold marks the spawn's record
+  (`trust_told`), which ends the hold and any second
   tell; not while a newer start of them still stands unanswered. A start left open while the
   config still asks is said as `BLOCKED` with the command, not as `INFO`, and its failure names
   the trust. The fleet starts nothing by itself and never answers the question. A reviewer refused up
