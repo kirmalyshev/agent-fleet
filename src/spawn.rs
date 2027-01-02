@@ -8022,7 +8022,7 @@ profile = "devin"
     #[tokio::test]
     async fn a_spawn_stops_at_claudes_renderer_offer_without_a_key() {
         let offer = "  Try the new fullscreen renderer?\n\n  ❯ 1. Yes, try it\n    2. Not now\n\n  enter to confirm · esc to cancel\n";
-        let (calls, r) = program_spawn(
+        let (calls, r) = trusted_spawn(
             "claude",
             &[
                 ("agent.wait", vec![err("timeout")]),
@@ -8048,7 +8048,7 @@ profile = "devin"
     async fn claude_gets_no_key_until_its_input_box_shows() {
         let _typed = crate::program::start::TypedOnly::here();
         let login = "  Select login method:\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account\n";
-        let (calls, r) = program_spawn("claude", &[("pane.read", vec![pane_read(login)])]).await;
+        let (calls, r) = trusted_spawn("claude", &[("pane.read", vec![pane_read(login)])]).await;
         let e = r.error.unwrap();
         assert!(e.starts_with("claude never showed its input prompt"), "{e}");
         assert!(
@@ -8517,12 +8517,63 @@ profile = "devin"
         (calls, result(&host).unwrap())
     }
 
+    /// Which config folder a claude profile of a test reads. `Home` is the test home, where no
+    /// `.claude.json` lies: claude would ask about the folder there.
+    enum ClaudeConfig<'a> {
+        Home,
+        Trusted,
+        At(&'a Path),
+    }
+
+    /// `program_spawn` with a made-up config that trusts the checkout.
+    async fn trusted_spawn(
+        kind: &str,
+        script: &[(&str, Vec<Value>)],
+    ) -> (Vec<(String, Value)>, SpawnResult) {
+        let (_dir, host, stub, r) = program_setup_with(kind, script, ClaudeConfig::Trusted).await;
+        let open = &mut Default::default();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r),
+            &State::default(),
+            busy(&host),
+            open,
+        )
+        .await;
+        let calls = stub.calls.lock().unwrap().clone();
+        (calls, result(&host).unwrap())
+    }
+
     async fn program_setup(
         kind: &str,
         script: &[(&str, Vec<Value>)],
     ) -> (tempfile::TempDir, Arc<Host>, Arc<Stub>, SpawnRequested) {
+        program_setup_with(kind, script, ClaudeConfig::Home).await
+    }
+
+    async fn program_setup_with(
+        kind: &str,
+        script: &[(&str, Vec<Value>)],
+        config: ClaudeConfig<'_>,
+    ) -> (tempfile::TempDir, Arc<Host>, Arc<Stub>, SpawnRequested) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
+        let config = match config {
+            ClaudeConfig::Home => None,
+            ClaudeConfig::At(folder) => Some(folder.to_path_buf()),
+            ClaudeConfig::Trusted => {
+                let folder = dir.path().join("claude-config");
+                std::fs::create_dir_all(&folder).unwrap();
+                let key = co.to_string_lossy().into_owned();
+                let said = json!({"projects": {key: {"hasTrustDialogAccepted": true}}});
+                std::fs::write(folder.join(".claude.json"), said.to_string()).unwrap();
+                Some(folder)
+            }
+        };
+        let env = config.map_or_else(String::new, |folder| {
+            format!("env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n", folder.display())
+        });
         // agy's spawn asks its version: this stand-in answers, never the machine's program.
         if kind == "agy" {
             let bin = crate::tmpdir::base().unwrap().join("bin");
@@ -8543,7 +8594,9 @@ profile = "devin"
         };
         std::fs::write(
             &toml_path,
-            format!("{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\n{browser}"),
+            format!(
+                "{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\n{browser}{env}"
+            ),
         )
         .unwrap();
         let wt = co.join("wt");
@@ -8634,19 +8687,12 @@ profile = "devin"
     /// A start of `kind` that showed no turn: `done` and `idle` are also what a program shows
     /// that never started one.
     async fn left_open(kind: &str) -> Left {
-        left_open_with(kind, None).await
+        left_open_with(kind, ClaudeConfig::Home).await
     }
 
-    /// `left_open` whose profile reads the config folder `config`.
-    async fn left_open_with(kind: &str, config: Option<&Path>) -> Left {
-        let (_dir, host, stub, r) =
-            program_setup(kind, &[("agent.wait", vec![err("timeout")])]).await;
-        if let Some(config) = config {
-            let file = _dir.path().join("co/.agent-fleet/fleet.toml");
-            let toml = std::fs::read_to_string(&file).unwrap()
-                + &format!("env = {{ CLAUDE_CONFIG_DIR = \"{}\" }}\n", config.display());
-            std::fs::write(&file, toml).unwrap();
-        }
+    async fn left_open_with(kind: &str, config: ClaudeConfig<'_>) -> Left {
+        let script = [("agent.wait", vec![err("timeout")])];
+        let (_dir, host, stub, r) = program_setup_with(kind, &script, config).await;
         let sp = spawn_of(r);
         let mut state = State::default();
         state.spawns.insert("req1".into(), sp.clone());
@@ -8689,7 +8735,7 @@ profile = "devin"
     async fn an_open_start_that_needs_the_trust_says_so_once_and_at_its_end() {
         let config = tempfile::tempdir().unwrap();
         let folder = config.path().join("claude");
-        let mut left = left_open_with("claude", Some(&folder)).await;
+        let mut left = left_open_with("claude", ClaudeConfig::At(&folder)).await;
         left.look(pane::SAY_AFTER).await;
         left.look(pane::SAY_AFTER).await;
         let got = tells_of(&left.host, "BLOCKED");
@@ -8729,12 +8775,13 @@ profile = "devin"
 
     #[tokio::test]
     async fn an_open_start_is_said_once_and_given_up_at_the_end() {
-        let mut left = left_open("claude").await;
+        let mut left = left_open_with("claude", ClaudeConfig::Trusted).await;
         left.look(chrono::Duration::seconds(30)).await;
         assert_eq!(left.said(), 0);
         left.look(pane::SAY_AFTER).await;
         left.look(pane::SAY_AFTER).await;
         assert_eq!(left.said(), 1);
+        assert_eq!(tells_of(&left.host, "INFO").len(), 1);
         assert!(result(&left.host).is_none());
         left.look(pane::GIVE_UP_AFTER).await;
         let error = result(&left.host).unwrap().error.unwrap();
