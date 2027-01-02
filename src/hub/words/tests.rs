@@ -446,3 +446,151 @@ fn the_coordinators_own_words_are_accepted_on_the_persons() {
     assert!(!waits(&h));
     assert_eq!(h.state.goals["goal:a"].words.version, 2);
 }
+
+/// `goal:s`, whose words are "Open the shop.", made from the text `start` and waiting for its
+/// first questions.
+fn asks_first(h: &mut Hub, start: Option<&str>) {
+    let mut e = Envelope::new(
+        board_operator(),
+        "project:p",
+        Known::GoalCreated(GoalCreated {
+            goal: "goal:s".into(),
+            project: "project:p".into(),
+            text: "Open the shop.".into(),
+            known: None,
+            proposed: false,
+        }),
+    );
+    e.re = start.map(str::to_string);
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    person_says(h, workflow(event::WorkflowMode::Interview, None));
+}
+
+fn workflow(mode: event::WorkflowMode, words: Option<&str>) -> Known {
+    Known::GoalWorkflow(event::GoalWorkflow {
+        goal: "goal:s".into(),
+        mode,
+        words: words.map(str::to_string),
+    })
+}
+
+fn skip(h: &mut Hub, words: &str) -> Result<(), String> {
+    let body = workflow(event::WorkflowMode::None, Some(words));
+    match agent_says(h, ROOT, body) {
+        Ok(_) => Ok(()),
+        Err(Reject::Forbidden(why) | Reject::Conflict(why)) => Err(why),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+/// A text of Start new; its id.
+fn start_new(h: &mut Hub, text: &str) -> String {
+    let e = Envelope::new(board_operator(), "project:p", tell(ROOT, BOARD_TASK, text));
+    let id = e.id.clone();
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    id
+}
+
+/// A card with `options`, answered by the person with `answer`.
+fn card(h: &mut Hub, options: &[&str], answer: &str) {
+    let raw = serde_json::json!({"type": "ask.raised", "data": {
+        "question": "How shall the shop begin?", "options": options}});
+    let body: Known = serde_json::from_value(raw).unwrap();
+    let raised = Envelope::new(agent(ROOT), "project:p", body).task("task:p/1");
+    let id = raised.id.clone();
+    h.append_all(vec![checked(raised).unwrap()]).unwrap();
+    let mut e = Envelope::new(board_operator(), "project:p", answered(answer));
+    e.re = Some(id);
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+}
+
+const SKIP: &str = "Start without questions.";
+
+#[test]
+fn a_skip_rests_on_words_the_person_wrote() {
+    let mut h = hub(false);
+    asks_first(&mut h, None);
+    card(&mut h, &[], "Look at the numbers first.");
+    let why = skip(&mut h, SKIP).unwrap_err();
+    assert!(
+        why.contains("\"Start without questions\" on the goal's page") && why.contains("card"),
+        "{why}"
+    );
+    assert!(skip(&mut h, "yes").is_err());
+    // Written after the goal was made.
+    card(&mut h, &[], SKIP);
+    skip(&mut h, SKIP).unwrap();
+}
+
+#[test]
+fn a_skip_may_quote_the_text_the_goal_s_words_stand_in() {
+    let text = "Open the shop. Start without questions.";
+    // The Start new text it was made from.
+    let mut h = hub(false);
+    let start = start_new(&mut h, text);
+    asks_first(&mut h, Some(&start));
+    skip(&mut h, SKIP).unwrap();
+    // A line typed before the goal was written down from it.
+    let mut h = hub(false);
+    pane(&mut h, ROOT, Speaker::Person, text);
+    asks_first(&mut h, None);
+    skip(&mut h, SKIP).unwrap();
+}
+
+#[test]
+fn a_skip_does_not_quote_the_text_of_another_goal() {
+    let mut h = hub(false);
+    start_new(&mut h, "Close the stall. Start without questions.");
+    let start = start_new(&mut h, "Open the shop.");
+    asks_first(&mut h, Some(&start));
+    assert!(skip(&mut h, SKIP).is_err());
+}
+
+#[test]
+fn an_option_pressed_on_a_card_skips_nothing_and_a_note_under_it_does() {
+    let options = ["Start without questions.", "Ask me — five questions"];
+    for pressed in [options[0], "Ask me", "Ask me — five questions"] {
+        let mut h = hub(false);
+        asks_first(&mut h, None);
+        card(&mut h, &options, pressed);
+        let words = match pressed {
+            "Ask me" | "Ask me — five questions" => pressed,
+            _ => SKIP,
+        };
+        assert!(skip(&mut h, words).is_err(), "{pressed}");
+    }
+    let mut h = hub(false);
+    asks_first(&mut h, None);
+    card(
+        &mut h,
+        &options,
+        &format!("Ask me — five questions — {SKIP}"),
+    );
+    skip(&mut h, SKIP).unwrap();
+}
+
+#[test]
+fn after_the_person_reopens_a_goal_no_older_text_skips_its_questions() {
+    let mut h = hub(false);
+    let start = start_new(&mut h, "Open the shop. Start without questions.");
+    asks_first(&mut h, Some(&start));
+    let closed = Envelope::new(
+        board_operator(),
+        "project:p",
+        Known::GoalClosed(event::GoalClosed {
+            goal: "goal:s".into(),
+            outcome: GoalOutcome::Dropped,
+            why: None,
+        }),
+    );
+    let id = closed.id.clone();
+    h.append_all(vec![checked(closed).unwrap()]).unwrap();
+    let back = Known::GoalReopened(event::GoalReopened {
+        goal: "goal:s".into(),
+    });
+    let mut e = Envelope::new(board_operator(), "project:p", back);
+    e.re = Some(id);
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    person_says(&mut h, workflow(event::WorkflowMode::Interview, None));
+    assert!(skip(&mut h, SKIP).is_err());
+}

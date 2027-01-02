@@ -809,6 +809,10 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         crate::writers::require_if(crate::writers::STAGES_ON || resume, "a goal's stages")?;
         let (goal, body, re) = body;
         let project = open_goal(&state, &goal)?.project.clone();
+        // A skip quotes the person, whose line of this turn the hub may not have yet.
+        if matches!(cmd, GoalCmd::Skip { .. }) {
+            keep_words(ctx, &client, &state, &me, &project).await?;
+        }
         let mut e = Envelope::new(me, project, body);
         e.re = re;
         send_stage(&client, &state, e, &goal).await?;
