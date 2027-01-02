@@ -197,10 +197,10 @@ fn work_says_who_is_at_it_and_who_rests() {
     assert_eq!(does(&l)[0], row("1", "rests", Value::Null));
 }
 
-/// A blocker that the operator has to end, with no card: the goal's line and bar say it, its
-/// groups do not, and the Inbox's number stays.
+/// A blocker that the operator has to end, with no card: only "In order" says whose it is. Its
+/// groups have no such task, and the lists and the Inbox's number stay as they were.
 #[test]
-fn a_step_of_the_operator_is_the_goals_line_and_no_number_of_the_inbox() {
+fn a_step_of_the_operator_is_said_in_the_order_alone() {
     let mut l = with_tasks(1);
     let row = |l: &Log| l.board()["rows"][0].clone();
     l.holds_it(
@@ -210,13 +210,17 @@ fn a_step_of_the_operator_is_the_goals_line_and_no_number_of_the_inbox() {
         None,
     );
     let r = row(&l);
-    assert_eq!(r["holds"]["line"], "operator", "{r}");
-    assert_eq!(r["holds"]["rest"], "Paste one command on your computer");
+    assert_eq!(r["holds"]["line"], "stuck", "{r}");
+    assert_eq!(
+        r["holds"]["text"],
+        "Held: Paste one command on your computer"
+    );
     assert_eq!(
         (&r["way"]["yours"], &r["way"]["held"]),
-        (&json!(1), &json!(0))
+        (&json!(0), &json!(1))
     );
     let b = l.board();
+    assert_eq!(b["sums"]["waiting"], 0);
     assert_eq!(b["inbox"], 0);
     assert!(b["inOrder"].get("outside").is_none());
     assert!(b["inOrder"]["goals"][0].get("own").is_none());

@@ -95,9 +95,15 @@ pub(super) fn holds(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Hol
 }
 
 /// Where a goal stands beside what waits for the person; `None` where nothing waits, or nothing
-/// else is there to say.
-pub(super) fn beside(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Holds> {
-    let waits = goal_stands(state, goal, now)?.why.line() == Line::Operator;
+/// else is there to say. `has_step`: one of its tasks has an `operator_step`, which `holds` does
+/// not know as the person's.
+pub(super) fn beside(
+    state: &State,
+    goal: &str,
+    has_step: bool,
+    now: DateTime<Utc>,
+) -> Option<Holds> {
+    let waits = has_step || goal_stands(state, goal, now)?.why.line() == Line::Operator;
     let stands = beside_operator(state, goal, now).filter(|_| waits)?;
     // "No task is open" would be untrue: what is open waits for the person.
     if stands.why == Why::NoTask {
@@ -137,10 +143,6 @@ fn said(state: &State, goal: &str, stands: Stands, now: DateTime<Utc>) -> Option
                 What::Wait => (
                     "Waits for you",
                     g.waits.get(id).map_or("something", |w| w.what.as_str()),
-                ),
-                What::Step => (
-                    "Waits for you",
-                    (state.blockers.get(id)).map_or("something", |b| b.what.as_str()),
                 ),
             };
             rest = Some(match n - 1 {
