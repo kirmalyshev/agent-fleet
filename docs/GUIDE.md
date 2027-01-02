@@ -3495,7 +3495,7 @@ resume_agents_on_restore = false
 A program you started yourself, outside the fleet, then does not come back by itself either.
 
 It then resumes them one after the other, the coordinator first, then leads, then those with open
-work, in the folder and with the arguments they had. It waits while the machine is short of memory
+work they can go on with, in the folder and with the arguments they had. It waits while the machine is short of memory
 or too loaded, and it does not start an agent whose session may still run somewhere. Those it
 does not bring back are named to their leads, and on a card if no lead is up.
 

@@ -26,7 +26,7 @@ use crate::presence::Life;
 use crate::returns::{Blocked, Entry, Holds, State as Return, anew};
 use crate::seat::{MayStart, may_start_coordinator};
 use crate::starts::{Read, Record, Source};
-use crate::state::State;
+use crate::state::{AskState, State};
 
 /// The server, the agents it listed, each with its pane, and what each held.
 const UP: &str = "mux-up.json";
@@ -69,6 +69,10 @@ struct List {
     waiting: Option<start::Waiting>,
     /// When the last start was made.
     last_start: Option<DateTime<Utc>>,
+    /// The last starts, the newest last: a host that restarts in the middle still counts them.
+    starts: Vec<start::Started>,
+    /// Why the return starts slowly now, when it does for a start that came to nothing.
+    braked: Option<String>,
     /// The one card of this crash was raised.
     carded: bool,
 }
@@ -484,7 +488,7 @@ impl Host {
         let mut holds = e.holds.clone();
         self.unresolved(&mut holds);
         Line {
-            rank: rank(state, agent, &holds.tasks),
+            rank: rank(state, agent, &holds),
             agent: agent.to_string(),
             verdict,
             blockers: holds.blockers.into_keys().collect(),
@@ -933,12 +937,17 @@ pub(crate) fn would_come_back_now(
             let of = b.task.as_ref().is_some_and(|t| tasks.contains(t));
             of.then(|| id.clone())
         });
+        let blockers = blockers.collect();
+        let holds = Holds {
+            tasks,
+            ..Holds::default()
+        };
         lines.push(Line {
-            rank: rank(state, agent, &tasks),
+            rank: rank(state, agent, &holds),
             agent: agent.clone(),
             verdict,
-            blockers: blockers.collect(),
-            tasks,
+            blockers,
+            tasks: holds.tasks,
             at_shell: false,
         });
     }
@@ -966,13 +975,53 @@ fn open_tasks(state: &State, agent: &str) -> Vec<String> {
 }
 
 /// Where `agent` stands in the order.
-fn rank(state: &State, agent: &str, tasks: &[String]) -> Rank {
+fn rank(state: &State, agent: &str, holds: &Holds) -> Rank {
     match state.roles.get(agent).map(|r| r.level) {
         Some(Level::RootCoordinator) => Rank::Coordinator,
         Some(Level::DomainLead) => Rank::Lead,
-        _ if !tasks.is_empty() => Rank::Working,
+        Some(Level::ImplementationLead) => Rank::ImplementationLead,
+        _ if !can_go_on(state, agent, holds).is_empty() => Rank::Working,
+        _ if !holds.tasks.is_empty() => Rank::Waiting,
         _ => Rank::Other,
     }
+}
+
+/// The tasks of `holds` that `agent` can go on with: open, its own, and waiting on no question
+/// and no blocker. The one answer for the order of the return and for the turn one back gets.
+/// While it is down the log has its tasks without an owner and its blockers not at all, so those
+/// in `holds` count: a caller that has given them back leaves them out.
+fn can_go_on<'a>(state: &State, agent: &str, holds: &'a Holds) -> Vec<&'a str> {
+    let down = !state.agents.contains_key(agent);
+    let its_own = |task: &String| {
+        state.tasks.get(task).is_some_and(|t| {
+            let own = match t.owner() {
+                Some(owner) => owner == agent,
+                None => down && t.owner_or_last_owner() == Some(agent),
+            };
+            own && !t.state().is_terminal()
+        })
+    };
+    let asked = |task: &String| {
+        state.asks.values().any(|a| {
+            let open = match a {
+                AskState::Open(a) => a,
+                AskState::Passed(p) => &p.ask,
+                AskState::Pending(p) => &p.ask,
+                AskState::Answered(_) | AskState::Withdrawn(_) => return false,
+            };
+            open.task.as_ref() == Some(task)
+        })
+    };
+    let blocked = |task: &String| {
+        let mut given = state.blockers.values();
+        given.any(|b| b.task.as_ref() == Some(task))
+            || holds.blockers.values().any(|b| b.task == *task)
+    };
+    let tasks = holds.tasks.iter();
+    tasks
+        .filter(|t| its_own(t) && !asked(t) && !blocked(t))
+        .map(String::as_str)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1022,6 +1071,99 @@ mod tests {
         assert!(save(dir.path(), LIST, &list));
         let held = still_coming(dir.path()).into_iter().collect::<Vec<_>>();
         assert_eq!(held, ["held", "starting", "unlisted", "wanted"]);
+    }
+
+    #[test]
+    fn those_who_can_go_on_come_before_those_who_wait() {
+        // Named against the order, as the name decides between two of one rank.
+        let order = [
+            ("g", Some("root-coordinator"), Rank::Coordinator),
+            ("f", Some("domain-lead"), Rank::Lead),
+            ("e", Some("implementation-lead"), Rank::ImplementationLead),
+            ("d", None, Rank::Working),
+            ("c", None, Rank::Waiting),
+            ("b", None, Rank::Waiting),
+            ("a", None, Rank::Other),
+        ];
+        let id = |name: &str| format!("agent:h/s/{name}");
+        let mut events = Vec::new();
+        let mut put = |by: (ActorKind, String), task: Option<&str>, body: Value| {
+            let body: Known = serde_json::from_value(body).unwrap();
+            let by = Actor {
+                kind: by.0,
+                id: by.1,
+            };
+            let mut e = Envelope::new(by, "p", body);
+            e.task = task.map(|t| format!("task:r/{t}"));
+            events.push(e.into_event());
+        };
+        let host = || (ActorKind::Host, "host:h".to_string());
+        let up = |name: &str| {
+            json!({ "type": "agent.up", "data": { "agent": id(name), "host": "h",
+                "kind": "claude", "pane": format!("w:{name}"), "state": "idle" } })
+        };
+        for (name, level, _) in order {
+            put(host(), None, up(name));
+            if let Some(level) = level {
+                let role = json!({ "agent": id(name), "level": level });
+                let role = json!({ "type": "agent.role", "data": role });
+                put((ActorKind::Agent, id(name)), None, role);
+            }
+            if name != "a" {
+                let made = json!({ "type": "task.created", "data": { "title": "t" } });
+                put(host(), Some(name), made);
+                let given = json!({ "type": "task.assigned", "data": { "agent": id(name) } });
+                put(host(), Some(name), given);
+            }
+        }
+        // `b` asked; what blocks `c` is in its list alone, as the log drops it with the agent.
+        let ask = json!({ "type": "ask.raised", "data": { "question": "which?" } });
+        put((ActorKind::Agent, id("b")), Some("b"), ask);
+        for (name, ..) in order {
+            let down = json!({ "agent": id(name), "reason": "gone from herdr" });
+            put(host(), None, json!({ "type": "agent.down", "data": down }));
+        }
+        let holds = |name: &str| {
+            let task = format!("task:r/{name}");
+            let blocked = Blocked {
+                task: task.clone(),
+                ..Default::default()
+            };
+            Holds {
+                tasks: (name != "a").then_some(task).into_iter().collect(),
+                blockers: (name == "c")
+                    .then(|| ("x".to_string(), blocked))
+                    .into_iter()
+                    .collect(),
+            }
+        };
+        let state = State::fold(&events);
+        for (name, _, want) in order {
+            assert_eq!(rank(&state, &id(name), &holds(name)), want, "{name}");
+        }
+        assert!(order.is_sorted_by_key(|o| o.2));
+        // The same question once it is up: a task that is not its own again is none.
+        let state_up = |name: &str| {
+            let body: Known = serde_json::from_value(up(name)).unwrap();
+            let by = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let mut state = state.clone();
+            state.apply(&Envelope::new(by, "p", body).into_event());
+            state
+        };
+        assert_eq!(can_go_on(&state, &id("d"), &holds("d")), ["task:r/d"]);
+        let mut others = state_up("d");
+        let given = json!({ "type": "task.assigned", "data": { "agent": id("e") } });
+        let given: Known = serde_json::from_value(given).unwrap();
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let given = Envelope::new(by, "p", given).task("task:r/d");
+        others.apply(&given.into_event());
+        assert!(can_go_on(&others, &id("d"), &holds("d")).is_empty());
     }
 
     /// `/clear` and a crash before the new session is proved: the record's is the old one.
