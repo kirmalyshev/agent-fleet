@@ -1263,19 +1263,22 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
             crate::state::AskState::Pending(p) => mine(&p.ask),
             _ => false,
         });
+        // A settled card covers what held when it was closed. A trust card covers only the
+        // repositories it was raised for: one refused while it stood open is not in its text,
+        // so one whose hold began after the raise is news (#3359).
+        let trust = !card.began.is_empty();
+        let covers = |raised: DateTime<Utc>, closed| if trust { raised } else { closed };
         let closed = s.asks.values().filter_map(|x| match x {
-            crate::state::AskState::Answered(x) if mine(&x.ask) => Some(x.at),
-            crate::state::AskState::Withdrawn(x) if mine(&x.ask) => Some(x.at),
+            crate::state::AskState::Answered(x) if mine(&x.ask) => Some(covers(x.ask.since, x.at)),
+            crate::state::AskState::Withdrawn(x) if mine(&x.ask) => Some(covers(x.ask.since, x.at)),
             _ => None,
         });
         let closed = closed.max();
         let unseen = |t: &DateTime<Utc>| closed.is_none_or(|c| c < *t);
-        // A settled card covers what held then. Of a trust card that is each repository by
-        // itself: one whose hold began later is news (#3359).
-        let news = if card.began.is_empty() {
-            Some(since).filter(unseen)
-        } else {
+        let news = if trust {
             card.began.values().copied().filter(unseen).min()
+        } else {
+            Some(since).filter(unseen)
         };
         let Some(since) = news else { continue };
         let root_idle = key.starts_with("root-idle@");
@@ -3157,6 +3160,43 @@ mod tests {
         log.extend(refused_start("sp9", 70, "agent:h/s/rv9", "o/other", 9));
         assert!(causes(&log, 84).is_empty(), "held 14 min");
         assert_eq!(causes(&log, 85), ["claude-trust@h"]);
+    }
+
+    /// #3359: a repository refused while the card stood open is not in it, so it has a card of
+    /// its own once that one is answered.
+    #[test]
+    fn a_repository_refused_while_the_card_was_open_raises_its_own_after_the_answer() {
+        let cfg = SlowConfig::default();
+        let mut log = fixture();
+        log.extend(refused_start("sp7", 1, RV, "o/r", 7));
+        let got = escalations(&fold(&log), "h", at(16), &cfg);
+        log.push(raised("esc1", 16, &got[0]));
+        let mut answer = event(
+            "ans1",
+            30,
+            "s",
+            Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
+                avoidable: None,
+                answer: "done".into(),
+                approve: false,
+                approves: None,
+                msg: "m".into(),
+            }),
+        );
+        answer.re = Some("esc1".into());
+        let mut alone = log.clone();
+        alone.push(answer.clone());
+        assert!(causes(&alone, 45).is_empty(), "the card named it");
+        log.extend(refused_start("sp8", 20, "agent:h/s/rv8", "o/other", 8));
+        assert!(causes(&log, 40).is_empty(), "one open card");
+        log.push(answer);
+        let got = escalations(&fold(&log), "h", at(45), &cfg);
+        let [Step::Raise { question, .. }] = &got[..] else {
+            panic!("{got:?}")
+        };
+        assert!(question.contains("o/other"), "{question}");
     }
 
     /// #3346: a snapshot from before the mark still loads, and an unmarked record writes none.
