@@ -4717,6 +4717,162 @@ mod tests {
         }
     }
 
+    /// An ended agent's tree the sweep takes, in a checkout that ignores `.env`, notes and
+    /// pictures and whose last commit has `app/.env` and `conf.txt`.
+    /// `extra`: one it made beside its own, which no spawn names.
+    async fn ended_tree(dir: &Path, extra: bool) -> (Arc<Host>, PathBuf, PathBuf) {
+        fn nobody(
+            _: &Path,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<scan::Probe, String>> + Send + '_>>
+        {
+            Box::pin(async { Ok(scan::Probe::default()) })
+        }
+        let host = dead_host(dir, crate::sweep::roomy_fs).await;
+        host.dead_probe.set(nobody).unwrap();
+        let (co, wt) = match extra {
+            true => repo_tree(dir, "ended"),
+            false => down_agents_tree(&host, dir, "ended", "pane closed", 7),
+        };
+        std::fs::create_dir(wt.join("app")).unwrap();
+        std::fs::write(wt.join("app/.env"), "KEY=old\n").unwrap();
+        std::fs::write(wt.join("conf.txt"), "old\n").unwrap();
+        in_git(&wt, &["add", "."]);
+        in_git(&wt, &["commit", "-qm", "files"]);
+        in_git(&wt, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let exclude = co.join(".git/info/exclude");
+        std::fs::write(exclude, "/.env\n*.md\n*.png\n").unwrap();
+        crate::sweep::made_long_ago(&wt);
+        (host, co, wt)
+    }
+
+    fn in_git(at: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .current_dir(at)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// What the dead pass says of `wt`, or, for an `extra` tree, the pass over the trees a
+    /// retired agent leaves.
+    async fn swept(host: &Host, co: &Path, wt: &Path, extra: bool) -> crate::sweep::Report {
+        let tree = wt.to_string_lossy().into_owned();
+        let mut rep = crate::sweep::Report::default();
+        if extra {
+            let dv = "agent:h/s/other";
+            crate::sweep::mark(&tree, dv);
+            let attr = BTreeMap::from([(dv.to_string(), BTreeSet::from([tree]))]);
+            host.reap_extras(&mut rep, &attr, &BTreeSet::new(), dv)
+                .await;
+            return rep;
+        }
+        let made = [(wt.to_path_buf(), co.to_string_lossy().into_owned())];
+        let mut by_lead = BTreeMap::new();
+        let after = Duration::from_secs(3600);
+        host.retire_dead(&mut by_lead, &made, after, false, |_: &str| vec![])
+            .await;
+        by_lead.into_values().for_each(|r| rep.absorb(r));
+        rep
+    }
+
+    /// #2567: the folder of an ended agent goes, and the report names what git ignored in it.
+    #[tokio::test]
+    async fn an_ended_agents_tree_goes_and_its_unlike_ignored_files_are_named() {
+        for dirty in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (host, co, wt) = ended_tree(&root, false).await;
+            std::fs::write(co.join(".env"), "KEY=hers").unwrap();
+            std::fs::write(co.join("same.md"), "KEY").unwrap();
+            for f in [".env", "same.md", "told.md", "shot.png"] {
+                std::fs::write(wt.join(f), "KEY").unwrap();
+            }
+            if dirty {
+                std::fs::write(wt.join("conf.txt"), "new\n").unwrap();
+            }
+            let rep = swept(&host, &co, &wt, false).await;
+            assert!(!wt.exists(), "dirty {dirty}: {rep:?}");
+            assert_eq!(patches(&root).len(), usize::from(dirty), "{rep:?}");
+            let said = rep.removed.join("\n");
+            let named = r#"ignored files unlike the checkout's went with it: ".env" differs, "told.md" only there, "shot.png" only there"#;
+            assert!(said.contains(named), "dirty {dirty}: {said}");
+            assert!(!said.contains("KEY") && !said.contains("same.md"), "{said}");
+        }
+    }
+
+    /// #2567: nobody decided, so no patch holds a new or changed secret: its folder stays, in
+    /// either pass and whatever else keeps it. A deleted secret holds nothing new.
+    #[tokio::test]
+    async fn a_new_or_changed_secret_keeps_an_ended_agents_tree_and_is_in_no_patch() {
+        type Make = fn(&Path);
+        const MINE: &str = "KEY=mine\n";
+        let cases: [(&str, Make, bool); 5] = [
+            (
+                "my.pem",
+                |wt| std::fs::write(wt.join("my.pem"), MINE).unwrap(),
+                true,
+            ),
+            (
+                "app/.env",
+                |wt| std::fs::write(wt.join("app/.env"), MINE).unwrap(),
+                true,
+            ),
+            (
+                // In the index alone.
+                "app/.env",
+                |wt| {
+                    std::fs::write(wt.join("app/.env"), MINE).unwrap();
+                    in_git(wt, &["add", "app/.env"]);
+                    std::fs::write(wt.join("app/.env"), "KEY=old\n").unwrap();
+                },
+                true,
+            ),
+            (
+                // Something else keeps it too.
+                "my.pem",
+                |wt| {
+                    in_git(wt, &["commit", "-q", "--allow-empty", "-m", "unpushed"]);
+                    std::fs::write(wt.join("my.pem"), MINE).unwrap();
+                },
+                true,
+            ),
+            (
+                "deleted",
+                |wt| std::fs::remove_file(wt.join("app/.env")).unwrap(),
+                false,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (n, (file, make, stays)) in cases.into_iter().enumerate() {
+            for extra in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let (host, co, wt) = ended_tree(&root, extra).await;
+                make(&wt);
+                let rep = swept(&host, &co, &wt, extra).await;
+                let held = patches(&root)
+                    .iter()
+                    .any(|p| std::fs::read_to_string(p).unwrap().contains("KEY=mine"));
+                let kept: String = rep.kept.iter().map(|(_, _, why)| why.to_string()).collect();
+                let unpushed = kept.contains("no remote");
+                let named = kept.contains(&format!("{file:?}")) || (unpushed && !extra);
+                let right = match stays {
+                    true => wt.exists() && !held && named && !kept.contains("KEY"),
+                    false => !wt.exists() && patches(&root).len() == 1,
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{n} {file} extra {extra}: stays {}, in a patch {held}, {rep:?}",
+                        wt.exists()
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[tokio::test]
     async fn a_lost_agents_clean_tree_waits_a_day_and_then_goes() {
         for (down_h, goes) in [(2, false), (25, true)] {
