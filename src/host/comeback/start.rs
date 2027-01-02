@@ -4,7 +4,7 @@
 //! never made again. The verdict, the order and the list are the
 //! parent's; nothing here closes a pane that has a program in it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -34,8 +34,13 @@ const AGAIN_AFTER: TimeDelta = TimeDelta::minutes(5);
 /// another is up. Then it starts: a fleet with none is the worse case.
 const ROOT_UNKNOWN_FOR: TimeDelta = TimeDelta::minutes(10);
 
-/// How long the return waits for room, or an agent stays held, before somebody is told.
+/// How long the return waits for room, or an agent stays held, before the person is told, and
+/// before anybody is told of a coordinator.
 const TELL_AFTER: TimeDelta = TimeDelta::minutes(15);
+
+/// How long after the list one that is up hears of an agent that is held. The pass that tells
+/// comes every 5 minutes, so it is under 10 in all.
+const HELD_TELL_AFTER: TimeDelta = TimeDelta::minutes(4);
 
 /// What the return waits for, since when: in the list, for the log and `doctor`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -55,6 +60,13 @@ fn names(args: &str, mark: &str) -> bool {
         edge(args[..i].chars().next_back()) && edge(after)
     })
 }
+
+/// Behind the process that holds an agent. Nobody hears that the agent is back, so who hears that
+/// it is held must know to wait. Other holds need a person, and say what to do instead.
+const ENDS_BY_ITSELF: &str = "look at it, do not end it for this. The host looks again by itself, \
+     and starts the agent once that process has ended, usually within about 6 minutes, later while \
+     there is no room: do not start it anew or hand its task on before, unless you see that the \
+     process will not end";
 
 /// Why `record`'s session may run somewhere, by every process there is. A hit only holds: it
 /// never proves, as an editor or a search may name the session too.
@@ -81,9 +93,11 @@ fn outside(
                 .as_deref()
                 .is_some_and(|args| marks.iter().flatten().any(|m| names(args, m)))
     });
-    if let Some((pid, _)) = named {
+    if let Some((pid, p)) = named {
         return Some(format!(
-            "process {pid} names its session or its settings file, so it may run already"
+            "process {pid} ({}) names its session or its settings file, so it may run already: \
+             {ENDS_BY_ITSELF}",
+            p.name
         ));
     }
     let seen = seen?;
@@ -94,8 +108,8 @@ fn outside(
         .is_none_or(|at| at <= seen.read_at)
         .then(|| {
             format!(
-                "the program its status line named (process {}) still runs",
-                seen.program
+                "the program its status line named, process {} ({}), still runs: {ENDS_BY_ITSELF}",
+                seen.program, program.name
             )
         })
 }
@@ -661,18 +675,20 @@ impl Host {
     /// The agents the return does not bring back, into what this pass tells, and who hears of
     /// each: one that is up, or nobody and it is on the card for the person. So is a coordinator
     /// that is not back though its program is there, whoever is up: it counts as up for the card
-    /// that there is none (#3163), and what it waits for, a dialog say, is a person's.
+    /// that there is none (#3163), and what it waits for, a dialog say, is a person's. Beside that
+    /// the agents whose start was given up.
     pub(in crate::host) async fn comeback_unreturned(
         &self,
         state: &State,
         cannot: &mut BTreeMap<String, String>,
-    ) -> BTreeMap<String, Vec<String>> {
+    ) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
         let mut heard = BTreeMap::new();
+        let mut given_up = BTreeSet::new();
         let on = self.comeback_switch();
         let list = load::<List>(&self.cfg.data_dir, LIST).filter(|_| on);
         let Some(list) = list else {
             self.comeback_withdraw(state, None).await;
-            return heard;
+            return (heard, given_up);
         };
         let root =
             |a: &str| (state.roles.get(a)).is_some_and(|r| r.level == Level::RootCoordinator);
@@ -707,10 +723,15 @@ impl Host {
             let hears = hearer(agent);
             let nobody = hears.as_ref().is_some_and(Vec::is_empty);
             keep |= nobody;
+            // A hold may clear itself soon, so early only one that is up hears of it.
+            let held_for = match nobody || root(agent) {
+                true => TELL_AFTER,
+                false => HELD_TELL_AFTER,
+            };
             let why = match &e.state {
                 _ if !list.said => continue,
                 Return::GivenUp(why) => format!("{why}, in pane {}", e.pane),
-                Return::Held(why) if now - list.at >= TELL_AFTER => why.clone(),
+                Return::Held(why) if now - list.at >= held_for => why.clone(),
                 Return::Wanted => match &list.waiting {
                     Some(w) if now - w.since >= TELL_AFTER => format!("waits for {}", w.why),
                     _ => continue,
@@ -725,6 +746,9 @@ impl Host {
                 format!("not brought back after a crash: {why}"),
             );
             heard.extend(hears.map(|h| (agent.clone(), h)));
+            if matches!(e.state, Return::GivenUp(_)) {
+                given_up.insert(agent.clone());
+            }
         }
         let cause = format!("comeback:{}@{}", list.at.timestamp(), self.cfg.host);
         self.comeback_withdraw(state, keep.then_some(&*cause)).await;
@@ -732,7 +756,7 @@ impl Host {
             self.comeback_card(state, cause, list.carded, for_card)
                 .await;
         }
-        heard
+        (heard, given_up)
     }
 
     /// Takes back every open card of this host's returns but `current`: the slow pass leaves

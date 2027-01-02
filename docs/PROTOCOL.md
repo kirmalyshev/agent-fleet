@@ -3797,6 +3797,8 @@ refuses is said once and not sent again), and one `BACK` if it has a task it can
 go on with, whatever unread tells it has; the others stand quietly. A `BACK` is a tell of the host
 that rings at once, unlike its `INFO`, and only once (#2548). Of each agent not brought back one that is up hears, with why
 and once: its lead, else the coordinator, in one message a pass; one that is itself held or given up does not count as up.
+Of one that is held it hears 4 minutes after the list, of a coordinator or a wait for room after 15; the card, too, names a held one only after 15.
+Where a process that may be its session holds it, it hears too that the host starts the agent by itself once that has ended, as nobody hears that it is back. Who heard that it is held hears once more if its start is then given up.
 Where nobody is, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and makes it anew when
 one more agent belongs on it. A coordinator that is not back while its program is there, at a dialog say, goes on that card
 whoever is up, and no lead is told; one that is gone has the card `comeback:coordinator@<host>`, and no coordinator

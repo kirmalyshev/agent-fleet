@@ -1809,7 +1809,12 @@ mod tests {
         let state = f.host.view().unwrap().state.clone();
         let mut cannot = Default::default();
         f.host.comeback_unreturned(&state, &mut cannot).await;
-        assert!(cannot[UNNAMED].contains(why), "{cannot:?}");
+        assert!(cannot[UNNAMED].ends_with(why), "{cannot:?}");
+        // It does not end by itself, so nobody is told to wait for the host.
+        assert!(
+            why.contains("By hand") && !why.contains("by itself"),
+            "{why}"
+        );
         // The same asked of a start itself, as of one that runs bare.
         let got = f.host.start_recorded(&record, "w:1", || true).await;
         assert!(
@@ -2459,12 +2464,16 @@ mod tests {
     }
 
     fn root_up(f: &Fx) {
+        comes_up(f, ROOT, "w:2");
+    }
+
+    fn comes_up(f: &Fx, agent: &str, pane: &str) {
         let up = AgentUp {
-            agent: ROOT.into(),
+            agent: agent.into(),
             host: "h".into(),
             kind: Some("claude".into()),
             state: AgentState::Idle,
-            pane: Some("w:2".into()),
+            pane: Some(pane.into()),
         };
         by_host(f, Known::AgentUp(up));
     }
@@ -2572,6 +2581,101 @@ mod tests {
         }
     }
 
+    /// The list as made `min` minutes ago, with `agent` alone on it, held or waiting for room.
+    fn waits_since(f: &Fx, agent: &str, held: bool, min: i64) {
+        let at = chrono::Utc::now() - chrono::Duration::minutes(min);
+        let mut list = on_list(f);
+        let mut e = (list["agents"].as_object().unwrap().values().next().unwrap()).clone();
+        e["state"] = match held {
+            true => json!({ "name": "held", "why": "it may run already" }),
+            false => json!({ "name": "wanted" }),
+        };
+        list["at"] = json!(at);
+        list["waiting"] = match held {
+            true => Value::Null,
+            false => json!({ "since": at, "why": "memory" }),
+        };
+        list["agents"] = json!({ agent: e });
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn of_one_held_one_that_is_up_hears_early_and_the_person_later() {
+        // Who waits and for what, whether one is up to hear, and after how many minutes what was
+        // said: how many tells, and how many cards, each after two passes.
+        for (agent, held, up, said) in [
+            (AGENT, true, true, [(3, 0, 0), (5, 1, 0), (16, 1, 0)]),
+            (AGENT, true, false, [(3, 0, 0), (5, 0, 0), (16, 0, 1)]),
+            (AGENT, false, true, [(3, 0, 0), (5, 0, 0), (16, 1, 0)]),
+            (ROOT, true, true, [(3, 0, 0), (5, 0, 0), (16, 1, 0)]),
+        ] {
+            let (f, _repo, _) = listed(|_| {}, json!({})).await;
+            under_a_coordinator(&f);
+            if up {
+                match agent == ROOT {
+                    true => comes_up(&f, AGENT, "w:1"),
+                    false => root_up(&f),
+                }
+            }
+            let mut looked = Default::default();
+            for (min, tells, cards) in said {
+                waits_since(&f, agent, held, min);
+                passes(&f, &mut looked, 2).await;
+                let told = f.told("BLOCKED");
+                let of = format!("{agent}, held {held}, up {up}, {min} min: {told:?}");
+                assert_eq!(told.len(), tells, "{of}");
+                let raised = f.events().into_iter();
+                let raised = raised.filter(|k| matches!(k, Known::AskRaised(_)));
+                assert_eq!(raised.count(), cards, "{of}");
+            }
+        }
+    }
+
+    /// Held, started once the hold ended, and given up at a dialog: the second is news.
+    #[tokio::test]
+    async fn who_heard_of_one_held_hears_once_more_when_its_start_is_given_up() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        under_a_coordinator(&f);
+        root_up(&f);
+        // Every pass is a host just started, which knows only what is on the disk.
+        let told = async || {
+            passes(&f, &mut Default::default(), 1).await;
+            f.told("BLOCKED")
+        };
+        for min in [5, 6, 16] {
+            waits_since(&f, AGENT, true, min);
+            let told = told().await;
+            assert_eq!(told.len(), 1);
+        }
+        let mut list = on_list(&f);
+        list["agents"][AGENT]["state"] = json!({ "name": "given_up", "why": "a dialog?" });
+        std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+        for _ in 0..3 {
+            let told = told().await;
+            assert_eq!(told.len(), 2, "{told:?}");
+            assert!(told[1].text.contains("a dialog?"), "{told:?}");
+        }
+        // An older host reads the same list of names, and finds the agent's own there.
+        let names = std::fs::read(f.host.cfg.data_dir.join("starts-told.json")).unwrap();
+        let names: Vec<String> = serde_json::from_slice(&names).unwrap();
+        assert!(names.iter().any(|n| n == AGENT), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn one_that_comes_up_later_still_hears_once_of_one_held() {
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        under_a_coordinator(&f);
+        let mut looked = Default::default();
+        waits_since(&f, AGENT, true, 5);
+        passes(&f, &mut looked, 1).await;
+        assert!(f.told("BLOCKED").is_empty());
+        root_up(&f);
+        passes(&f, &mut looked, 2).await;
+        let told = f.told("BLOCKED");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].to, ROOT);
+    }
+
     #[tokio::test]
     async fn a_start_lost_with_the_host_is_typed_again_only_if_its_line_never_was() {
         let before = chrono::Utc::now() - chrono::Duration::hours(1);
@@ -2598,13 +2702,14 @@ mod tests {
         child.wait().unwrap();
         let e = on_list(&f)["agents"][AGENT].clone();
         assert_eq!(e["state"]["name"], "held", "{e}");
-        assert!(
-            e["state"]["why"]
-                .as_str()
-                .unwrap()
-                .contains("may run already"),
-            "{e}"
-        );
+        let why = e["state"]["why"].as_str().unwrap();
+        for part in [
+            "may run already: look at it, do not end it",
+            "starts the agent once that process has ended",
+            "do not start it anew or hand its task on before",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
         // Nothing typed, so the one try of this crash is not used.
         assert!(e["typed"] != true);
         assert!(f.fake.lock().unwrap().starts.is_empty());
