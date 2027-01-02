@@ -10472,6 +10472,64 @@ profile = "devin"
         }
     }
 
+    /// #1390: a replaced pane that did not close at the handoff is closed by a later pass.
+    #[tokio::test]
+    async fn a_replaced_pane_whose_close_failed_is_closed_by_a_later_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let rule = "─".repeat(20);
+        let empty = pane_read(&format!("{rule}\n❯ \n{rule}\n"));
+        let script = [
+            ("agent.get", vec![got]),
+            ("agent.read", vec![empty]),
+            ("pane.close", vec![err("pane_wedged")]),
+            ("workspace.close", vec![err("workspace_wedged")]),
+        ];
+        let (host, stub) = run_hubbed(dir.path(), &script).await;
+        let old = "agent:h/s/dv-7";
+        let mut r = req(None);
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        let [spawned, spawn_ok] = spawned_old(old);
+        let old_up = up_claude(old);
+        let asked =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone()))).into_event();
+        let mut answered = replacement_answered(&asked, &r);
+        answered.ts = Utc::now() - chrono::Duration::minutes(3);
+        let new_up = Known::AgentUp(AgentUp {
+            agent: r.agent.clone(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w9:p2".into()),
+        });
+        let new_up = Envelope::new(host_actor(), "p", new_up).into_event();
+        for e in [spawned, spawn_ok, old_up, asked, answered, new_up] {
+            write_replayed(&host, &e).await;
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let state = host.client.state().await.unwrap();
+        host.handoffs_left(&state).await;
+        let closes = || stub.calls().iter().filter(|c| *c == "pane.close").count();
+        let at_handoff = closes();
+        assert!(at_handoff > 0, "it was tried: {:?}", stub.calls());
+
+        // The multiplexer answers again; the passes of the host's loop go on.
+        let fine = vec![json!({"result": {}})];
+        stub.script
+            .lock()
+            .unwrap()
+            .insert("pane.close".into(), fine);
+        for tried in host.kept_panes.lock().unwrap().values_mut() {
+            *tried = None;
+        }
+        host.handoffs_left(&state).await;
+        close_kept(&host, &state).await;
+        assert_eq!(closes(), at_handoff + 1, "nobody tried it again");
+    }
+
     /// #3075, #3085: a handoff closes no pane over a draft, nor where none can be ruled out. The
     /// pane somebody opened by hand then stays until it is retired; a spawned agent's is closed by
     /// a later pass, once its prompt line is empty.

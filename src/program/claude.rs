@@ -732,6 +732,18 @@ mod session_list_tests {
   enter to create · esc twice to clear · ctrl+f to find
 ";
 
+    /// #1390: what the list offers in its own empty box is nobody's text, whether or not the
+    /// screen was read with its style; what a person typed there is.
+    #[test]
+    fn the_lists_own_words_in_its_box_are_not_typed_text() {
+        for screen in [TYPED, SHORT_TYPED] {
+            assert_eq!(typed(screen).as_deref(), Some("halfathought"), "{screen}");
+        }
+        for screen in [EMPTY, ONE, SHORT] {
+            assert_eq!(typed(screen).as_deref(), Some(""), "{screen}");
+        }
+    }
+
     #[test]
     fn a_list_without_its_headings_is_known_by_its_box() {
         let busy = SHORT.replace(

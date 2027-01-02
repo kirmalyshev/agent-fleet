@@ -1905,6 +1905,41 @@ mod tests {
         assert!(retire_acts(acts(&s, 20, opted_in())).is_empty());
     }
 
+    /// #1390: nobody reads a tell to a replaced agent any more. It goes to the successor that is
+    /// up, also while the old session still is, and does not keep that session.
+    #[test]
+    fn an_unread_tell_to_a_replaced_agent_goes_to_its_successor_and_keeps_nobody() {
+        const A: &str = "agent:h/s/a";
+        const NEXT: &str = "agent:h/s/a-2";
+        let mut s = state();
+        spawned(&mut s, A);
+        on_screen(&mut s, A);
+        merged(&mut s);
+        s.spawns.get_mut("sp").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: NEXT.into(),
+            old_closed: false,
+            name: Default::default(),
+        };
+        let next = s.agents.get(A).unwrap().clone();
+        s.agents.insert(NEXT.into(), next);
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1, "no tell");
+        s.mail.insert(
+            "t".into(),
+            crate::tell::Mail::sent(crate::state::Msg {
+                from: "agent:h/s/other".into(),
+                to: A.into(),
+                kind: "ASK".into(),
+                reference: "r".into(),
+                text: "question".into(),
+                since: t0() + Duration::minutes(10),
+            }),
+        );
+        let letters = s.dead_letters("h", t0() + Duration::minutes(20));
+        let to: Vec<&str> = letters.iter().map(|(_, m)| m.to.as_str()).collect();
+        let retires = retire_acts(acts(&s, 20, opted_in())).len();
+        assert_eq!((to, retires), (vec![NEXT], 1), "who gets it, and retires");
+    }
+
     /// #1382: somebody started an adopted agent by hand; only a retire by name closes it.
     #[test]
     fn an_adopted_agent_whose_task_ended_is_not_retired() {
