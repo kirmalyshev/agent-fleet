@@ -9,7 +9,7 @@ use crate::goal_stands::{
     Bar, Line, Preparing, Stands, What, Why, beside_operator, goal_stands, task_stands,
 };
 use crate::idle_work::Why as Rest;
-use crate::state::{State, TaskRow};
+use crate::state::{OPERATOR, State, TaskRow};
 
 /// A goal's tasks by the part of the bar each is in.
 #[derive(Serialize, Default, Clone, Copy, Debug, PartialEq)]
@@ -102,6 +102,17 @@ pub(super) fn beside(state: &State, goal: &str, now: DateTime<Utc>) -> Option<Ho
     // "No task is open" would be untrue: what is open waits for the person.
     if stands.why == Why::NoTask {
         return None;
+    }
+    // A round or a summary that waits for the person is prepared already (#3035).
+    let asked = (state.goals.get(goal)?.waits.values())
+        .any(|w| w.on == OPERATOR && crate::state::is_stage_wait(&w.what));
+    if let Why::Preparing { lead } = &stands.why
+        && asked
+    {
+        let gone = matches!(lead, Preparing::Gone);
+        let mut holds = said(state, goal, stands, now).filter(|_| gone)?;
+        holds.text = "Its lead is gone".into();
+        return Some(holds);
     }
     said(state, goal, stands, now)
 }

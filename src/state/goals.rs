@@ -16,6 +16,7 @@ mod course;
 mod marks;
 mod order;
 #[allow(unused_imports)] // for the commands and the board (#3035)
+pub(crate) use course::is_stage_wait;
 pub use course::{Course, Step, stage_followed};
 #[allow(unused_imports)] // for the commands and the board (#2130)
 pub use marks::*;

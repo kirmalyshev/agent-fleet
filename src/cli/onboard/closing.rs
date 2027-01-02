@@ -19,6 +19,9 @@ const CHECKS_GUIDE: &str =
 /// What the look costs and does is the agent's to say: `setup --guide` has it.
 pub(super) const IMPROVEMENTS: &str = "Want ideas for your project? Ask the coordinator.";
 
+/// Said once, with it: what meets the person at their first goal (#3035).
+pub(super) const GOALS: &str = "A new goal begins with questions to you.";
+
 /// The `!` line on `repo`, where `agent-fleet merge` would refuse every pull request for want of
 /// a proof. `None` too where GitHub does not say: nothing is claimed that was not read.
 pub(super) async fn unproven(dir: &Path, repo: &str) -> Option<Line> {

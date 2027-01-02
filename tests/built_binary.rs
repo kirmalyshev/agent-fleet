@@ -1295,10 +1295,10 @@ fn a_spawn_with_reviews_names_the_reviewer_or_writes_nothing() {
     );
 }
 
-/// #3035: a release whose switch over a goal's stages is off holds nobody, also on a log that has
-/// them: a lead whose only goal waits for the person's yes is not refused for it.
+/// #3035: a lead with nothing but a goal that waits for the person's yes starts nobody, and
+/// nothing is left behind: no task, no queue entry, also with `--no-goal`.
 #[test]
-fn with_the_stages_off_a_goal_in_its_interview_holds_no_spawn() {
+fn a_lead_with_only_a_goal_in_its_interview_spawns_nothing() {
     let board = "human:board";
     let fleet = ReviewHub::start_by(&[
         (
@@ -1317,11 +1317,16 @@ fn with_the_stages_off_a_goal_in_its_interview_holds_no_spawn() {
             r#"{"goal":"goal:a","mode":"interview"}"#,
         ),
     ]);
-    for args in [&["--no-goal", "--dry-run"][..], &["--dry-run"]] {
+    for args in [&["--no-goal"][..], &["--no-goal", "--dry-run"], &[]] {
         let out = fleet.spawn("agent:h/s/lead", &[&["--title", "a thing"], args].concat());
         let err = String::from_utf8_lossy(&out.stderr);
-        // It gets past the goal, as far as the checkout this test's machine does not have.
-        assert!(err.contains("no checkout of o/r"), "{args:?}: {err}");
+        assert!(!out.status.success(), "{args:?}: {err}");
+        assert!(err.contains("has not confirmed"), "{args:?}: {err}");
+        let state = fleet.state();
+        for kept in ["tasks", "queued", "spawns"] {
+            let empty = state[kept].as_object().is_none_or(|o| o.is_empty());
+            assert!(empty, "{args:?} wrote {kept}: {}", state[kept]);
+        }
     }
 }
 
@@ -1647,6 +1652,71 @@ fn a_queued_spawn_hangs_its_task_on_the_goal() {
             "{named}: {state}"
         );
     }
+}
+
+/// #3035, #3022: a queued spawn that names its goal waits while the goal is paused, and starts
+/// with its task on the goal after the resume.
+#[test]
+fn a_queued_spawn_waits_out_a_pause_of_its_goal() {
+    let lead = "agent:h/s/lead";
+    let full = r#"{"host":"h","disk_free":2000000000,"disk_total":1000000000000,"agents":0}"#;
+    let free = r#"{"host":"h","disk_free":900000000000,"disk_total":1000000000000,"agents":0}"#;
+    let goal = r#"{"goal":"goal:a","project":"s","text":"A"}"#;
+    let fleet = ReviewHub::start_by(&[
+        (lead, "goal.created", goal),
+        ("host:h", "host.health", full),
+    ]);
+    // `post` writes under the project `p`: the session the host then says it runs.
+    let toml = fleet.home.path().join("repo/.agent-fleet/fleet.toml");
+    let src = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, src.replace("session = \"s\"", "session = \"p\"")).unwrap();
+    let token = std::fs::read_to_string(fleet.token()).unwrap();
+    let press = |body: &str| {
+        let said = post(&fleet.addr, "board/goals", token.trim(), body);
+        assert!(said.0.contains("200"), "{said:?}");
+    };
+    let out = (fleet
+        .cli()
+        .args(["--as", lead, "spawn", "o/r", "--title", "fix it"]))
+    .args(["--name", "w", "--goal", "a", "--expect", "1h"])
+    .output()
+    .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    let (id, entry) = state["queued"].as_object().unwrap().iter().next().unwrap();
+    let kept: Vec<&str> = (entry["request"]["args"].as_array().unwrap().iter())
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let end = ["--no-queue", "--no-wait", "--queued", id.as_str()];
+    let retry = || {
+        let args = [&["--as", lead][..], &kept, &end].concat();
+        fleet.cli().args(args).output().unwrap()
+    };
+    // Only a goal with stages can be paused: ask first, then start without questions.
+    press(r#"{"press":"p3","do":"stages","goal":"goal:a","act":"interview"}"#);
+    press(r#"{"press":"p4","do":"stages","goal":"goal:a","act":"skip"}"#);
+    press(r#"{"press":"p1","do":"stages","goal":"goal:a","act":"pause","why":"w","ends":"e"}"#);
+    let value = serde_json::from_str(free).unwrap();
+    fleet.post(9, "host:h", "host.health", value, None);
+    let out = retry();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(69), "it waits: {err}");
+    assert!(err.contains("is paused"), "{err}");
+    assert!(
+        fleet.state()["spawns"]
+            .as_object()
+            .is_none_or(|o| o.is_empty())
+    );
+    press(r#"{"press":"p2","do":"stages","goal":"goal:a","act":"resume"}"#);
+    let out = retry();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let state = fleet.state();
+    assert_eq!(
+        state["tasks"]["task:r/w"]["goal"]["goal"], "goal:a",
+        "{state}"
+    );
 }
 
 /// #2830: the retry of a queued `--reviews` spawn starts nobody where somebody reads the READY or
@@ -3900,7 +3970,9 @@ fn the_kill_guard_holds_in_a_marked_chat() {
 #[test]
 fn a_task_is_kept_off_a_goal_and_taken_off_one() {
     const LEAD: &str = "agent:h/s/lead";
-    let fleet = ReviewHub::start(&[]);
+    // A goal from before the interview: a new one would hold the lead to one task (#3035).
+    let created = r#"{"goal":"goal:ship","project":"s","text":"ship"}"#;
+    let fleet = ReviewHub::start_by(&[("agent:h/s/lead", "goal.created", created)]);
     let run = |me: &str, args: &[&str]| {
         let out = fleet.cli().args(["--as", me]).args(args).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -3913,15 +3985,6 @@ fn a_task_is_kept_off_a_goal_and_taken_off_one() {
         said
     };
     let goal_of = |task: &str| fleet.state()["tasks"][task]["goal"]["goal"].clone();
-    ok(&[
-        "goal",
-        "add",
-        "ship",
-        "it ships",
-        "--project",
-        "s",
-        "--new-project",
-    ]);
     ok(&["task", "add", "task:s/1", "--goal", "ship"]);
     assert_eq!(goal_of("task:s/1"), "goal:ship");
     // The writer's own open work hangs on a goal: the next task would inherit it.
@@ -4317,65 +4380,5 @@ fn the_guard_of_an_antigravity_that_asks_nothing_refuses_more() {
     assert!(hook("tmux kill-server", true).contains("deny"));
     for line in ["rm -rf sub", "rm -rf \"$TMPDIR/x\"", "git status"] {
         assert_eq!(hook(line, true), "", "{line}");
-    }
-}
-
-/// #3035: rolled back to a release with the stages off, the lead who paused a goal still resumes
-/// it by the command; no other command of the stages writes.
-#[test]
-fn with_the_stages_off_goal_resume_is_written() {
-    let (board, lead) = ("human:board", "agent:h/s/lead");
-    let fleet = ReviewHub::start_by(&[
-        (
-            board,
-            "goal.created",
-            r#"{"goal":"goal:a","project":"s","text":"A"}"#,
-        ),
-        (
-            board,
-            "goal.given",
-            r#"{"goal":"goal:a","lead":"agent:h/s/lead"}"#,
-        ),
-        (
-            board,
-            "goal.workflow",
-            r#"{"goal":"goal:a","mode":"interview"}"#,
-        ),
-        (
-            lead,
-            "goal.paused",
-            r#"{"goal":"goal:a","why":"w","ends":"e"}"#,
-        ),
-    ]);
-    let run = |args: &[&str]| {
-        let out = fleet
-            .cli()
-            .args(["--as", lead])
-            .args(args)
-            .output()
-            .unwrap();
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        (out.status.success(), err)
-    };
-    let paused = |fleet: &ReviewHub| {
-        fleet.state()["goals"]["goal:a"]
-            .to_string()
-            .contains("paused")
-    };
-    assert!(paused(&fleet));
-    let (ok, err) = run(&["goal", "resume", "a"]);
-    assert!(ok, "{err}");
-    assert!(!paused(&fleet), "{}", fleet.state()["goals"]["goal:a"]);
-    let (ok, err) = run(&["goal", "pause", "a", "--why", "w", "--ends", "e"]);
-    assert!(!ok && err.contains("does not write"), "{err}");
-    let round = fleet.home.path().join("round.json");
-    let asked = r#"{"round":1,"questions":[]}"#;
-    std::fs::write(&round, asked).unwrap();
-    for args in [
-        &["goal", "stage", "a", "design"][..],
-        &["goal", "ask", "a", "--file", round.to_str().unwrap()],
-    ] {
-        let (ok, err) = run(args);
-        assert!(!ok && err.contains("does not write"), "{args:?}: {err}");
     }
 }

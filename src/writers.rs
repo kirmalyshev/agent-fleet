@@ -7,7 +7,7 @@ pub const WRITERS_ON: bool = true;
 
 /// The switch over a goal's stages (#3035), its own: off until both hubs and every host run a
 /// release that reads them. Off, the hub refuses to log any of their events.
-pub const STAGES_ON: bool = false;
+pub const STAGES_ON: bool = true;
 
 /// Refuses a command that would write `what` while the switch is off.
 pub fn require(what: &str) -> anyhow::Result<()> {
@@ -26,7 +26,7 @@ mod tests {
     #[test]
     fn what_is_new_is_written() {
         const { assert!(super::WRITERS_ON) }
-        const { assert!(!super::STAGES_ON) }
+        const { assert!(super::STAGES_ON) }
         super::require("a link").unwrap();
     }
 

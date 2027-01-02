@@ -2909,7 +2909,8 @@ async fn steps(
         println!("The services do not have the keys of your ssh agent after a restart.");
     }
     if first_end {
-        println!("\n{}", closing::IMPROVEMENTS);
+        println!("\n{}", closing::GOALS);
+        println!("{}", closing::IMPROVEMENTS);
         run::note_first_end(&ctx.paths.dir, false)?;
     }
     // Last: a test that does not pass leaves nothing else unsaid or undone.
