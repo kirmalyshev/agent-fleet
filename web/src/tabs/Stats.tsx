@@ -7,7 +7,7 @@ import {useState} from 'react';
 import type {Field, View} from '../field.ts';
 import type {Told} from '../freed.ts';
 import {kindsOf, mostOf, type Names} from '../names.ts';
-import {cardsFrom, daysIn, daysSaid, fromOf, hasDays, overviewOf, periodOf, type Did, type Span} from '../overview.ts';
+import {cardsFrom, daysIn, daysSaid, fromOf, hasDays, overviewOf, periodOf, spanSaid, type Did, type Span} from '../overview.ts';
 import {Page} from '../Page.tsx';
 import {askError, askStatus, isSettled, useAsked} from '../useAsked.ts';
 import {FieldCard} from './FieldCard.tsx';
@@ -46,7 +46,7 @@ export function StatsTab({title, board, token}: TabProps) {
   };
   // An older hub counts seven days alone.
   const hasSpans = periodOf(did, '7')?.merged !== undefined;
-  const said = (f: Field) => (span !== 'all' ? daysSaid(f.from, f.to) : did ? `Since ${daysSaid(fromOf(did, f, span), fromOf(did, f, span))}` : 'All days');
+  const said = (f: Field) => (span !== 'all' ? spanSaid(did, f) : did ? `Since ${daysSaid(fromOf(did, f, span), fromOf(did, f, span))}` : 'All days');
   // Only a hub that has no such address is an older one.
   const refused = askStatus(FIELD, token) === 404
     ? 'This hub is older than this page. Update it to see what the fleet did.'

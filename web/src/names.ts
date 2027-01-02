@@ -89,7 +89,7 @@ export function kindsOf(names: Names, today: string, period?: Period, marksFrom?
     hub('goals_open', goals_reached ? 'goals-open' : 'goals', goals_reached ? `${n(goals_open?.n ?? 0)} still open` : 'Goals, still open', `All ${n(goals_open?.n ?? 0)} goals${goals_reached ? ' still open' : ''}`, !!goals_reached),
     hub('decisions', 'decisions', 'Your decisions', `All ${n(names.lists.decisions?.n ?? 0)} decisions`),
     finished && {...finished, marked: finished.ask && asked > 0 ? `The ${n(asked)} that asked you` : undefined},
-    hub('reports', 'reports', `${n(reports?.n ?? 0)} of them ended with a report, not a change`, `All ${n(reports?.n ?? 0)} tasks and their reports`, !!finished),
+    hub('reports', 'reports', `${n(reports?.n ?? 0)} of them ended with a report, no change seen`, `All ${n(reports?.n ?? 0)} tasks and their reports`, !!finished),
     hub('changes', 'changes', 'Changes merged', `All ${n(changes?.n ?? 0)} changes`),
     hub('sent_back', 'back', `${n(sent_back?.n ?? 0)} of them first sent back by another agent`, `All ${n(sent_back?.n ?? 0)} sent back`, true),
     hub('folders', 'folders', 'Agents’ folders cleaned up', `All ${n(names.lists.folders?.n ?? 0)} agents’ folders cleaned up`),
