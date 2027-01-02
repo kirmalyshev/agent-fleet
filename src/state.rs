@@ -84,8 +84,10 @@ mod succession;
 mod sweeps;
 pub(crate) use sweeps::HadTrees;
 pub use sweeps::KeptItem;
+pub use untaken::{Asked as AskedHost, MERGE_WAIT, Untaken};
 mod tasks;
 mod tokens;
+mod untaken;
 mod windows;
 pub(crate) use asks::*;
 pub(crate) use chase::*;
@@ -135,6 +137,10 @@ pub struct State {
     /// Put beside the state by the hub that answers it; no event carries it, no fold reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub: Option<HubRuns>,
+    /// The merges asked of a host that says nothing of them (#1388), by request id. Put beside
+    /// the state by the hub that answers it, as `hub` is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub untaken: BTreeMap<String, Untaken>,
     /// The switch over a goal's stages ([`crate::writers::STAGES_ON`]) is off in the build that
     /// folded this state, the hub's where the hub answers it: a goal's stages hold nobody and are
     /// read as none ([`State::course_of`]). The fold reads it too: with it on, a stage's
