@@ -42,6 +42,7 @@ const STATE: &[&str] = &[
     "sweeps",
     "tree_claims",
     "turns",
+    "untaken",
     "updates",
     "watches",
     "woken_for",
@@ -65,7 +66,7 @@ const HOST: &[&str] = &[
     "succeeds",
     "with_cleanup",
 ];
-const BLOCKER: &[&str] = &["wake_at"];
+const BLOCKER: &[&str] = &["wake_at", "woken"];
 const ASK: &[&str] = &["passes", "project", "reference", "reminder"];
 
 fn drop_keys(of: &mut Map<String, Value>, keys: &[&str]) {
