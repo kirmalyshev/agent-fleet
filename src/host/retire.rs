@@ -1012,10 +1012,21 @@ impl Host {
         ahead: Option<u64>,
         mut why: Keep,
     ) {
-        if claim.stash_kept
-            && let Some(notes) = self.kept_patches(tree, repo, ahead)
-        {
-            why = why.saved_in(&notes);
+        if claim.stash_kept {
+            let (notes, secret) = self.kept_patches(tree, repo, ahead);
+            if let Some(secret) = secret
+                && !why.reason().contains(secret.reason())
+            {
+                use crate::sweep::Class;
+                why = match why.class() {
+                    Class::Work | Class::Plain => why.and(secret),
+                    // Its own way of being told stays.
+                    _ => why.then(&format!("; {secret}")),
+                };
+            }
+            if let Some(notes) = notes {
+                why = why.saved_in(&notes);
+            }
         }
         let b = if why.class() == crate::sweep::Class::Quiet && !claim.floor {
             0
@@ -1478,6 +1489,11 @@ impl Host {
                 rep.freed += freed;
                 rep.measured += clean.measured + clean.extra_measured + clean.cache_measured;
                 rep.cleared.absorb(&clean.cleared);
+                // A second tree that stays over unsaved work is a kept tree like any other.
+                for (x, why) in &clean.for_lead {
+                    let size = crate::sweep::measured_size(x).await;
+                    rep.keep(scan::real(&x.to_string_lossy()), size, Keep::work(why));
+                }
                 let tail = clean.text();
                 rep.removed.push(format!(
                     "{t} ({:.1} GB){stash}{}",
@@ -1509,12 +1525,21 @@ impl Host {
     /// What a kept extra tree still leaves behind (#442): its unpushed commits as a `git am`
     /// patch and its uncommitted work as a `git apply` one, under the stash root — the tree
     /// is never the only copy of either. The same two fixed filenames are rewritten each scan,
-    /// so a long-kept tree never piles patches up. `None` when nothing wrote.
-    fn kept_patches(&self, tree: &Path, repo: &str, ahead: Option<u64>) -> Option<String> {
+    /// so a long-kept tree never piles patches up. The first is what was written, if anything;
+    /// the second why the changes were not: nobody let a patch hold a secret (#2567).
+    fn kept_patches(
+        &self,
+        tree: &Path,
+        repo: &str,
+        ahead: Option<u64>,
+    ) -> (Option<String>, Option<Keep>) {
         let ahead = ahead.or_else(|| {
             crate::worktree::git(tree, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
                 .and_then(|a| a.trim().parse::<u64>().ok())
-        })?;
+        });
+        let Some(ahead) = ahead else {
+            return (None, None);
+        };
         let cfg = (Path::new(repo).join(".agent-fleet/fleet.toml").exists()
             || self
                 .cfg
@@ -1524,12 +1549,13 @@ impl Host {
         .then(|| crate::fleet_config::load_in(Path::new(repo), self.cfg.config_dir.as_deref()))
         .and_then(|r| r.ok().map(|(c, _)| c));
         let home = crate::tmpdir::home();
-        let patches = crate::retire::patches_dir(
+        let Ok(patches) = crate::retire::patches_dir(
             cfg.as_ref().and_then(|c| c.retire_patches.as_deref()),
             home.as_deref(),
             &self.cfg.data_dir,
-        )
-        .ok()?;
+        ) else {
+            return (None, None);
+        };
         let b = crate::retire::branch_of(tree);
         let name = if b.is_empty() {
             tree.file_name()
@@ -1546,8 +1572,13 @@ impl Host {
             wrote.push(format!("{ahead} commit(s) in {}", f.display()));
         }
         let base = cfg.as_ref().map_or("origin/main", |c| c.base.as_str());
-        if let Ok(found) = crate::retire::changes(tree, base, &b, false)
-            && !found.is_empty()
+        let found = crate::retire::changes(tree, base, &b, false).unwrap_or_default();
+        let secret = match found.is_empty() {
+            true => None,
+            false => crate::retire::kept_for_secret(tree).unwrap_or_else(Some),
+        };
+        if !found.is_empty()
+            && secret.is_none()
             && let Ok(f) = crate::retire::save_patch(tree, &patches, &name, &found)
         {
             let fix = |f: PathBuf, what: &str| {
@@ -1563,7 +1594,7 @@ impl Host {
             };
             wrote.push(format!("changes in {fixed}"));
         }
-        (!wrote.is_empty()).then(|| wrote.join(" and "))
+        ((!wrote.is_empty()).then(|| wrote.join(" and ")), secret)
     }
 
     /// A due sweep's retire of dead agents' own worktrees (#438), one `removed`/`kept` line
@@ -1847,7 +1878,7 @@ impl Host {
                 born,
                 siblings: !ownerless,
                 stash_kept: ownerless,
-                decide: (!ownerless && !lost).then_some(crate::retire::Decide::Stash),
+                decide: (!ownerless && !lost).then_some(crate::retire::Decide::Sweep),
                 floor,
             };
             // Its lines are its owner's lead's (#456): the first owner a spawn record names.
@@ -1951,7 +1982,7 @@ impl Host {
                 born,
                 siblings: false,
                 stash_kept: true,
-                decide: Some(crate::retire::Decide::Stash),
+                decide: Some(crate::retire::Decide::Sweep),
                 floor: false,
             };
             self.retire_tree(rep, &mut cx, &tree, &t, &repo, &claim)
@@ -4715,6 +4746,253 @@ mod tests {
             assert_eq!(std::fs::read_to_string(new).unwrap(), "never added\n");
             assert!(kept.iter().any(|w| w.contains(why)), "{case}: {kept:?}");
         }
+    }
+
+    /// An ended agent's tree the sweep takes, in a checkout that ignores `.env`, notes and
+    /// pictures and whose last commit has `app/.env` and `conf.txt`.
+    /// `extra`: one it made beside its own, which no spawn names.
+    async fn ended_tree(dir: &Path, extra: bool) -> (Arc<Host>, PathBuf, PathBuf) {
+        fn nobody(
+            _: &Path,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<scan::Probe, String>> + Send + '_>>
+        {
+            Box::pin(async { Ok(scan::Probe::default()) })
+        }
+        let host = dead_host(dir, crate::sweep::roomy_fs).await;
+        host.dead_probe.set(nobody).unwrap();
+        let (co, wt) = match extra {
+            true => repo_tree(dir, "ended-1"),
+            false => down_agents_tree(&host, dir, "ended-1", "pane closed", 7),
+        };
+        std::fs::create_dir(wt.join("app")).unwrap();
+        std::fs::write(wt.join("app/.env"), "KEY=old\n").unwrap();
+        std::fs::write(wt.join("conf.txt"), "old\n").unwrap();
+        in_git(&wt, &["add", "."]);
+        in_git(&wt, &["commit", "-qm", "files"]);
+        in_git(&wt, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let exclude = co.join(".git/info/exclude");
+        std::fs::write(exclude, "/.env\n*.md\n*.png\n").unwrap();
+        crate::sweep::made_long_ago(&wt);
+        (host, co, wt)
+    }
+
+    fn in_git(at: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .current_dir(at)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// What the dead pass says of `wt`, or, for an `extra` tree, the pass over the trees a
+    /// retired agent leaves.
+    async fn swept(
+        host: &Host,
+        co: &Path,
+        wt: &Path,
+        extra: bool,
+        floor: bool,
+    ) -> crate::sweep::Report {
+        let tree = wt.to_string_lossy().into_owned();
+        let mut rep = crate::sweep::Report::default();
+        if extra {
+            let dv = "agent:h/s/other";
+            crate::sweep::mark(&tree, dv);
+            let attr = BTreeMap::from([(dv.to_string(), BTreeSet::from([tree]))]);
+            host.reap_extras(&mut rep, &attr, &BTreeSet::new(), dv)
+                .await;
+            return rep;
+        }
+        let made = [(wt.to_path_buf(), co.to_string_lossy().into_owned())];
+        let mut by_lead = BTreeMap::new();
+        let after = Duration::from_secs(3600);
+        host.retire_dead(&mut by_lead, &made, after, floor, |_: &str| vec![])
+            .await;
+        by_lead.into_values().for_each(|r| rep.absorb(r));
+        rep
+    }
+
+    /// #2567: the folder of an ended agent goes, and the report names what git ignored in it.
+    #[tokio::test]
+    async fn an_ended_agents_tree_goes_and_its_unlike_ignored_files_are_named() {
+        for dirty in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (host, co, wt) = ended_tree(&root, false).await;
+            std::fs::write(co.join(".env"), "KEY=hers").unwrap();
+            std::fs::write(co.join("same.md"), "KEY").unwrap();
+            for f in [".env", "same.md", "told.md", "shot.png"] {
+                std::fs::write(wt.join(f), "KEY").unwrap();
+            }
+            if dirty {
+                std::fs::write(wt.join("conf.txt"), "new\n").unwrap();
+            }
+            let rep = swept(&host, &co, &wt, false, false).await;
+            assert!(!wt.exists(), "dirty {dirty}: {rep:?}");
+            assert_eq!(patches(&root).len(), usize::from(dirty), "{rep:?}");
+            let said = rep.removed.join("\n");
+            let named = r#"ignored files unlike the checkout's went with it: ".env" differs, "told.md" only there, "shot.png" only there"#;
+            assert!(said.contains(named), "dirty {dirty}: {said}");
+            assert!(!said.contains("KEY") && !said.contains("same.md"), "{said}");
+        }
+    }
+
+    /// #2567: nobody decided, so no patch holds a new or changed secret: its folder stays, in
+    /// either pass and whatever else keeps it. A deleted secret holds nothing new.
+    #[tokio::test]
+    async fn a_new_or_changed_secret_keeps_an_ended_agents_tree_and_is_in_no_patch() {
+        type Make = fn(&Path);
+        const MINE: &str = "KEY=mine\n";
+        let cases: [(&str, Make, bool); 5] = [
+            (
+                "my.pem",
+                |wt| std::fs::write(wt.join("my.pem"), MINE).unwrap(),
+                true,
+            ),
+            (
+                "app/.env",
+                |wt| std::fs::write(wt.join("app/.env"), MINE).unwrap(),
+                true,
+            ),
+            (
+                // In the index alone.
+                "app/.env",
+                |wt| {
+                    std::fs::write(wt.join("app/.env"), MINE).unwrap();
+                    in_git(wt, &["add", "app/.env"]);
+                    std::fs::write(wt.join("app/.env"), "KEY=old\n").unwrap();
+                },
+                true,
+            ),
+            (
+                // Something else keeps it too.
+                "my.pem",
+                |wt| {
+                    in_git(wt, &["commit", "-q", "--allow-empty", "-m", "unpushed"]);
+                    std::fs::write(wt.join("my.pem"), MINE).unwrap();
+                },
+                true,
+            ),
+            (
+                "deleted",
+                |wt| std::fs::remove_file(wt.join("app/.env")).unwrap(),
+                false,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (n, (file, make, stays)) in cases.into_iter().enumerate() {
+            for extra in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let (host, co, wt) = ended_tree(&root, extra).await;
+                make(&wt);
+                let rep = swept(&host, &co, &wt, extra, false).await;
+                let held = patches(&root)
+                    .iter()
+                    .any(|p| std::fs::read_to_string(p).unwrap().contains("KEY=mine"));
+                let kept: String = rep.kept.iter().map(|(_, _, why)| why.to_string()).collect();
+                let unpushed = kept.contains("no remote");
+                let named = kept.contains(&format!("{file:?}")) || (unpushed && !extra);
+                let right = match stays {
+                    true => wt.exists() && !held && named && !kept.contains("KEY"),
+                    false => !wt.exists() && patches(&root).len() == 1,
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{n} {file} extra {extra}: stays {}, in a patch {held}, {rep:?}",
+                        wt.exists()
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Under the disk floor too; told once, and by the command the text names it goes, with a
+    /// spawn on record or the fleet's mark in the tree alone.
+    #[tokio::test]
+    async fn a_tree_kept_for_a_secret_is_told_once_and_its_lead_can_end_it() {
+        for extra in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (host, co, wt) = ended_tree(&root, extra).await;
+            let t = wt.to_string_lossy().into_owned();
+            std::fs::write(wt.join("conf.txt"), "new\n").unwrap();
+            std::fs::write(wt.join("my.pem"), "KEY=mine\n").unwrap();
+            let rep = swept(&host, &co, &wt, extra, false).await;
+            let first = crate::sweep::select_told(&rep, &HashSet::new());
+            let said = first.info.notice("due");
+            let way = format!("agent-fleet retire --worktree {t} --decide=stash|keep");
+            assert!(
+                said.contains(r#""my.pem""#) && said.contains(&way),
+                "{said}"
+            );
+            // One change more is no other reason.
+            std::fs::write(wt.join("more.txt"), "new\n").unwrap();
+            let rep = swept(&host, &co, &wt, extra, !extra).await;
+            assert_eq!(rep.kept.len(), 1, "{rep:?}");
+            let told = first.keys.into_iter().collect();
+            let again = crate::sweep::select_told(&rep, &told);
+            assert!(again.keys.is_empty() && again.asks.is_empty(), "{again:?}");
+
+            let state = host.view().unwrap().state.clone();
+            let data = root.join("data");
+            let by_path = async |decide| {
+                crate::retire::run_path(&crate::retire::PathArgs {
+                    state: &state,
+                    wt: &t,
+                    host: "h",
+                    decide: Some(decide),
+                    machine: None,
+                    data_dir: &data,
+                    rule: false,
+                    given_up: None,
+                    persons_yes: false,
+                    prs: &|_: &str| vec![],
+                })
+                .await
+            };
+            let kept = by_path(crate::retire::Decide::Keep).await;
+            assert!(wt.exists(), "{}", kept.text);
+            assert_eq!(
+                kept.outcome,
+                crate::event::RetireOutcome::Kept,
+                "{}",
+                kept.text
+            );
+            let gone = by_path(crate::retire::Decide::Stash).await;
+            assert!(!wt.exists(), "extra {extra}: {}", gone.text);
+            let held = patches(&data);
+            let text = std::fs::read_to_string(&held[0]).unwrap();
+            assert!(text.contains("+KEY=mine"), "the lead said so: {text}");
+        }
+    }
+
+    /// The name-matched second tree that stays behind its agent's own is told as a kept one.
+    #[tokio::test]
+    async fn a_second_tree_kept_for_a_secret_is_a_kept_tree_of_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, co, wt) = ended_tree(&root, false).await;
+        let two = root.join("ended-1-two");
+        in_git(
+            &co,
+            &["worktree", "add", "-q", "-b", "two", two.to_str().unwrap()],
+        );
+        crate::sweep::mark(&two.to_string_lossy(), "agent:h/s/ended-1");
+        crate::sweep::made_long_ago(&two);
+        std::fs::write(two.join("my.pem"), "KEY=mine\n").unwrap();
+        let rep = swept(&host, &co, &wt, false, false).await;
+        assert!(!wt.exists() && two.join("my.pem").exists(), "{rep:?}");
+        assert_eq!(rep.kept.len(), 1, "{rep:?}");
+        let (path, _, why) = &rep.kept[0];
+        assert!(
+            path.ends_with("ended-1-two") && why.contains("my.pem"),
+            "{rep:?}"
+        );
+        assert!(patches(&root).is_empty());
     }
 
     #[tokio::test]
