@@ -118,7 +118,7 @@ fn what_waits_for_our_own_work_is_one_line_a_reason() {
         "with no time last"
     );
     assert_eq!(
-        of("task")["tasks"][0]["what"],
+        of("task")["tasks"][0]["after"],
         "Task 6",
         "the one before it"
     );

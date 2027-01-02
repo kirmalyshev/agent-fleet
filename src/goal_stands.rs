@@ -550,13 +550,17 @@ fn handed_in(
     .min_by_key(|(_, at)| *at)
 }
 
-/// What of `goal` waits for the operator: since when, what, and its id.
 /// The blocker of the open task `id` that the operator has to end.
 fn step(s: &State, id: &str, t: &Task) -> Option<String> {
-    let (blocker, _, kind, _) = s.blocker_of(id).filter(|_| !t.state().is_terminal())?;
+    // Asked first: most tasks of a goal have ended, and `blocker_of` goes over all blockers.
+    if t.state().is_terminal() {
+        return None;
+    }
+    let (blocker, _, kind, _) = s.blocker_of(id)?;
     (kind == TaskWaitKind::Operator).then(|| blocker.to_string())
 }
 
+/// What of `goal` waits for the operator: since when, what, and its id.
 fn for_operator(s: &State, goal: &str) -> Vec<(DateTime<Utc>, What, String)> {
     let mut out = Vec::new();
     for (id, a) in &s.asks {
