@@ -293,6 +293,7 @@ fn a_long_title_is_cut_and_a_goal_is_named_by_its_id_when_that_says_something() 
         to: None,
         title: Some(title.into()),
     });
+    l.s.follows_renames("h");
     l.say(LEAD, renamed, Some("task:p/1"));
     let goal = l.order()["goals"][0].clone();
     let short = "Хлеб продаётся на сайте, и заказ оплачивают на одной…";
