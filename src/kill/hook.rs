@@ -1845,6 +1845,7 @@ pub(super) mod tests {
                 "hook signal",
                 "hook answered",
                 "hook look",
+                "hook brief",
                 "hook mail",
                 "hook unread",
                 "tell",
