@@ -894,6 +894,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         in_place,
         expect: Some(expect),
         mcp: mcp.clone(),
+        needs: None,
         why: d.why.clone(),
     };
     // An earlier run of this name may have left its task finished; this one opens it again.

@@ -1496,6 +1496,7 @@ impl Host {
                 renames: Some(self.cfg.mux.renames()),
                 // This build folds a succession (#1356).
                 succeeds: Some(true),
+                gives: None,
                 scanned_at: None,
                 heavy_running: None,
                 heavy: None,
@@ -1661,6 +1662,7 @@ impl Host {
                 renames: Some(self.cfg.mux.renames()),
                 // This build folds a succession (#1356).
                 succeeds: Some(true),
+                gives: None,
                 scanned_at,
                 heavy_running: self
                     .cfg
@@ -7193,6 +7195,7 @@ pub(crate) mod tests {
                     behind_since: None,
                     renames: None,
                     succeeds: None,
+                    gives: None,
                     scanned_at: None,
                     heavy_running: None,
                     heavy: None,

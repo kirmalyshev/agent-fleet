@@ -504,6 +504,7 @@ pub(crate) mod tests {
                 takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
+                needs: None,
                 why: "test".into(),
             },
             "agent:h/s/coord".into(),

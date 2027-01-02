@@ -364,6 +364,85 @@
           ],
           "type": "object"
         },
+        "AgentTools": {
+          "additionalProperties": false,
+          "description": "What an agent's program was started with, and what was left out (#3377): names only, never a\nvariable, the value of an argument or the path of a file that holds a key. Written by its host\nat a start and a restart. Read now, written by nothing yet.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "browser": {
+              "description": "The browser tools it has, by name; empty: none.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "folders": {
+              "description": "The folders it was given to read.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "permissions": {
+              "description": "The permission level, in the words of `Asking::level`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile": {
+              "description": "Absent, as each field here: the host cannot tell.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "servers": {
+              "description": "The MCP servers it has, by name.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "session": {
+              "description": "The `agent.up` id it is about; the fold refuses another session's.",
+              "type": "string"
+            },
+            "without": {
+              "description": "What the machine has and the agent does not.",
+              "items": {
+                "$ref": "#/$defs/Without"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "agent",
+            "host",
+            "session"
+          ],
+          "type": "object"
+        },
         "AgentUnmanaged": {
           "additionalProperties": false,
           "description": "An agent program running outside every herdr pane tree on `host`, reported by the host's\nprocess scan. `procs: 0`-style clearing: the next scan without it sends the same event minus\n`program`.",
@@ -2483,6 +2562,13 @@
               "minimum": 0,
               "type": "integer"
             },
+            "gives": {
+              "description": "The host does what `needs` of a spawn and `more` of a restart ask (#3377). Absent from a\nhost that refuses both. Read now, written by nothing yet.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "heavy": {
               "anyOf": [
                 {
@@ -3293,6 +3379,34 @@
           ],
           "type": "object"
         },
+        "More": {
+          "additionalProperties": false,
+          "description": "What a restart changes besides the MCP servers it adds.",
+          "properties": {
+            "drop_folders": {
+              "description": "Folders that were given and are taken back.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "drop_servers": {
+              "description": "MCP servers that were given and are taken back, by exact name.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "folders": {
+              "description": "Folders on the agent's host that it may read from now on.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
         "MsgDelivered": {
           "additionalProperties": false,
           "description": "The `msg.sent` named by `re` reached the agent, which then turned `observed`.",
@@ -3395,6 +3509,24 @@
             "ref",
             "text"
           ],
+          "type": "object"
+        },
+        "Needs": {
+          "additionalProperties": false,
+          "description": "What a spawn's work needs besides its MCP servers.",
+          "properties": {
+            "browser": {
+              "description": "Browser tools.",
+              "type": "boolean"
+            },
+            "folders": {
+              "description": "Folders on the agent's host that it may read.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
           "type": "object"
         },
         "PaneRefused": {
@@ -4375,6 +4507,17 @@
               },
               "type": "array"
             },
+            "more": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/More"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What else changes in what the agent may use (#3377). Read now, written by nothing yet: a\nhost that reads it and cannot do it refuses the restart."
+            },
             "widen": {
               "anyOf": [
                 {
@@ -4942,6 +5085,17 @@
             "name": {
               "description": "The agent's name in its session.",
               "type": "string"
+            },
+            "needs": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Needs"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the work needs besides, which the host checks before it makes anything (#3377). Read\nnow, written by nothing yet: a host that reads it and cannot check it refuses the spawn."
             },
             "profile": {
               "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`,\n`env` and the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
@@ -6058,6 +6212,26 @@
           ],
           "type": "object"
         },
+        "Without": {
+          "additionalProperties": false,
+          "description": "One tool an agent was started without.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "setting": {
+              "description": "The setting that took it away, e.g. `profiles.<name>.browser`; absent: nobody named it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
         "WorkflowMode": {
           "enum": [
             "interview",
@@ -6357,6 +6531,22 @@
             },
             "type": {
               "const": "agent.cleared",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AgentTools"
+            },
+            "type": {
+              "const": "agent.tools",
               "type": "string"
             }
           },
@@ -11506,6 +11696,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "gives": {
+              "description": "Its last `host.health` said it does what a spawn's `needs` and a restart's `more` ask\n(#3377).",
+              "type": "boolean"
+            },
             "heavy": {
               "anyOf": [
                 {
@@ -12466,6 +12660,24 @@
           ],
           "type": "object"
         },
+        "LeftOut": {
+          "description": "One tool the agent does not have, and the setting that took it away.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "setting": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
         "Level": {
           "description": "An agent's declared level of responsibility, low to high.",
           "enum": [
@@ -13236,6 +13448,34 @@
           ],
           "type": "object"
         },
+        "More": {
+          "additionalProperties": false,
+          "description": "What a restart changes besides the MCP servers it adds.",
+          "properties": {
+            "drop_folders": {
+              "description": "Folders that were given and are taken back.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "drop_servers": {
+              "description": "MCP servers that were given and are taken back, by exact name.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "folders": {
+              "description": "Folders on the agent's host that it may read from now on.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
         "NameMove": {
           "description": "Whose name the replacement runs under (#1356).",
           "oneOf": [
@@ -13275,6 +13515,24 @@
             "by",
             "at"
           ],
+          "type": "object"
+        },
+        "Needs": {
+          "additionalProperties": false,
+          "description": "What a spawn's work needs besides its MCP servers.",
+          "properties": {
+            "browser": {
+              "description": "Browser tools.",
+              "type": "boolean"
+            },
+            "folders": {
+              "description": "Folders on the agent's host that it may read.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
           "type": "object"
         },
         "NeverStarted": {
@@ -15638,6 +15896,17 @@
               },
               "type": "array"
             },
+            "more": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/More"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What else changes in what the agent may use (#3377). Read now, written by nothing yet: a\nhost that reads it and cannot do it refuses the restart."
+            },
             "widen": {
               "anyOf": [
                 {
@@ -16696,6 +16965,17 @@
             "name": {
               "description": "The agent's name in its session.",
               "type": "string"
+            },
+            "needs": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Needs"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the work needs besides, which the host checks before it makes anything (#3377). Read\nnow, written by nothing yet: a host that reads it and cannot check it refuses the spawn."
             },
             "profile": {
               "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`,\n`env` and the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
@@ -17956,6 +18236,70 @@
               "type": "object"
             }
           ]
+        },
+        "Tools": {
+          "description": "The state's own type, not the event's: an older binary loads a newer snapshot, so this one\ntakes fields it does not know. `None`: the host could not tell.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "browser": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "folders": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "permissions": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "servers": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "without": {
+              "items": {
+                "$ref": "#/$defs/LeftOut"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "at"
+          ],
+          "type": "object"
         },
         "TreeAreas": {
           "description": "What one report's tree changes.",
@@ -19878,6 +20222,13 @@
           },
           "default": {},
           "description": "When anyone but a host last told each agent anything: new work after a `MERGED`, so\n`auto_retire` waits for a fresh report. Gone when its life ends.",
+          "type": "object"
+        },
+        "tools": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Tools"
+          },
+          "description": "What each up agent was started with, as its host said it last (#3377). Gone when its life\nends.",
           "type": "object"
         },
         "tree_claims": {

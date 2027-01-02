@@ -7559,6 +7559,7 @@ mod tests {
                 takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
+                needs: None,
                 why: String::new(),
             },
             "agent:h/s/q".into(),

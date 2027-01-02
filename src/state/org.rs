@@ -11,7 +11,7 @@ pub const RENAME: &str = "rename";
 
 /// The state fields that hold what a session said, was told and left of its presence: all that a
 /// herdr pane renamed for a while leaves under the other name (#1533).
-const SESSION_RECORDS: [&str; 15] = [
+const SESSION_RECORDS: [&str; 16] = [
     "mail",
     "owed",
     "recent_tells",
@@ -27,6 +27,7 @@ const SESSION_RECORDS: [&str; 15] = [
     "context_dropped",
     "resets",
     "tokens",
+    "tools",
 ];
 
 fn cannot_rename(e: serde_json::Error) -> String {
@@ -302,6 +303,7 @@ impl State {
             Known::AgentState(d) => earlier(&mut d.agent, d.session.as_deref()),
             Known::AgentDown(d) => earlier(&mut d.agent, d.session.as_deref()),
             Known::AgentUsage(d) => earlier(&mut d.agent, d.session.as_deref()),
+            Known::AgentTools(d) => earlier(&mut d.agent, Some(&d.session)),
             _ => {}
         }
         match &mut e.body {
@@ -309,6 +311,7 @@ impl State {
             Known::MsgDelivered(m) => swap(&mut m.to),
             Known::DepAdded(d) | Known::DepRemoved(d) => swap(&mut d.on),
             Known::AgentCleared(d) => swap(&mut d.agent),
+            Known::AgentTools(d) => swap(&mut d.agent),
             Known::GoalGiven(d) => swap(&mut d.lead),
             Known::BlockerRaised(d) => {
                 if let Some(agent) = d.agent.as_mut() {

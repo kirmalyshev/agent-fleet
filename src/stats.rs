@@ -610,6 +610,7 @@ mod tests {
             behind_since: None,
             renames: None,
             succeeds: None,
+            gives: None,
             scanned_at: None,
             heavy_running: None,
             heavy: None,

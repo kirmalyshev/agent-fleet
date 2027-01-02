@@ -21,9 +21,10 @@ pub const BOARD_TASK: &str = "TASK";
 pub(crate) const PASSES: &str = "GO";
 /// The reports that come all day and touch no task and no board work, nine events in ten:
 /// `finished_at` is not worked out after them. A type not named here is worked out.
-const PASSED_OVER: [&str; 11] = [
+const PASSED_OVER: [&str; 12] = [
     "agent.seen",
     "agent.state",
+    "agent.tools",
     "agent.usage",
     "agent.signal",
     "agent.quota",
@@ -1295,6 +1296,7 @@ mod tests {
             Known::AgentSeen(of(json!({"agent": A, "session": "x", "state": "working"}))),
             Known::AgentState(of(json!({"agent": A, "state": "idle"}))),
             Known::AgentUsage(of(json!({"agent": A}))),
+            Known::AgentTools(of(json!({"agent": A, "host": "h", "session": "x"}))),
             Known::AgentSignal(of(
                 json!({"agent": A, "program": "claude", "signal": "stop"}),
             )),

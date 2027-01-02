@@ -1359,6 +1359,7 @@ profile = "devin"
             held: None,
             renames: false,
             succeeds: false,
+            gives: false,
             scanned_at: None,
             heavy_running: None,
             heavy: None,
@@ -1717,6 +1718,7 @@ host = ["rule-a", "rule-b"]
             takes_name: None,
             in_place: false,
             mcp: Vec::new(),
+            needs: None,
             why: String::new(),
         };
         let at = |t| crate::state::Spawn::requested(req.clone(), "a".into(), "o/r".into(), t);
@@ -1814,6 +1816,7 @@ profile = "work"
                 takes_name: None,
                 in_place: false,
                 mcp: Vec::new(),
+                needs: None,
                 why: String::new(),
             };
             s.apply(
@@ -2014,6 +2017,7 @@ profile = ["devin", "codex", "agy"]
                 takes_name: None,
                 in_place: false,
                 mcp: Vec::new(),
+                needs: None,
                 why: String::new(),
             };
             let req_ev = Envelope::new(

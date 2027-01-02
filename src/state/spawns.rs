@@ -1236,6 +1236,7 @@ impl State {
             in_place: d.worktree.is_none(),
             expect: None,
             mcp: Vec::new(),
+            needs: None,
             why: "adopted: started by hand".into(),
         };
         let mut sp = Spawn::requested(request, e.actor.id.clone(), e.project.clone(), e.ts);

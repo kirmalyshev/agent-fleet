@@ -7897,6 +7897,7 @@ mod tests {
             takes_name: None,
             expect: None,
             mcp: Vec::new(),
+            needs: None,
             why: "why".into(),
         }
     }
@@ -8532,6 +8533,7 @@ console.log("ok");
                 held: None,
                 renames: true,
                 succeeds: true,
+                gives: false,
                 scanned_at: None,
                 heavy_running: None,
                 heavy: None,

@@ -796,6 +796,7 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
             host: up.host.clone(),
             mcp: mcp.clone(),
             widen: None,
+            more: None,
         });
         let e = Envelope::new(by.clone(), &ctx.cli.project, body);
         let request = e.id.clone();

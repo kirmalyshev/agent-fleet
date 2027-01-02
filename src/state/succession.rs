@@ -365,6 +365,7 @@ impl State {
             resets,
             context,
             context_dropped,
+            tools,
             up_in,
         );
         // The working id it was spawned under is its scratch dir, not the successor's (#1634).
@@ -743,6 +744,46 @@ pub(crate) mod tests {
         assert_eq!(f.s.roles[NAME].lead.as_deref(), Some(boss));
         assert_eq!(f.s.tasks["task:r/7"].owner(), Some(NAME));
         assert_eq!(f.s.roles["agent:h/s/worker"].lead.as_deref(), Some(NAME));
+    }
+
+    /// What `agent`'s host says it was started with, for the session that is up (#3377).
+    fn says_tools(f: &mut Fleet, agent: &str, server: &str) {
+        let session = f.s.agents[agent].session.clone();
+        let body = serde_json::json!({ "type": "agent.tools", "data": { "agent": agent,
+            "host": "h", "session": session, "servers": [server] } });
+        f.fold(HOST, serde_json::from_value(body).unwrap(), None);
+        assert_eq!(servers(f, agent), Some(vec![server.to_string()]));
+    }
+
+    fn servers(f: &Fleet, agent: &str) -> Option<Vec<String>> {
+        f.s.tools.get(agent)?.servers.clone()
+    }
+
+    #[test]
+    fn each_keeps_the_tools_it_was_started_with_when_the_successor_takes_the_name() {
+        let (mut f, _) = Fleet::lead();
+        says_tools(&mut f, NAME, "old");
+        f.due("w1");
+        says_tools(&mut f, NEXT, "new");
+        let e = f.take("w1");
+        f.s.apply(&e);
+        assert_eq!(f.s.agents[NAME].pane.as_deref(), Some("w1"));
+        assert_eq!(servers(&f, NAME), Some(vec!["new".to_string()]));
+        assert_eq!(servers(&f, PREV), Some(vec!["old".to_string()]));
+        assert!(!f.s.tools.contains_key(NEXT));
+    }
+
+    /// The name never shows what its earlier holder was started with.
+    #[test]
+    fn a_successor_whose_tools_are_not_said_yet_has_none_under_the_name() {
+        let (mut f, _) = Fleet::lead();
+        says_tools(&mut f, NAME, "old");
+        f.due("w1");
+        let e = f.take("w1");
+        f.s.apply(&e);
+        assert_eq!(f.s.agents[NAME].pane.as_deref(), Some("w1"));
+        assert_eq!(servers(&f, NAME), None);
+        assert_eq!(servers(&f, PREV), Some(vec!["old".to_string()]));
     }
 
     /// #2923: an agent past a prompt held every rename of the fleet back, and after a restart

@@ -4553,6 +4553,7 @@ mod tests {
                 takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
+                needs: None,
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {}; profile devin has review = \"sonnet\"",
                     &sha[..8]
@@ -4602,6 +4603,7 @@ mod tests {
                 takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
+                needs: None,
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {}; profile devin has review = \"sonnet\"",
                     &sha[..8]
@@ -4670,6 +4672,7 @@ mod tests {
                 takes_name: None,
                 expect: None,
                 mcp: Vec::new(),
+                needs: None,
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
                 ),
