@@ -749,6 +749,7 @@ impl Hub {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
+        self.refuses_unchecked(&e)?;
         self.refuses_close(&e)?;
         self.refuses_answer(&e)?;
         self.refuses_skip(&e)?;

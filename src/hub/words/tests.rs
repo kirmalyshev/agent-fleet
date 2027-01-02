@@ -881,3 +881,59 @@ fn a_dictating_line_from_before_their_no_accepts_nothing() {
     let old: crate::state::Goal = serde_json::from_value(old).unwrap();
     assert_eq!((old.words_refused, old.asked_first), (None, None));
 }
+
+/// #3306: until their checks are built no writer gets `said` or `goal_yes` into the log. The
+/// fold takes them.
+#[test]
+fn a_field_with_no_check_yet_is_taken_from_no_writer() {
+    let writes = [
+        (
+            "ask.answered",
+            serde_json::json!({"answer": "y", "msg": "m", "said": "w"}),
+        ),
+        (
+            "goal.accepted",
+            serde_json::json!({"goal": "goal:a", "version": 1, "said": "w"}),
+        ),
+        (
+            "goal.resumed",
+            serde_json::json!({"goal": "goal:a", "said": "w"}),
+        ),
+        (
+            "goal.ordered",
+            serde_json::json!({"goal": "goal:a", "said": "w"}),
+        ),
+        (
+            "project.ordered",
+            serde_json::json!({"project": "p", "said": "w"}),
+        ),
+        (
+            "proposal.accepted",
+            serde_json::json!({"proposal": "x", "said": "w"}),
+        ),
+        ("decision.struck", serde_json::json!({"said": "w"})),
+        (
+            "ask.raised",
+            serde_json::json!({"question": "?", "goal_yes": {"option": "y", "goal": "goal:a"}}),
+        ),
+    ];
+    let mut h = hub(false);
+    for (kind, data) in writes {
+        let body: Known =
+            serde_json::from_value(serde_json::json!({"type": kind, "data": data})).unwrap();
+        let mut e = Envelope::new(agent(ROOT), "project:p", body);
+        e.re = Some(e.id.clone());
+        h.state.apply(&e.clone().into_event());
+        assert!(h.refuses_unchecked(&e).is_err(), "{kind}");
+        // The person's alone so far: no agent writes these at all.
+        if ["goal.accepted", "decision.struck"].contains(&kind) {
+            continue;
+        }
+        let raw = serde_json::to_value(e).unwrap();
+        let got = h.submit_as(&raw, &Scope::Shared(Arc::default()));
+        match got {
+            Err(Reject::BadRequest(why)) => assert!(why.contains("yet"), "{kind}: {why}"),
+            other => panic!("{kind}: {:?}", other.map(|a| a.id)),
+        }
+    }
+}

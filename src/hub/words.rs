@@ -217,6 +217,29 @@ impl Hub {
         typed_answer(&ask.options, &said)
     }
 
+    /// The fields whose checks are not built yet (#3306): read by every reader, and taken from
+    /// no writer, so that no unchecked words get into the log.
+    pub(super) fn refuses_unchecked(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
+        let field = match &e.body {
+            Known::AskAnswered(d) => d.said.as_ref().map(|_| "said"),
+            Known::GoalAccepted(d) => d.said.as_ref().map(|_| "said"),
+            Known::GoalResumed(d) => d.said.as_ref().map(|_| "said"),
+            Known::GoalOrdered(d) => d.said.as_ref().map(|_| "said"),
+            Known::ProjectOrdered(d) => d.said.as_ref().map(|_| "said"),
+            Known::ProposalAccepted(d) => d.said.as_ref().map(|_| "said"),
+            Known::DecisionStruck(d) => d.said.as_ref().map(|_| "said"),
+            Known::AskRaised(d) => d.goal_yes.as_ref().map(|_| "goal_yes"),
+            _ => None,
+        };
+        match field {
+            Some(field) => Err(Reject::BadRequest(format!(
+                "this hub does not take `{field}` on {} yet",
+                e.body.type_name()
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// A goal an agent ends: the coordinator alone, on words the person wrote. A proposed goal
     /// may be dropped without any, as before.
     pub(super) fn refuses_close(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
