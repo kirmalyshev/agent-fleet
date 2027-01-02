@@ -2694,11 +2694,11 @@ pub struct AskRaised {
     /// `State::refuses_builds` says which the hub takes. Read now, written once every host
     /// reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub builds: Option<Builds>,
+    pub builds: Option<Box<Builds>>,
     /// The one option that is a yes to a goal or to new words of it, and to which (#3306).
     /// Built like `merge_yes`. Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal_yes: Option<GoalYes>,
+    pub goal_yes: Option<Box<GoalYes>>,
 }
 
 /// Work the operator is asked for: `option`, alone or with a note behind it, agrees to each of

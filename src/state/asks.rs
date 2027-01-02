@@ -1679,7 +1679,7 @@ impl State {
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
                         merge_yes: d.merge_yes.clone(),
-                        builds: d.builds.clone(),
+                        builds: d.builds.as_deref().cloned(),
                         reminder: Reminder::default(),
                         since: ts,
                     }),
