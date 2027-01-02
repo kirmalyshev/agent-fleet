@@ -17,7 +17,7 @@ The fleet is the person's own agents, run by `agent-fleet`. You are the go-betwe
        WORDS_<the same ten letters>
 
    What you want to add (a file, a guess, a summary) goes in `--note '<one line without an apostrophe>'`, never among their words.
-3. It prints the task's id and the next commands. Keep them as printed.
+3. It prints the task's id and the next commands. Keep them as printed. Where it also prints "waits for the person" or a line about a folder Claude Code does not trust, tell the person that line with its command.
 4. Say one line, with the task's id: the fleet took it as `<id>`, and they can ask "how is the fleet getting on with it?". When you no longer know an id, look for that line above.
 
 If it answers "which fleet?", run it again with `--instance <name>`, a name it gave; when you cannot tell which is meant, ask the person. Any other failure: tell the person the words it printed. Nothing was handed in.
@@ -34,6 +34,8 @@ When it ends, read all it printed:
 
 - **A question:** ask the person (below).
 - **"no news yet":** run the command it printed and say nothing. After about a day of this (13 in a row), say one line.
+- **A folder Claude Code does not trust** (with or without "waits for the person"): tell the person the line with its command. Never run that command and never answer Claude Code's question for them. Then run the printed wait.
+- **"no agent is started yet"** or **"has not read it yet":** say so in one line, then run the printed command.
 - **A report:** give the person all of it. Do not start another wait, unless it lists questions still open.
 - **It was stopped** (a restart, a time limit): run the same command again. Nothing is lost and nothing comes twice.
 

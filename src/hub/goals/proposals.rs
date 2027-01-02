@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::ProjectQuery;
 use crate::hub::{Scope, Shared, operator_only, reject};
-use crate::state::{GoalPhase, State, WorkProposalState};
+use crate::state::{GoalPhase, IN_THE_INBOX, State, WorkProposalState};
 
 #[derive(Serialize)]
 pub(super) struct Proposals {
@@ -68,20 +68,14 @@ struct More {
     n: usize,
 }
 
-/// In the Inbox; the rest stand on their project's page.
-const NEWEST: usize = 3;
-
 pub(super) fn suggested(state: &State) -> Suggested {
-    let mut made: Vec<_> = (state.proposals.iter())
-        .filter(|(_, p)| p.state == WorkProposalState::Made)
-        .collect();
-    made.sort_by_key(|(_, p)| std::cmp::Reverse(p.at));
+    let made = state.waiting_proposals();
     let mut more = std::collections::BTreeMap::<&str, usize>::new();
-    for (_, p) in made.iter().skip(NEWEST) {
+    for (_, p) in made.iter().skip(IN_THE_INBOX) {
         *more.entry(&p.project).or_default() += 1;
     }
     Suggested {
-        newest: (made.iter().take(NEWEST))
+        newest: (made.iter().take(IN_THE_INBOX))
             .map(|(name, p)| Suggestion {
                 name: (*name).clone(),
                 project: p.project.clone(),

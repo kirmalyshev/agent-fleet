@@ -33,12 +33,18 @@ enum Yes {
 }
 
 /// Whether the chat's commands would reach another fleet: from the default instance, a command
-/// goes to the instance named after its session, where this computer has one. The default
-/// instance is in that list itself, and is not another.
-fn another_fleet_takes(instance: &str, session: &str, instances: &[(String, String)]) -> bool {
+/// goes to the instance named after its session (`client::session_instance`). One with no hub yet
+/// counts here whoever's session it is, and so does a bare data folder: a hub may start in it.
+fn another_fleet_takes(
+    instance: &str,
+    session: &str,
+    base: &std::path::Path,
+    config: Option<&std::path::Path>,
+) -> bool {
+    let of = |above: &std::path::Path| client::instance_dir(above, session);
     instance == client::DEFAULT_INSTANCE
         && session != instance
-        && instances.iter().any(|(name, _)| name == session)
+        && (of(base).is_dir() || config.is_some_and(|c| client::is_known(&of(base), Some(&of(c)))))
 }
 
 pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
@@ -155,7 +161,8 @@ async fn move_into_chat(ctx: &Ctx, yes: Yes) -> Result<()> {
         "no `t3` program: open the T3 Code app once on this computer, it puts `t3` in ~/.local/bin",
     )?;
     let server = seat::server()?;
-    if another_fleet_takes(&ctx.cli.instance, &session, &client::Paths::instances()?) {
+    let (base, above) = (client::Paths::base()?, crate::tmpdir::config_base());
+    if another_fleet_takes(&ctx.cli.instance, &session, &base, above.as_deref()) {
         bail!(
             "another fleet on this computer is named {session}, as this fleet's session is: the \
              chat's commands would go to that one"
@@ -919,13 +926,20 @@ mod tests {
     /// #2227: the ordinary install, instance and session both `default`, moves.
     #[test]
     fn only_another_fleet_named_as_the_session_stops_a_move() {
-        let listed = |names: &[&str]| -> Vec<(String, String)> {
-            names.iter().map(|n| (n.to_string(), "d".into())).collect()
+        let dir = tempfile::tempdir().unwrap();
+        let (base, config) = (dir.path().join("data"), dir.path().join("config"));
+        let takes = |instance: &str, session: &str| {
+            another_fleet_takes(instance, session, &base, Some(&config))
         };
-        let all = listed(&["default", "work"]);
-        assert!(!another_fleet_takes("default", "default", &all));
-        assert!(another_fleet_takes("default", "work", &all));
-        assert!(!another_fleet_takes("work", "work", &all));
+        std::fs::create_dir_all(base.join("instances/work")).unwrap();
+        assert!(!takes("default", "default"));
+        assert!(takes("default", "work"));
+        assert!(!takes("work", "work"));
+        // Set up and with no data folder yet (#3016).
+        assert!(!takes("default", "new"));
+        std::fs::create_dir_all(config.join("instances/new")).unwrap();
+        std::fs::write(config.join("instances/new/fleet.toml"), "").unwrap();
+        assert!(takes("default", "new"));
     }
 
     #[test]

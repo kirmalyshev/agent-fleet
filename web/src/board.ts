@@ -105,7 +105,7 @@ export function taskState({phase, state}: Task): string | undefined {
 
 /** The number beside Inbox, the one tab that has one. With goals the hub counts it: every
  * question, and what else waits on them (`goals.ts`). */
-export const inboxCount = ({inbox, goals}: Board): number => (goals && hasGoals(goals) ? goals.inbox : undefined) ?? (inbox ?? []).filter(item => !item.answer).length;
+export const inboxCount = ({inbox, goals}: Board): number => (goals && hasGoals(goals) ? goals.inbox : undefined) ?? (inbox ?? []).filter(item => !item.answer && !item.isKept).length;
 
 export function age(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));

@@ -16,13 +16,28 @@ esac
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
 # A test holds the start: no prompt box while that file is there.
 while [ -f "$HOME/start-held" ]; do sleep 0.2; done
+# A first message may name the brief's file (#3290): as the real one, it reads that file and
+# keeps the line in its session file.
+briefed() {
+  case $1 in 'The file '*' is the brief the fleet gives you'*) ;; *) return 1 ;; esac
+  brief=${1#The file }; brief=${brief%% is the brief the fleet gives you*}
+  [ -r "$brief" ] || return 1
+  sessions=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | tr -c 'A-Za-z0-9\n' '-')
+  mkdir -p "$sessions" && printf '{"type":"user","timestamp":"%s","message":{"role":"user","content":"%s"}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$sessions/stand-in.jsonl"
+}
+for message; do :; done
+turn() {
+  clear; printf '%s\n' "$1" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$1"; box
+}
 box
+briefed "$message" && turn "$message"
 while IFS= read -r line; do
   # The bash of a Mac (3.2) refuses a fraction: it would take a long prompt line by line.
   pause=0.2; [ "${BASH_VERSINFO[0]}" -ge 4 ] || pause=1
   while IFS= read -r -t "$pause" more; do line=$more; done
   [ "$line" = /exit ] && exit 0
-  clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$line"; box
+  turn "$line"
 done
 "#;
 
@@ -47,16 +62,10 @@ impl Home {
 
     /// Nothing of the caller's: not its fleet, not its tmux.
     pub fn command(&self, program: &str) -> Command {
-        let tmux = std::env::var_os("PATH")
-            .and_then(|p| std::env::split_paths(&p).find(|d| d.join("tmux").is_file()))
-            .map_or_else(String::new, |d| format!(":{}", d.display()));
         let bin = self.at("bin");
         let mut c = Command::new(program);
         c.env_clear()
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin:/usr/sbin{tmux}", bin.display()),
-            )
+            .env("PATH", common::path_without_agents(&bin))
             .env("HOME", self.at("h"))
             .env("AGENT_FLEET_CONFIG_DIR", self.at("cfg"))
             .env("AGENT_FLEET_HOME", self.at("data"))
@@ -193,6 +202,16 @@ impl Home {
         })
     }
 
+    /// A port for this home whose next one is its own too: a printed command may name that one.
+    pub fn hold_the_next_port(&mut self) {
+        loop {
+            if let Some(next) = hold_port(&port_locks(), self.port + 1) {
+                return self.ports.push(next);
+            }
+            self.port = self.another_port();
+        }
+    }
+
     /// Another port for this home, not the one it has.
     pub fn another_port(&mut self) -> u16 {
         self.ports.push(free_port());
@@ -281,13 +300,17 @@ pub fn lock_opened(file: PathBuf, opened: std::fs::File, number: u16) -> Option<
     })
 }
 
-/// A port for the hub that the system gives to nobody by itself (it hands out 32768 and up): one
-/// it gave and took back could be an outgoing connection's before the hub listens there.
-pub fn free_port() -> Port {
+fn port_locks() -> PathBuf {
     // SAFETY: getuid only reads.
     let uid = unsafe { libc::getuid() };
     // Not in TMPDIR: each test run may have one of its own.
-    let locks = PathBuf::from(format!("/tmp/agent-fleet-test-ports-{uid}"));
+    PathBuf::from(format!("/tmp/agent-fleet-test-ports-{uid}"))
+}
+
+/// A port for the hub that the system gives to nobody by itself (it hands out 32768 and up): one
+/// it gave and took back could be an outgoing connection's before the hub listens there.
+pub fn free_port() -> Port {
+    let locks = port_locks();
     std::iter::repeat_with(|| {
         let mut b = [0; 2];
         getrandom::fill(&mut b).unwrap();

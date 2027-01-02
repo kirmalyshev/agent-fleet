@@ -190,6 +190,7 @@ impl Host {
                 answer: None,
                 reason: reason.into(),
                 standing: None,
+                quoted: None,
             });
             self.publish(self.presence(body).re(id)).await;
         }

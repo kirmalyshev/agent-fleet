@@ -227,11 +227,8 @@ impl Fleet {
     }
 
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
-        c.env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .envs(self.env())
-            .current_dir(self.at());
+        let mut c = common::agent_fleet_clear();
+        c.envs(self.env()).current_dir(self.at());
         c
     }
 

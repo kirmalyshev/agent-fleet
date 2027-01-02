@@ -12,8 +12,11 @@ use crate::starts::{Origin, Read, Source};
 pub(crate) enum Rank {
     Coordinator,
     Lead,
-    /// Any other with a task open.
+    ImplementationLead,
+    /// Any other with an open task it can go on with.
     Working,
+    /// Any other whose open tasks all wait on a question or a blocker.
+    Waiting,
     Other,
 }
 
@@ -176,7 +179,9 @@ pub(crate) fn block(mut all: Vec<Line>) -> String {
         let rank = match line.rank {
             Rank::Coordinator => "coordinator",
             Rank::Lead => "lead",
+            Rank::ImplementationLead => "implementation lead",
             Rank::Working => "open work",
+            Rank::Waiting => "open work that waits",
             Rank::Other => "no open work",
         };
         let what = match verdict {

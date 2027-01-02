@@ -506,7 +506,7 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
     let client = ctx.client().ok();
     let url = match &client {
         Some(c) => c.hub_url().await.to_string(),
-        None => ctx.cli.hub.clone().unwrap_or_else(|| ctx.paths.hub_url()),
+        None => steps::hub_url(ctx, None),
     };
     let mut state = None;
     let hub = match client {
@@ -609,6 +609,11 @@ pub(crate) fn chat_skill(instance: &str, remove: bool) -> Result<()> {
     println!(
         "Each new session of your agent reads one line about it, and while a task runs the chat \
          takes one short turn about every two hours without news."
+    );
+    println!(
+        "In T3 Code, choose the access mode and the model of a chat before your first message: a \
+         new chat may start with Full access, where it runs anything without asking. To be asked \
+         first, pick Supervised; what your own settings allow still runs without asking."
     );
     println!(
         "{}",

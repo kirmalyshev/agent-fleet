@@ -212,7 +212,8 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   useBoardTruth(board, askedAt);
   useCardGuards();
   const {live, sent} = inboxItems(board.inbox ?? [], '', Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
-  const open = live.filter(item => !folded(item, mine[item.id]));
+  // Not the page's copy of a card the hub lists no more (#3114): nobody is asked by it.
+  const open = live.filter(item => !item.isKept && !folded(item, mine[item.id]));
 
   // A phone on its list shows nobody.
   const shown = isPhone && asked === null ? undefined : shownOf(slots, asked);
@@ -269,8 +270,10 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
 
   const [held, setHeld] = useState<string[] | null>(null);
   const rows = ordered(slots.map(slot => rowOf(slot, open, seen)), held);
-  // Its own question: an open one, else the answer on its way or just given, with its Undo.
-  const card: Item | undefined = shown && [...inboxOrder(live).now, ...live, ...sent].find(item => item.ask.by === shown.seat.agent);
+  // Its own question: an open one, else the answer on its way or just given, with its Undo. An open one
+  // of the hub's goes before a kept copy, whose failed press is drawn once no other stands in its place.
+  const theirs = shown ? [...inboxOrder(live).now, ...live, ...sent].filter(item => item.ask.by === shown.seat.agent) : [];
+  const card: Item | undefined = theirs.find(item => !item.isKept && !item.answer) ?? theirs[0];
   // The card is under the terminal only once asked for, while a press is on its way with its Undo,
   // and to say a press was not saved.
   const [opened, setOpened] = useState<string | null>(null);

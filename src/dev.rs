@@ -107,7 +107,8 @@ pub enum Cmd {
     /// your merged or closed PRs, is in the default branch, or is in `origin/<branch>`; one with
     /// an open PR or local-only commits never is. Else only a finished PR retires a worktree, and
     /// never the main checkout, a locked one, the one you are in, one an agent works in, or one
-    /// with uncommitted files. The processes left in a worktree it retires are stopped first;
+    /// with uncommitted files. Of the trees nobody owns also one whose uncommitted files the
+    /// default branch all has goes. None goes that a person answered "keep" for. The processes left in a worktree it retires are stopped first;
     /// a herdr pane, an agent's processes and your own keep the worktree.
     Clean {
         /// Only this `owner/repo`.
@@ -711,31 +712,33 @@ impl Registry<'_> {
     }
 
     /// Removes the fleet's data folder of the instance of `root`, whose slot was freed, when it
-    /// holds only a drained spool (#2623). A folder that stays is named in the answer, and `root`
-    /// is kept so that `prune` asks again once the worktree is gone (#1902).
+    /// holds only a drained spool (#2623) and its agents' notes (#1290). A folder that stays is
+    /// named in the answer, and `root` is kept so that `prune` asks again once the worktree is
+    /// gone (#1902).
     fn note_released(&self, root: &str) -> Result<Option<String>> {
         let Some(folder) = instance_of(self.dir, root).filter(|d| d.is_dir()) else {
             return Ok(None);
         };
+        // Held from the look at the claims to the removal, as `drop_instances` does.
+        let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
         // Another worktree of the same name has the same instance.
         let id = id_of(Path::new(root));
         let is_claimed = self.claims()?.keys().any(|r| id_of(Path::new(r)) == id);
-        if !is_claimed && client::remove_drained_spool(&folder) {
+        if !is_claimed && client::remove_released_instance(&folder) {
             return Ok(None);
         }
-        let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
         let path = self.dir.join(RELEASED);
         let mut roots: BTreeSet<String> = read_json(&path)?;
         roots.insert(root.to_string());
         write_json(&path, &roots)?;
         Ok(Some(format!(
-            "kept {}: it holds more than a drained spool",
+            "kept {}: it holds more than a drained spool and agents' notes",
             folder.display()
         )))
     }
 
     /// Removes the data folder of each released worktree that is gone, where no claim has its
-    /// name and it holds only a drained spool: what it holds besides stays.
+    /// name and it holds only a drained spool and agents' notes: with anything else, all stays.
     fn drop_instances(&self) -> Result<()> {
         let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
         let path = self.dir.join(RELEASED);
@@ -749,7 +752,7 @@ impl Registry<'_> {
             let id = id_of(Path::new(root));
             let is_claimed = claims.keys().any(|r| id_of(Path::new(r)) == id);
             if !is_claimed && let Some(dir) = instance_of(self.dir, root) {
-                client::remove_drained_spool(&dir);
+                client::remove_released_instance(&dir);
             }
             false
         });
@@ -1307,13 +1310,14 @@ impl Worktree {
         bail!("{name}: {failed}\n{}", tail(&path))
     }
 
-    fn stop_all(&self, rec: &mut Recorded, only: Option<&[String]>) {
+    fn stop_all(&self, rec: &mut Recorded, only: Option<&[String]>) -> bool {
         let names: Vec<String> = rec
             .running
             .keys()
             .filter(|n| only.is_none_or(|o| o.contains(n)))
             .cloned()
             .collect();
+        let mut all_stopped = true;
         for n in names {
             let run = rec.running.remove(&n).expect("listed");
             // `down` on the record; a `Failed` one has no group left to signal.
@@ -1324,6 +1328,7 @@ impl Worktree {
                 Some(g) => {
                     stop(g);
                     if alive(g.pid) {
+                        all_stopped = false;
                         println!(
                             "{n}: could not stop the group (id {}); check it by hand",
                             g.pid
@@ -1335,6 +1340,7 @@ impl Worktree {
                 None => println!("{n}: stopped"),
             }
         }
+        all_stopped
     }
 
     async fn start_each(&self, names: &[String], rec: &mut Recorded) -> Result<()> {
@@ -1360,10 +1366,14 @@ impl Worktree {
     fn release(&self, reg: &Registry) -> Result<()> {
         let _l = crate::lock::lock_blocking(&self.state.join("lock"))?;
         let mut rec = self.recorded()?;
-        self.stop_all(&mut rec, None);
+        let all_stopped = self.stop_all(&mut rec, None);
         fs::remove_dir_all(&self.state)?;
         reg.release(&self.root.display().to_string())?;
-        let kept = reg.note_released(&self.root.display().to_string())?;
+        // A service that still runs may write to the instance: its folder is left alone.
+        let kept = match all_stopped {
+            true => reg.note_released(&self.root.display().to_string())?,
+            false => None,
+        };
         println!("released slot {}", self.slot);
         if let Some(kept) = kept {
             println!("{kept}");
@@ -2610,6 +2620,78 @@ env = { PORT = "{port.web}", API = "{port.api}" }
         prune(&reg).unwrap();
         assert!(!folder("unsent").exists());
         assert!(folder("full").exists(), "it holds more than a spool");
+    }
+
+    #[test]
+    fn a_released_slots_instance_folder_goes_with_its_agents_notes_and_nothing_else_does() {
+        let (data, shared, trees, outside) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = data.path().join("dev");
+        fs::create_dir(&dir).unwrap();
+        let reg = Registry {
+            dir: &dir,
+            shared: shared.path(),
+        };
+        let folder = |name: &str| data.path().join("instances").join(format!("dev-{name}"));
+        // A claimed tree whose instance a Claude Code agent wrote its notes in.
+        let claimed = |name: &str| {
+            let tree = trees.path().join(name);
+            fs::create_dir(&tree).unwrap();
+            let root = tree.display().to_string();
+            let slot = reg.claim(&root, 5).unwrap();
+            served(&reg, &root, slot, None);
+            let dir = folder(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("spool.lock"), "").unwrap();
+            fs::write(dir.join("spool.jsonl"), "").unwrap();
+            crate::context_snapshot::store_context(
+                &dir,
+                "agent:h/s/a",
+                &serde_json::json!({"session_id": "x",
+                    "context_window": {"current_usage": {"input_tokens": 1}}}),
+            );
+            let still = crate::signal::still_file(&dir, "agent:h/s/a");
+            fs::create_dir_all(still.parent().unwrap()).unwrap();
+            fs::write(still, "").unwrap();
+            tree
+        };
+        let notes = |name: &str| {
+            let dir = folder(name);
+            crate::context_snapshot::context_file(&dir, "agent:h/s/a").is_file()
+                && crate::signal::still_file(&dir, "agent:h/s/a").is_file()
+        };
+
+        let tree = claimed("done");
+        claimed("running");
+        let said = release_in(&reg, &tree).unwrap().unwrap();
+        assert!(!folder("done").exists() && !said.contains("kept"), "{said}");
+        prune(&reg).unwrap();
+        assert!(notes("running"), "its slot is claimed");
+
+        for (name, file, text) in [("more", "brief.md", ""), ("unsent", "spool.jsonl", "{}\n")] {
+            let tree = claimed(name);
+            fs::write(folder(name).join(file), text).unwrap();
+            let said = release_in(&reg, &tree).unwrap().unwrap();
+            assert!(said.contains("more than a drained spool"), "{said}");
+            fs::remove_dir(&tree).unwrap();
+            prune(&reg).unwrap();
+            assert!(notes(name), "{name}: all stays");
+            assert!(folder(name).join("spool.lock").exists());
+        }
+
+        // A link of a note folder's name is not that folder.
+        let tree = claimed("linked");
+        fs::write(outside.path().join("theirs"), "").unwrap();
+        fs::remove_dir_all(folder("linked").join("said")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), folder("linked").join("said")).unwrap();
+        release_in(&reg, &tree).unwrap();
+        assert!(folder("linked").join("claude-context").is_dir());
+        assert!(outside.path().join("theirs").exists());
     }
 
     #[test]
