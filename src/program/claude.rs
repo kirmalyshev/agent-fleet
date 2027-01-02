@@ -320,6 +320,10 @@ pub(crate) fn renderer<'a>(
     }
 }
 
+/// How the refusal of a claude start begins where its config would ask about the folder, before
+/// any pane is made (#489).
+pub(crate) const CLAUDE_WOULD_ASK: &str = "Claude Code would ask to trust";
+
 /// Why Claude Code's folder-trust dialog holds an agent (#487): trusting a folder is the
 /// operator's decision, never the fleet's.
 pub(crate) const CLAUDE_TRUST_CAUSE: &str = "claude asks whether to trust this folder: the operator decides (start claude once in a worktree of the repository on this host and accept 'Yes, I trust this folder and its repository'), the fleet never answers";

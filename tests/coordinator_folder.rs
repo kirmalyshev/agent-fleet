@@ -9,10 +9,9 @@ use std::process::{Command, Output};
 mod common;
 
 fn run(t: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    common::agent_fleet_clear()
         .args(args)
         .current_dir(t)
-        .env_clear()
         .env("PATH", common::path_without_agents(&t.join("bin")))
         .env("HOME", t)
         .env("AGENT_FLEET_HOME", t.join("data"))

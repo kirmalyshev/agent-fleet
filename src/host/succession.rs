@@ -329,6 +329,7 @@ mod tests {
                 pane: Some(pane.into()),
                 worktree: None,
                 error: None,
+                model: None,
             };
             write(Known::SpawnResult(answer), Some(&asked)).await;
         }

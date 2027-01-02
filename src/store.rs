@@ -529,6 +529,35 @@ impl Store {
         Ok(())
     }
 
+    /// What was said on the page of `goal` (#2918), the newest first of each kind, at most `limit`
+    /// of each: its `goal.said`, and the tells of `from` whose JSON holds `line`.
+    pub fn talk(&self, goal: &str, from: &str, line: &str, limit: usize) -> Result<Vec<Event>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut out = Vec::new();
+        for (sql, what, by) in [
+            (
+                "SELECT json FROM events WHERE type = 'goal.said'
+                 AND json_extract(json, '$.data.goal') = ?1 AND ?2 = ?2
+                 ORDER BY seq DESC LIMIT ?3",
+                goal,
+                from,
+            ),
+            (
+                "SELECT json FROM events WHERE type = 'msg.sent' AND instr(json, ?1) > 0
+                 AND json_extract(json, '$.actor.id') = ?2 ORDER BY seq DESC LIMIT ?3",
+                line,
+                from,
+            ),
+        ] {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            let rows = stmt.query_map(params![what, by, limit], |r| r.get::<_, String>(0))?;
+            for json in rows {
+                out.push(serde_json::from_str(&json?)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// The `said.kept` events `which` picks, the oldest first, the newest `limit` of them; each
     /// with its text, `None` when that was forgotten.
     pub fn said(&self, which: &Said, limit: usize) -> Result<Vec<(Event, Option<String>)>> {
@@ -550,22 +579,28 @@ impl Store {
         Ok(out)
     }
 
-    /// The newest `limit` records that may hold the person's words, the newest first: what they
-    /// sent and answered, and what was said in `pane`, with its text.
+    /// The newest `limit` records made since `since` that may hold the person's words, the
+    /// newest first: what they sent and answered, and what was said in `pane`, with its text.
+    /// Found by the ids, which are ULIDs: the hub does nothing else while this runs, and by the
+    /// types alone it reads every message of the log (3 s on 1.7 million events, 0.2 s so).
     pub fn persons_records(
         &self,
         pane: &str,
+        since: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<(Event, Option<String>)>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT e.json, s.text FROM events e LEFT JOIN said s ON s.id = e.id
-             WHERE e.type IN ('msg.sent', 'ask.answered', 'said.kept')
+            "SELECT e.json, s.text FROM events e INDEXED BY sqlite_autoindex_events_1
+             LEFT JOIN said s ON s.id = e.id
+             WHERE e.id >= ?1 AND e.type IN ('msg.sent', 'ask.answered', 'said.kept')
              AND (json_extract(e.json, '$.actor.kind') = 'human'
-                  OR e.type = 'said.kept' AND json_extract(e.json, '$.actor.id') = ?1)
-             ORDER BY e.seq DESC LIMIT ?2",
+                  OR e.type = 'said.kept' AND json_extract(e.json, '$.actor.id') = ?2)
+             ORDER BY e.seq DESC LIMIT ?3",
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = stmt.query_map(params![pane, limit], |r| {
+        let from = since.timestamp_millis().max(0) as u64;
+        let from = ulid::Ulid::from_parts(from, 0).to_string();
+        let rows = stmt.query_map(params![from, pane, limit], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
         let mut out = Vec::new();
@@ -774,6 +809,17 @@ impl Store {
 
     pub fn contains(&self, id: &str) -> Result<bool> {
         Ok(self.waits(id) || self.seq_of(id)?.is_some())
+    }
+
+    /// When this log took the event `id`, by this machine's clock. None: it has none of that id
+    /// on disk, or took it before it kept the time.
+    pub fn arrived(&self, id: &str) -> Result<Option<DateTime<Utc>>> {
+        let at: Option<Option<i64>> = self
+            .conn
+            .prepare_cached("SELECT at FROM events WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(at.flatten().and_then(DateTime::from_timestamp_millis))
     }
 
     /// The logged event `id`.
@@ -1259,6 +1305,11 @@ mod tests {
         let mut arrival = None;
         s.arrived_from(0, &[], |_, at| arrival = at).unwrap();
         assert!(arrival.is_some());
+        assert_eq!(
+            s.arrived(&s.all().unwrap()[0].id).unwrap(),
+            arrival.and_then(DateTime::from_timestamp_millis)
+        );
+        assert_eq!(s.arrived("nobody").unwrap(), None);
         assert!(Store::open(&db).is_ok(), "the column is added once");
     }
 

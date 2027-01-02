@@ -1183,6 +1183,7 @@ impl Host {
             // Ended sessions' scratchpads go first (#1402): the largest thing under the floor,
             // and what they free may spare the caches below.
             let mut pads = crate::sweep::Report::default();
+            let kept = || -> crate::sweep::Answer { Box::pin(self.kept_by_person(&job.attr)) };
             // Before them, under the floor or with `/tmp` filling memory: what ended agents
             // left directly under it (#1477).
             if let Some(protected) = tmp_pass(
@@ -1204,6 +1205,7 @@ impl Host {
                         protected: &protected,
                         others: &repos,
                         data_dir: &self.cfg.data_dir,
+                        kept: &kept,
                     },
                     probe,
                     crate::sweep::real_pr_head,
@@ -1217,6 +1219,7 @@ impl Host {
                         &crate::transcripts::scratch_root(),
                         configs,
                         &job.repos.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                        &kept,
                         probe,
                         crate::sweep::real_pr_head,
                         &mut pads,
@@ -1281,6 +1284,7 @@ impl Host {
                 cache.as_deref(),
                 probe,
                 crate::sweep::real_pr_head,
+                &kept,
             )
             .await;
             rep.short = job.short.clone();
@@ -1691,6 +1695,14 @@ impl Host {
         }
     }
 
+    /// The trees a person answered "keep" for, read now (#3301).
+    async fn kept_by_person(&self, seen: &crate::sweep::Attribution) -> crate::worktree::Kept {
+        match self.ownership(seen).await {
+            Some(own) => own.kept,
+            None => Err(anyhow::anyhow!("no view of the fleet")),
+        }
+    }
+
     /// Who owns what, read now: this instance's view, the others' and the attributed trees,
     /// with those `seen_here` that may not be saved yet. `None` when there is no view.
     pub(crate) async fn ownership(
@@ -1719,11 +1731,14 @@ impl Host {
             }
             all
         });
+        let cfg = &self.cfg;
+        let kept = crate::ownerless::kept(&cfg.data_dir, &state, &others, &cfg.host);
         Some(crate::worktree::Ownership::new(
             state,
             others,
             attribution,
             checkouts,
+            kept,
         ))
     }
 
@@ -1914,6 +1929,7 @@ impl Host {
                                 answer: None,
                                 reason: "the repository's cleanup has been good for a week".into(),
                                 standing: None,
+                                quoted: None,
                             });
                             is_all &= self.publish(self.presence(body).re(id)).await;
                         }
@@ -3799,5 +3815,104 @@ mod tests {
             assert!(protected.contains(&crate::transcripts::scratch_root()));
             assert!(protected.contains(&std::env::temp_dir()));
         }
+    }
+
+    /// #3100: no card is raised for a tree the default branch has. One that its removal refuses
+    /// each time is named with the reason in each report.
+    #[tokio::test]
+    async fn a_tree_the_default_branch_has_that_cannot_go_is_named_in_every_report() {
+        use crate::sweep::deletions::tests::{ago, many, tree_at};
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let (_d, co, tree) = tree_at("t", ago(7200));
+        many(&co, &tree, 3);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        let script = co.join(crate::retire::REPO_RETIRE);
+        crate::write_script(&script, "#!/bin/sh\nexit 0\n");
+        let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
+        std::fs::write(gitdir.join("logs/HEAD"), "").unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(10 * 86400);
+        for file in [gitdir.join("commondir"), gitdir.join("HEAD"), tree.clone()] {
+            let file = std::fs::File::open(file).unwrap();
+            file.set_modified(then).unwrap();
+        }
+        let made = vec![(tree.clone(), co.display().to_string())];
+        for pass in 0..2 {
+            let mut rep = crate::sweep::Report::default();
+            host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
+                .await;
+            let [(path, _, why)] = &rep.kept[..] else {
+                panic!("{pass}: {rep:?}");
+            };
+            assert_eq!(path, &tree.display().to_string());
+            assert!(why.contains("retire.sh"), "{pass}: {why}");
+            assert!(why.class() != crate::sweep::Class::Quiet, "{pass}: {why}");
+        }
+        std::fs::remove_file(&script).unwrap();
+        let mut rep = crate::sweep::Report::default();
+        host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
+            .await;
+        assert!(!tree.exists(), "{rep:?}");
+        assert!(rep.removed[0].contains("3 changed files"), "{rep:?}");
+    }
+
+    /// #3301: a torn record of what a person keeps stops no pass over the temporary folders, also
+    /// under the floor: only a folder with a linked worktree stays, and names that record. Each
+    /// folder asks anew.
+    #[tokio::test]
+    async fn a_torn_record_keeps_only_the_temporary_folders_with_a_worktree() {
+        use crate::sweep::tmp_tests::{age, clone_at, tree_at};
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let base = dir.path().canonicalize().unwrap();
+        let (repo, root) = (base.join("repo"), base.join("temporary"));
+        clone_at(&repo);
+        clone_at(&root.join("clone/c"));
+        std::fs::create_dir(root.join("held")).unwrap();
+        tree_at(&repo, &root.join("held/wt"));
+        age(&root);
+        age(&repo.join(".git/worktrees"));
+        let short = ["/: 1.0 GB free".to_string()];
+        let data = &host.cfg.data_dir;
+        let protected = tmp_pass(false, &short, &[], &HashSet::new(), None, data, None).unwrap();
+        let seen = Default::default();
+        let kept = || -> crate::sweep::Answer { Box::pin(host.kept_by_person(&seen)) };
+        let ledger = data.join("ownerless.json");
+        let sweep = async |text: String| {
+            std::fs::write(&ledger, text).unwrap();
+            let mut rep = crate::sweep::Report::default();
+            let around = crate::sweep::Around {
+                // SAFETY: getuid only reads the process's real user id.
+                uid: unsafe { libc::getuid() },
+                protected: &protected,
+                others: &[],
+                data_dir: data,
+                kept: &kept,
+            };
+            let probe: crate::sweep::Prober = |_| Box::pin(async { Ok(Default::default()) });
+            let pr_head: crate::sweep::PrHead = |_, _| Box::pin(async { Ok(false) });
+            crate::sweep::sweep_tmp(
+                std::slice::from_ref(&root),
+                &around,
+                probe,
+                pr_head,
+                &mut rep,
+            )
+            .await;
+            rep
+        };
+        let rep = sweep("{".into()).await;
+        assert!(!root.join("clone").exists(), "{rep:?}");
+        assert!(root.join("held/wt").exists(), "{rep:?}");
+        let why = &rep.kept[0].2;
+        assert!(why.contains(&*ledger.to_string_lossy()), "{why}");
+
+        let real = scan::real(&root.join("held/wt").to_string_lossy());
+        let with = |path: &str| crate::leftovers::tests::a_ledger_keeping(path);
+        let rep = sweep(with(&real)).await;
+        assert!(root.join("held/wt").exists(), "{rep:?}");
+        assert_eq!(rep.kept[0].2, crate::sweep::Phrase::KeptByAnswer.text());
+        let rep = sweep(with("/w/other")).await;
+        assert!(!root.join("held").exists(), "{rep:?}");
     }
 }

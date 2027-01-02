@@ -2930,6 +2930,34 @@ mod tests {
         assert!(fake.prompts.lock().unwrap()[1].contains(" IDLE "));
     }
 
+    /// #2548: the turn of an agent brought back after a crash is no status line.
+    #[tokio::test]
+    async fn a_back_rings_at_once_and_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        host_line(&host, "BACK", 0);
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        let typed = fake.prompts.lock().unwrap()[0].clone();
+        assert!(typed.contains(" BACK "), "{typed}");
+
+        // Rung once 50 min ago and not read: a kind of the usual number of rings is due again.
+        for (kind, due) in [("ASK", true), ("BACK", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_host, fake) =
+                host_with_delivered_kind(dir.path(), "idle", 50, 1, false, "claude", true, kind)
+                    .await;
+            let rung = || !fake.prompts.lock().unwrap().is_empty();
+            if due {
+                assert!(until(rung).await, "{kind}");
+            } else {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(!rung(), "{kind}");
+            }
+        }
+    }
+
     /// #1930: a status line is rung once, however long it then stays unread.
     #[tokio::test]
     async fn a_status_line_rung_once_is_not_rung_again() {
@@ -3816,6 +3844,47 @@ mod tests {
     #[test]
     fn a_ring_waits_twenty_seconds_for_working() {
         assert_eq!(SAW_WORKING, Duration::from_secs(20));
+    }
+
+    /// #3346: what a host says of a refused or an unproven start reaches a coordinator at rest:
+    /// `BLOCKED` rings at once, `UNBLOCKED` in the digest.
+    #[tokio::test]
+    async fn a_hosts_word_about_a_start_rings_a_lead_at_rest() {
+        for kind in ["BLOCKED", "UNBLOCKED"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("config");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(config.join("fleet.toml"), "[tells]\ndigest_sec = 1\n").unwrap();
+            let (host, fake, _) =
+                fake_host_cfg(dir.path(), "idle", "claude", ("> ", true), Some(config)).await;
+            append(&host, &coordinator_role("agent:h/s/a").into_event());
+            let mut news = tell(kind);
+            news.actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let mut news = news.into_event();
+            // Sent before the window: the first pass finds it over.
+            let at = chrono::Utc::now() - chrono::Duration::seconds(5);
+            news.ts = at;
+            append(&host, &news);
+            // A lone tell rings as itself, so a second one makes the digest.
+            append(&host, &relay_to_coordinator("INFO", "went too", at));
+            tokio::spawn(host.clone().delivery_loop());
+            host.wake.notify_one();
+            let rings = if kind == "BLOCKED" {
+                kind
+            } else {
+                "TELL-DIGEST"
+            };
+            let rung = || {
+                let prompts = fake.prompts.lock().unwrap();
+                prompts.iter().any(|p| p.contains(rings))
+            };
+            assert!(until(rung).await, "{kind}: the coordinator was not rung");
+            let held = digests(&host).iter().any(|d| d.closes.contains(&news.id));
+            assert_eq!(held, kind == "UNBLOCKED", "{kind}: {:?}", digests(&host));
+        }
     }
 
     #[tokio::test]

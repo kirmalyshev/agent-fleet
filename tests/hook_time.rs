@@ -1,14 +1,16 @@
 //! A guard that hangs refuses by itself: a program that passes a call whose hook runs over its
 //! limit must never get there.
 
+mod common;
+
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 #[test]
 fn a_guard_that_hangs_refuses_by_itself() {
     let home = tempfile::tempdir().unwrap();
-    let mut guard = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+    let mut guard = common::agent_fleet()
         .args(["hook", "bash"])
         .env("AGENT_FLEET_HOME", home.path())
         .env("AGENT_FLEET_HOOK_SECS", "1")
@@ -47,7 +49,7 @@ fn a_guard_that_hangs_refuses_by_itself() {
 fn a_guard_that_answers_in_time_is_not_cut() {
     let home = tempfile::tempdir().unwrap();
     for secs in ["60", "soon"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        let out = common::agent_fleet()
             .args(["hook", "bash"])
             .env("AGENT_FLEET_HOME", home.path())
             .env("AGENT_FLEET_HOOK_SECS", secs)

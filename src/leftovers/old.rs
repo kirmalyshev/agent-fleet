@@ -883,7 +883,8 @@ mod tests {
                     });
                     let agent = serde_json::from_value(agent).unwrap();
                     up.agents.insert("agent:h/s/up".into(), agent);
-                    Some(Ownership::new(up, Ok(vec![]), none, Ok(vec![])))
+                    let kept = Ok(BTreeSet::new());
+                    Some(Ownership::new(up, Ok(vec![]), none, Ok(vec![]), kept))
                 })
             };
             f(&Eyes {

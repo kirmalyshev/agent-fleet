@@ -69,7 +69,7 @@ sends reaches it as a message from an agent.
 
 The coordinator hands the work to leads and agents. A lead carries one goal, or looks after one
 repository, and answers its agents' questions; on the board, a goal's page shows the questions the
-leads answer among themselves.
+leads answer among themselves. There you also write to the goal's lead and read what it answers.
 
 ## Good to know
 

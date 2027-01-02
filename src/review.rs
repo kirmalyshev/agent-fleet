@@ -19,6 +19,7 @@ use crate::brief::render;
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::fleet_config::{FleetConfig, load_in, parse_over};
 use crate::host::Host;
+use crate::program::screen::CLAUDE_WOULD_ASK;
 use crate::state::name_problem;
 use crate::state::{
     MADE, State, TRUST_REF, find_spawn, made, made_parts, pr_of, sha_of, task_of, task_project,
@@ -820,7 +821,7 @@ pub(crate) fn reviewer_place(
     // Slugs compare as GitHub's do; `want` spells the request as the target host does (#629).
     if untrusted(s, kind, &host, checkout_repo) {
         return Err(format!(
-            "Claude Code would ask to trust {checkout_repo} on {host}, and the fleet never answers: the operator runs `claude` once in its checkout there and accepts its question about the folder"
+            "{CLAUDE_WOULD_ASK} {checkout_repo} on {host}, and the fleet never answers: the operator runs `claude` once in its checkout there and accepts its question about the folder"
         ));
     }
     Ok(Placement { host, fresh })
@@ -2266,6 +2267,7 @@ mod tests {
                 pane: None,
                 worktree: Some("/w/dv-7".into()),
                 error: None,
+                model: None,
             }));
         }
         apply(
@@ -2346,6 +2348,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }))
             .re(&spawn_id)
             .into_event(),
@@ -3027,6 +3030,7 @@ mod tests {
                 pane: None,
                 worktree: first.request.worktree.clone(),
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn_id);
@@ -3118,6 +3122,7 @@ mod tests {
                 pane: None,
                 worktree: first.request.worktree.clone(),
                 error: None,
+                model: None,
             }),
         )
         .re(&spawn_id);
@@ -4959,6 +4964,7 @@ mod tests {
                 pane: Some("w:7".into()),
                 worktree: Some(tree.into()),
                 error: None,
+                model: None,
             }));
         }
         tell(&mut s, "READY", "o/r#12", sha);
@@ -4997,6 +5003,7 @@ mod tests {
                 pane: None,
                 worktree: w.request.worktree,
                 error: None,
+                model: None,
             }))
             .re(&id)
             .into_event(),

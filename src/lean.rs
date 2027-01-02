@@ -2,6 +2,7 @@
 //! it with in place of the operator's own, and which folders claude trusts.
 
 pub(crate) mod guard;
+pub(crate) mod reminder;
 
 use crate::program::claude_renderer;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::cmdline::sh_quote;
-use crate::fleet_config::{Profile, load_in, profile_env_value};
+use crate::fleet_config::{FleetConfig, Profile, load_in, profile_env_value};
 use crate::program::start::{Setup, claude_setup, setup_of};
 
 /// The lean-start flags for the root coordinator's claude (#1162), through the same
@@ -208,7 +209,9 @@ pub(crate) fn refresh_settings(file: &Path) -> Result<()> {
     let text = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
     let mut v: Value =
         serde_json::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
-    guard::renew(&mut v, &guard::program()?);
+    let program = guard::program()?;
+    guard::renew(&mut v, &program);
+    reminder::renew(&mut v, &program);
     let line = v["claudeMdExcludes"][1]
         .as_str()
         .and_then(|p| Path::new(p).parent())
@@ -278,6 +281,40 @@ fn is_browser_server(name: &str, spec: &Value) -> bool {
     }
     hay.iter()
         .any(|h| BROWSER_MCP.iter().any(|b| h.contains(b)))
+}
+
+/// The command that has Claude Code ask about `checkout`, where `prof` is a claude profile whose
+/// agent would be refused there (#3344): the spawn's own question, of that profile's own config,
+/// and also where claude has not written that config yet.
+pub(crate) fn trust_asked(prof: &Profile, checkout: &Path) -> Option<String> {
+    if !claude_setup(&prof.kind) {
+        return None;
+    }
+    // A test never reads the operator's own configs.
+    let home = if cfg!(test) {
+        crate::tmpdir::base()
+    } else {
+        crate::tmpdir::home()
+    }?;
+    let config = pane_config(prof, &home)?;
+    let asks = !config.exists() || claude_trusts_tree(&config, checkout, checkout) == Some(false);
+    asks.then(|| trust_command(checkout, &config, &home, &prof.unset_env))
+}
+
+/// The command to type where every claude profile of the fleet would ask about `checkout`; `None`
+/// where one would not, or there is none.
+pub(crate) fn every_claude_asks(cfg: &FleetConfig, checkout: &Path) -> Option<String> {
+    let claude = cfg.profiles.values().filter(|p| claude_setup(&p.kind));
+    let asked: Option<Vec<String>> = claude.map(|p| trust_asked(p, checkout)).collect();
+    asked?.into_iter().next()
+}
+
+/// The sentence that says which trust is missing, for which folder, and the command.
+pub(crate) fn trust_sentence(repo: &str, checkout: &Path, command: &str) -> String {
+    format!(
+        "Claude Code does not trust {} yet, so no Claude agent can start in {repo}. Only you can allow it: in a terminal, run `{command}`, accept its question about the folder, then /exit.",
+        checkout.display()
+    )
 }
 
 /// The config file `kind` reads its MCP servers from, as the pane will see it: claude's
@@ -711,6 +748,9 @@ fn browser_off_args_for(
             if !herdr.is_empty() {
                 settings["hooks"]["SessionStart"] = herdr.into();
             }
+            // Says nothing where the agent has no brief file, as the root's has none.
+            let brief = reminder::brief_path(scratch);
+            reminder::add(&mut settings, &guard::program()?, &brief);
             let folders = [
                 (!wt.is_empty()).then(|| Path::new(wt)),
                 keep.checkout,
@@ -993,15 +1033,29 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let theirs = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
         browser_off_args("claude", &claude_cfg(&home), "/wt", &scratch, true).unwrap();
-        let got: Value = serde_json::from_str(
-            &std::fs::read_to_string(scratch.join("fleet-settings.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            got["hooks"]["SessionStart"],
-            json!([{ "matcher": "*", "hooks": [herdr] }])
+        let file = scratch.join("fleet-settings.json");
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+        let got = read();
+        let start = got["hooks"]["SessionStart"].clone();
+        assert_eq!(start.as_array().unwrap().len(), 2);
+        assert_eq!(start[0], json!({ "matcher": "*", "hooks": [herdr] }));
+        // The fleet's own, for the brief's file in this scratch.
+        assert_eq!(start[1]["matcher"], "compact");
+        let line = start[1]["hooks"][0]["command"].as_str().unwrap();
+        let brief = reminder::brief_path(&scratch);
+        assert!(
+            line.contains(&format!("hook brief {}", brief.display())),
+            "{line}"
         );
+        // The person's own settings are only read.
+        let after = std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
+        assert_eq!(after, theirs);
+        // A restart, or a return after a crash, reads the same file and names the same brief.
+        refresh_settings(&file).unwrap();
+        assert_eq!(read()["hooks"]["SessionStart"], start);
         assert!(!got.to_string().contains("mine"));
         assert!(got["hooks"]["Stop"].to_string().contains("hook signal"));
     }

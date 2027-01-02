@@ -976,6 +976,7 @@ mod tests {
                         pane: None,
                         worktree: None,
                         error: None,
+                        model: None,
                     }),
                 )
                 .re(&re);
@@ -1046,6 +1047,7 @@ mod tests {
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 });
                 let mut e = Envelope::new(by_host(), "p", k).re(&id);
                 e.ts = ago(m);
@@ -2037,6 +2039,7 @@ profile = ["devin", "codex", "agy"]
                     pane: None,
                     worktree: None,
                     error: None,
+                    model: None,
                 }),
             )
             .re(&req_ev.id)

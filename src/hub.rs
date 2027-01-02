@@ -36,6 +36,7 @@ use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
 mod app;
+mod board_fields;
 mod book;
 mod chats;
 mod commit;
@@ -731,6 +732,7 @@ impl Hub {
         }
         self.refuses_start_text(&e)?;
         self.refuses_close(&e)?;
+        self.refuses_answer(&e)?;
         self.refuses_mark(&e)?;
         if matches!(e.body, Known::SaidKept(_)) {
             return self.keep_said(e);
@@ -1371,6 +1373,21 @@ impl Hub {
         );
         e.ts = now;
         self.append(checked(e)?)
+    }
+
+    /// The merges whose host says nothing of them (#1388), counted by this hub's clock from when
+    /// its log took each.
+    fn untaken(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> BTreeMap<String, crate::state::Untaken> {
+        let arrived = |id: &str| {
+            self.store.arrived(id).unwrap_or_else(|e| {
+                eprintln!("agent-fleet hub: when {id} arrived cannot be read: {e:#}");
+                None
+            })
+        };
+        self.state.untaken_merges(&arrived, now)
     }
 
     /// What the board's task field shows: who would get a task now, and what became of the
@@ -2335,9 +2352,8 @@ fn order_to_decide(by: &str, question: &str, answer: &str, asker: Option<&str>) 
     )
 }
 
-/// How long a held answer waits for an Undo before the hub sends it (#1269). The page keeps an
-/// answered card at least this long, so there is one clock (#1350).
-const HOLD: chrono::Duration = chrono::Duration::seconds(5);
+/// How long a held answer waits for an Undo before the hub sends it (#1269).
+const HOLD: chrono::Duration = crate::state::UNDO_TIME;
 
 /// How long the one who has an answer may leave it unread before it goes one higher (#1350).
 const HAND_ON: chrono::Duration = chrono::Duration::minutes(3);
@@ -3489,10 +3505,15 @@ struct Board {
     due: Option<Instant>,
 }
 
-/// The board as it is now. With `every`, a body built less than that ago stands for now, so kept
-/// requests build no more often.
-fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Board, Reject> {
-    let now = chrono::Utc::now();
+/// The board as it is at `now`. With `every`, a body built less than that ago stands for now, so
+/// kept requests build no more often.
+fn current_board(
+    hub: &Shared,
+    all: bool,
+    every: Option<Duration>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Board, Reject> {
+    // Time alone changes a board (a finding, a card that is long over): each minute builds anew.
     let minute = now.timestamp() as u64 / 60;
     let (scan_dirs, rest_files) = {
         let hub = hub.lock().unwrap();
@@ -3588,7 +3609,7 @@ async fn get_board(
     let until = tokio::time::Instant::now() + asked.unwrap_or_default();
     let (etag, body) = loop {
         let every = kept.is_some().then_some(wait::BUILD_EVERY);
-        let board = match current_board(&hub, all, every) {
+        let board = match current_board(&hub, all, every, chrono::Utc::now()) {
             Ok(board) => board,
             Err(r) => return reject(r),
         };
@@ -3806,7 +3827,9 @@ fn board_json(
         .iter()
         .filter_map(|(id, a)| Some((id, crate::state::worktree_of(s, a)?.0)))
         .collect();
-    let inbox = hub.inbox_shown(s.inbox());
+    let mut inbox = s.inbox();
+    inbox.retain(|i| !i.is_long_over(now));
+    let inbox = hub.inbox_shown(inbox);
     let mut projected = s.board_projection(now, all_tasks);
     // The newest event's id is another with every event, and the page never reads it.
     projected.last = None;
@@ -3861,7 +3884,10 @@ fn board_json(
     if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks, &hub.prices) {
         put(&mut body, b",\"tokens\":", &tokens)?;
     }
-    put(&mut body, b",\"state\":", &projected)?;
+    let mut state =
+        serde_json::to_value(&projected).map_err(|e| Reject::Internal(e.to_string()))?;
+    board_fields::leave_out(&mut state);
+    put(&mut body, b",\"state\":", &state)?;
     body.extend_from_slice(b"}");
     Ok(body)
 }
@@ -4332,6 +4358,7 @@ async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Respons
         let hub = hub.lock().unwrap();
         let mut state = hub.state.clone();
         state.hub = hub.runs.clone();
+        state.untaken = hub.untaken(chrono::Utc::now());
         state
     };
     // For a caller that must run the same build as the hub (#2227).
@@ -6759,6 +6786,7 @@ mod tests {
                 pane: None,
                 worktree: None,
                 error: None,
+                model: None,
             }),
         )
         .re(&a2_spawn_id);
@@ -7960,7 +7988,8 @@ mod tests {
         assert!(state["mail"].get("sent").is_some(), "{}", state["mail"]);
         assert!(state["mail"].get("read").is_none(), "{}", state["mail"]);
         assert_eq!(state["spawns"], json!({}));
-        assert_eq!(state["rotations"], json!({}));
+        // No page reads it (#2405).
+        assert!(state.get("rotations").is_none());
         assert!(state["roles"].get("agent:h/s/up").is_some());
         assert!(state["roles"].get("agent:h/s/gone").is_none());
 
@@ -8184,6 +8213,50 @@ mod tests {
             zipped.len() * 3 < plain_len,
             "gzip {} versus plain {plain_len}",
             zipped.len()
+        );
+    }
+
+    /// #1388: the hub counts from when its log took the request, whatever the asker's clock says,
+    /// and the state it answers with names the merge nobody took up.
+    #[tokio::test]
+    async fn a_merge_no_host_takes_up_is_said_by_the_hubs_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let store = Store::open(&db).unwrap();
+        let asker = event::Actor {
+            kind: ActorKind::Agent,
+            id: "agent:mac/s/me".into(),
+        };
+        let request = event::MergeRequested {
+            repo: "o/r".into(),
+            pr: 7,
+            sha: "abcdef1".into(),
+            host: "box".into(),
+            allow_pin_rewind: None,
+            skip_review: None,
+        };
+        let mut e = event::Envelope::new(asker, "p", Known::MergeRequested(request));
+        // The asker's clock is an hour behind.
+        e.ts = chrono::Utc::now() - chrono::Duration::hours(1);
+        let id = e.id.clone();
+        store.bulk(&[e.into_event()]).unwrap();
+        let (base, http) = board_server(Hub::new(store).unwrap()).await;
+        let get = async |path: &str| {
+            let r = http.get(format!("{base}{path}")).bearer_auth("tok");
+            r.send().await.unwrap().json::<Value>().await.unwrap()
+        };
+        assert!(get("/state").await["untaken"].is_null(), "asked just now");
+
+        let before = (chrono::Utc::now() - chrono::Duration::minutes(6)).timestamp_millis();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE events SET at = ?1 WHERE id = ?2", (before, &id))
+            .unwrap();
+        let untaken = get("/state").await["untaken"][&id].clone();
+        assert!(untaken["asked_s"].as_i64().unwrap() >= 360, "{untaken}");
+        assert!(
+            untaken["heard_s"].is_null(),
+            "no host of that name: {untaken}"
         );
     }
 
@@ -8457,6 +8530,7 @@ console.log("ok");
                 started: None,
                 by: "agent:h/s/up".into(),
                 since: now,
+                woken: None,
             },
         );
         h.state.asks.insert(
@@ -8632,6 +8706,10 @@ console.log("ok");
         assert!(!p.queued.contains_key("queued-left"));
         assert!(p.episodes.contains_key("agent:h/s/up"));
         assert!(!p.episodes.contains_key("agent:h/s/down"));
+
+        let board = super::board_json(&h, false, now).ok().unwrap();
+        let board: Value = serde_json::from_slice(&board).unwrap();
+        super::board_fields::tests::all_listed(&board);
     }
 
     fn agent(id: &str) -> Actor {
@@ -9244,6 +9322,7 @@ console.log("ok");
             answer: Some("do it".into()),
             reason: "answered in chat".into(),
             standing: None,
+            quoted: None,
         });
         post(&mut h, lead, chat, Some(&card)).unwrap();
         assert_eq!(
@@ -9300,6 +9379,7 @@ console.log("ok");
                 answer: answer.map(Into::into),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -9375,6 +9455,7 @@ console.log("ok");
                 answer: answer.map(Into::into),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(id);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -9489,6 +9570,7 @@ console.log("ok");
             answer: Some("yes".into()),
             reason: "r".into(),
             standing: None,
+            quoted: None,
         });
         let e = Envelope::new(agent(new), "p", body).re(&card);
         h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -9504,6 +9586,7 @@ console.log("ok");
                 answer: None,
                 reason: "stale".into(),
                 standing: None,
+                quoted: None,
             }),
         )
         .re(ask);
@@ -9781,6 +9864,52 @@ console.log("ok");
         let id = h.submit(&serde_json::to_value(ask).unwrap()).unwrap().id;
         h.answer(&id, "b", false, None).unwrap();
         id
+    }
+
+    /// #3114: an answered card that is long over leaves `/board`. Time alone does it: no event,
+    /// and the next build, a kept request's too, has another body and another `ETag`.
+    #[test]
+    fn a_long_over_card_leaves_the_board_with_time_alone() {
+        let mut h = hub();
+        let id = answered_under_a_lead(&mut h);
+        let answered = h.state.asks[&id].answered().unwrap();
+        let ack = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: None,
+                ack: false,
+                session: None,
+                taken: false,
+            }),
+        )
+        .re(answered.msg.clone());
+        h.submit(&serde_json::to_value(ack).unwrap()).unwrap();
+        assert!(h.state.asks[&id].answered().unwrap().acked.is_some());
+        let events = h.events;
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let board = |later: i64| {
+            let now = chrono::Utc::now() + chrono::Duration::minutes(later);
+            let built = current_board(&shared, false, None, now).ok().unwrap();
+            let body: Value = serde_json::from_slice(&built.body).unwrap();
+            (built.etag, body["inbox"].clone())
+        };
+        let (etag, inbox) = board(0);
+        assert_eq!(inbox[0]["id"], id.as_str());
+        // The question is there once, on the item.
+        assert!(inbox[0]["ask"]["question"].is_string());
+        assert_eq!(inbox[0]["answer"]["answer"], "b");
+        assert!(inbox[0]["answer"].get("ask").is_none());
+        let (later, inbox) = board(11);
+        assert_eq!(inbox, json!([]));
+        assert_ne!(later, etag);
+        assert_eq!(shared.lock().unwrap().events, events);
     }
 
     /// Its host's word on `id`: up in `state`, or with `None` gone.
@@ -11165,6 +11294,7 @@ console.log("ok");
                 answer: answer.map(str::to_string),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(by), "p", body).re(ask);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -11417,6 +11547,7 @@ console.log("ok");
                 answer: Some("blue".into()),
                 reason: "r".into(),
                 standing: None,
+                quoted: None,
             });
             let e = Envelope::new(agent(chat), "p", words).re(&card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();

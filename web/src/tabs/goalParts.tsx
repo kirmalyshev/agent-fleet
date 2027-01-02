@@ -11,7 +11,7 @@ import {Token} from '@astryxdesign/core/Token';
 import {ChevronLeft} from 'lucide-react';
 import type {Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
-import type {GoalMark, GoalRow, GoalTask, Pull} from '../goals.ts';
+import type {EndedBy, GoalMark, GoalRow, GoalTask, Pull} from '../goals.ts';
 import {brief, goalAddress, short} from '../goalsView.ts';
 import {TitleStart} from '../StartNew.tsx';
 import {markOf, StateMark, type Mark} from '../StateMark.tsx';
@@ -130,5 +130,15 @@ export function TaskRow({t, mark, says, agents: board, paneOf, now, act, isTimeO
         </HStack>
       )}
     />
+  );
+}
+
+/** Who ended the goal, and on which of the person's words (#3306). Only the coordinator ends one for them. */
+export function EndedLine({ended}: {ended: EndedBy}) {
+  const who = ended.by === 'you' ? 'you' : 'the coordinator';
+  return (
+    <Words>
+      <span style={{whiteSpace: 'pre-line'}}>{ended.words ? `Closed by ${who} on your words: “${ended.words}”` : `Closed by ${who}`}</span>
+    </Words>
   );
 }
